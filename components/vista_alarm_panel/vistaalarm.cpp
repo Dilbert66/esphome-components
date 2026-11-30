@@ -787,14 +787,14 @@ void vistaECPHome::setup()
 #else
     ESP_LOGD(TAG, "Writing keys: %s to partition %ld", keystring.c_str(), partition);
 #endif
-      } else if (debug > 0) {
+      } else if (_debug > 0) {
 #if defined(ARDUINO_MQTT)
         Serial.printf("Writing cmd to partition %d\n",  partition);
 #else
     ESP_LOGD(TAG, "Writing cmd to partition %ld",  partition);
 #endif
 }
-      }
+      
       if (keystring == "R")
       {
         forceRefreshGlobal = true;
