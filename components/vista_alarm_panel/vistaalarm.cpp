@@ -2124,7 +2124,12 @@ void vistaECPHome::update()
           }
 
           // trouble lights
-          if (!vistaCmd->statusFlags.acPower)
+          // In programming mode the F7 AC bit reads clear (the byte carries the program flag instead), which
+          // would show a false AC loss and trouble. Keep the value last seen outside programming mode.
+          static bool acOutsideProgramMode = true;
+          if (!vistaCmd->statusFlags.programMode)
+            acOutsideProgramMode = vistaCmd->statusFlags.acPower;
+          if (!acOutsideProgramMode)
           {
             currentLightState.ac = false;
           }
