@@ -574,7 +574,6 @@ void DSCkeybushome::setup()
         partitionStatus[partition-1].responseStatus=0xFF;
         dsc.write(key, partition);
 
-       // setStatus(partition - 1, true);
         return;
       }
 
@@ -907,13 +906,19 @@ void DSCkeybushome::setup()
         forceRefresh = true;
         return;
       }
-#if !defined(ARDUINO_MQTT)
-      if (debug > 0)
-        ESP_LOGI(TAG, "Writing keys: %s to partition %ld, partition disabled: %d , partition locked: %d", keystring.c_str(), partition, dsc.disabled[partition - 1], partitionStatus[partition - 1].locked);
-#else
-  if (debug > 0)
-    Serial.printf("Writing keys: %s to partition %d, partition disabled: %d , partition locked: %d\n", keystring.c_str(), partition, dsc.disabled[partition - 1], partitionStatus[partition - 1].locked); 
-#endif
+if (debug > 3){
+    #if !defined(ARDUINO_MQTT)
+            ESP_LOGI(TAG, "Writing keys: %s to partition %ld, partition disabled: %d , partition locked: %d", keystring.c_str(), partition, dsc.disabled[partition - 1], partitionStatus[partition - 1].locked);
+    #else
+        Serial.printf("Writing keys: %s to partition %d, partition disabled: %d , partition locked: %d\n", keystring.c_str(), partition, dsc.disabled[partition - 1], partitionStatus[partition - 1].locked); 
+    #endif
+} else if (debug > 0) {
+    #if !defined(ARDUINO_MQTT)
+            ESP_LOGI(TAG, "Writing cmd to partition %ld, partition disabled: %d , partition locked: %d",  partition, dsc.disabled[partition - 1], partitionStatus[partition - 1].locked);
+    #else
+        Serial.printf("Writing cmd to partition %d, partition disabled: %d , partition locked: %d\n",  partition, dsc.disabled[partition - 1], partitionStatus[partition - 1].locked); 
+    #endif
+}
      // if (dsc.disabled[partition - 1])
       //  return;
       partitionStatus[partition - 1].keyPressTime = millis();
@@ -1048,6 +1053,39 @@ void DSCkeybushome::setup()
         }
       }
       partitionStatus[partition - 1].keyPressTime = millis();
+    }
+
+
+    void DSCkeybushome::printXXPacket(const char *label, char cmd, volatile byte cbuf[], int len)
+    {
+
+      //#hide data keys 
+
+      char s1[4];
+
+      std::string s = "";
+      char s2[25];
+#if !defined(ARDUINO_MQTT) && defined(USE_TIME)
+    
+      ESPTime rtc = now();
+      sprintf(s2, "[%02d-%02d-%02d %02d:%02d]", rtc.year, rtc.month, rtc.day_of_month, rtc.hour, rtc.minute);
+#endif
+      for (int c = 0; c < 2; c++)
+      {
+        sprintf(s1, "%02X ", cbuf[c]); //first 2 bytes
+        s = s.append(s1);
+      }
+
+      for (int c = 2; c < len; c++) //rest of buffer
+      {
+         sprintf(s1, "XX ");
+        s = s.append(s1);
+      }
+#if defined(ARDUINO_MQTT)
+      Serial.printf("%s: %02X: %s(%d)\n", label, cmd, s.c_str(), dsc.panelBitCount);
+#else
+  ESP_LOGI(label, "%s %02X: %s(%d)", s2, cmd, s.c_str(), dsc.panelBitCount);
+#endif
     }
 
     void DSCkeybushome::printPacket(const char *label, char cmd, volatile byte cbuf[], int len)
@@ -1662,8 +1700,15 @@ void DSCkeybushome::update()
   yield();
   #endif
   #endif
-        if (debug > 1)
-          printPacket("Panel ", dsc.panelData[0], dsc.panelData, 16);
+        if (debug > 1) {
+
+          if (debug < 4 && (dsc.panelData[0]==0x6e )) 
+            printXXPacket("Panel", dsc.panelData[0], dsc.panelData, 16); //if debug < 4 hide sent keys
+          else
+            printPacket("Panel ", dsc.panelData[0], dsc.panelData, 16);
+
+        }
+  
         // if (!valid05) {
         //   if (debug > 1)
         //     ESP_LOGW(TAG,"Bit count mismatch. Ignoring cmd");
@@ -2088,8 +2133,12 @@ void DSCkeybushome::update()
   yield();
   #endif
   #endif
-        if (debug > 1)
-          printPacket("Module", dsc.moduleCmd, dsc.moduleData, 16);
+        if (debug > 1 ) {
+          if (debug < 4 && (dsc.moduleCmd==0x05 || dsc.moduleCmd==0x70)) 
+            printXXPacket("Module", dsc.moduleCmd, dsc.moduleData, 16); //if debug < 4 hide sent keys
+          else
+           printPacket("Module", dsc.moduleCmd, dsc.moduleData, 16);
+        }
 
 #ifdef DEBUGCOMMANDS
         if (debug > 2) //esp-idf
@@ -3003,17 +3052,17 @@ void DSCkeybushome::update()
           case 0x21: partition=2;break;
           }
    
-         if (partitionStatus[partition-1].responseStatus == 0xFF) { //0xFF is flag for # sent so we skip the first response back
+         if (partitionStatus[partition-1].responseStatus == 0xFF) { //0xFF is flag for # sent so we skip processing the first response back
             status=0;
          } else
             status=dsc.panelData[4];
 
           partitionStatus[partition-1].responseStatus=status;
+
           if (!(dsc.panelData[9] & 0x80))
             processProgramZones(5, 0);
           else
             processProgramZones(5, 4);
-
 
           if (status  == 0xA0) 
             getBypassZones(partition);
@@ -3035,7 +3084,6 @@ void DSCkeybushome::update()
           processBuzzer(4,dsc.panelData[3]);
           break;
         case 0x18:
-          // ESP_LOGI(TAG, "zone lights 33");
           if ((dsc.panelData[4] & 0x04) == 0x04)
             processProgramZones(5, 4);
           break; // Alarm memory zones 33-64
@@ -3044,7 +3092,6 @@ void DSCkeybushome::update()
           getEnabledZonesE6(4, 1, 3);
           break;
         case 0x2C:
-          zonesEnabled=true;
           getEnabledZonesE6(4, 33, 3);
           break;
         };
