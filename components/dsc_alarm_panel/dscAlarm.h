@@ -573,6 +573,7 @@ unsigned long micros() {
       bool check051bCmd();
 
       void printPacket(const char *label, char cmd, volatile byte cbuf[], int len);
+      void printXXPacket(const char *label, char cmd, volatile byte cbuf[], int len);
 
       byte getPartitionE6(byte panelByte);
 
