@@ -690,6 +690,7 @@ class vistaECPHome : public time::RealTimeClock
         // bool promptContains(char * p1, const char * msg, int & zone);
 
         void printPacket(const char *label, char cbuf[], int len);
+        void printF6Packet(const char *label, char cbuf[]);
 
         //  std::string getF7Lookup(char cbuf[]) ;
 

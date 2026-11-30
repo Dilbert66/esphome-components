@@ -262,44 +262,46 @@ void Vista::onDisplay(char cbuf[], int *idx)
   statusFlags.keypad[2] = cbuf[3]; // 16 - 23
 
   statusFlags.keypad[3] = cbuf[4]; // 24 - 31.
-
   statusFlags.zone = (int)toDec(cbuf[5]);
+  if (cbuf[5] != 0xD1) { //if not in program mode or busy
 
-  statusFlags.beeps = cbuf[6] & BIT_MASK_BYTE1_BEEP;
 
-  statusFlags.fire = ((cbuf[7] & BIT_MASK_BYTE2_FIRE) > 0);
-  statusFlags.systemFlag = ((cbuf[7] & BIT_MASK_BYTE2_SYSTEM_FLAG) > 0);
-  statusFlags.ready = ((cbuf[7] & BIT_MASK_BYTE2_READY) > 0);
+    statusFlags.beeps = cbuf[6] & BIT_MASK_BYTE1_BEEP;
 
-  statusFlags.night = ((cbuf[6] & BIT_MASK_BYTE1_NIGHT) > 0);
-  statusFlags.armedStay = ((cbuf[7] & BIT_MASK_BYTE2_ARMED_HOME) > 0);
+    statusFlags.fire = ((cbuf[7] & BIT_MASK_BYTE2_FIRE) > 0);
+    statusFlags.systemFlag = ((cbuf[7] & BIT_MASK_BYTE2_SYSTEM_FLAG) > 0);
+    statusFlags.ready = ((cbuf[7] & BIT_MASK_BYTE2_READY) > 0);
 
-  statusFlags.lowBattery = ((cbuf[7] & BIT_MASK_BYTE2_LOW_BAT) > 0);
-  // statusFlags.acLoss = ((cbuf[7] & BIT_MASK_BYTE2_UNKNOWN) > 0);
+    statusFlags.night = ((cbuf[6] & BIT_MASK_BYTE1_NIGHT) > 0);
+    statusFlags.armedStay = ((cbuf[7] & BIT_MASK_BYTE2_ARMED_HOME) > 0);
 
-  statusFlags.check = ((cbuf[7] & BIT_MASK_BYTE2_CHECK_FLAG) > 0);
-  statusFlags.fireZone = ((cbuf[7] & BIT_MASK_BYTE2_ZONE_FIRE) > 0);
+    statusFlags.lowBattery = ((cbuf[7] & BIT_MASK_BYTE2_LOW_BAT) > 0);
+    // statusFlags.acLoss = ((cbuf[7] & BIT_MASK_BYTE2_UNKNOWN) > 0);
 
-  statusFlags.inAlarm = ((cbuf[8] & BIT_MASK_BYTE3_IN_ALARM) > 0);
-  statusFlags.acPower = ((cbuf[8] & BIT_MASK_BYTE3_AC_POWER) > 0);
-  statusFlags.chime = ((cbuf[8] & BIT_MASK_BYTE3_CHIME_MODE) > 0);
-  statusFlags.bypass = ((cbuf[8] & BIT_MASK_BYTE3_BYPASS) > 0);
-  statusFlags.programMode = ((cbuf[8] & BIT_MASK_BYTE3_PROGRAM) > 0);
+    statusFlags.check = ((cbuf[7] & BIT_MASK_BYTE2_CHECK_FLAG) > 0);
+    statusFlags.fireZone = ((cbuf[7] & BIT_MASK_BYTE2_ZONE_FIRE) > 0);
+    statusFlags.programMode = ((cbuf[8] & BIT_MASK_BYTE3_PROGRAM) > 0);
+    statusFlags.inAlarm = ((cbuf[8] & BIT_MASK_BYTE3_IN_ALARM) > 0);
+    if (!statusFlags.programMode )
+      statusFlags.acPower = ((cbuf[8] & BIT_MASK_BYTE3_AC_POWER) > 0 );
+    statusFlags.chime = ((cbuf[8] & BIT_MASK_BYTE3_CHIME_MODE) > 0);
+    statusFlags.bypass = ((cbuf[8] & BIT_MASK_BYTE3_BYPASS) > 0);
 
-  statusFlags.instant = ((cbuf[8] & BIT_MASK_BYTE3_INSTANT) > 0);
-  statusFlags.armedAway = ((cbuf[8] & BIT_MASK_BYTE3_ARMED_AWAY) > 0);
 
-  if (!statusFlags.systemFlag)
-  {
-    statusFlags.alarm = ((cbuf[8] & BIT_MASK_BYTE3_ZONE_ALARM) > 0);
+    statusFlags.instant = ((cbuf[8] & BIT_MASK_BYTE3_INSTANT) > 0);
+    statusFlags.armedAway = ((cbuf[8] & BIT_MASK_BYTE3_ARMED_AWAY) > 0);
+
+    if (!statusFlags.systemFlag)
+    {
+      statusFlags.alarm = ((cbuf[8] & BIT_MASK_BYTE3_ZONE_ALARM) > 0);
+    }
+    /*
+    if (!statusFlags.inAlarm && (statusFlags.fireZone || statusFlags.alarm) )
+            statusFlags.cancel=true;
+    else
+        statusFlags.cancel=false;
+    */
   }
-  /*
-  if (!statusFlags.inAlarm && (statusFlags.fireZone || statusFlags.alarm) )
-           statusFlags.cancel=true;
-   else
-      statusFlags.cancel=false;
-  */
-
   statusFlags.promptPos = cbuf[10];
 
   int y = 0;

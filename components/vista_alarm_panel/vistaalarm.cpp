@@ -959,6 +959,40 @@ void vistaECPHome::setup()
       return 0;
     }
 
+    void vistaECPHome::printF6Packet(const char *label, char cbuf[])
+    {
+      char s1[4];
+
+      std::string s = "";
+      uint8_t len=cbuf[3];
+
+#if !defined(ARDUINO_MQTT)
+      char s2[25];
+      ESPTime rtc = now();
+      sprintf(s2, "[%02d-%02d-%02d %02d:%02d]", rtc.year, rtc.month, rtc.day_of_month, rtc.hour, rtc.minute);
+#endif
+      for (int c = 0; c < 4; c++) //preamble
+      {
+        sprintf(s1, "%02X ", cbuf[c]);
+        s = s.append(s1);
+      }
+      for (int c = 4; c < len + 3; c++) //cmd content
+      {
+        sprintf(s1, "XX ");
+        s = s.append(s1);
+      }
+      sprintf(s1, "%02X ", cbuf[len+3]); //cksum
+      s = s.append(s1);
+#if defined(ARDUINO_MQTT)
+      Serial.printf("%s: %s\n", label, s.c_str());
+#else
+  if (strcmp(label, "CHK") == 0 || (len > 12 && cbuf[12] == 0x77))
+    ESP_LOGE(label, "%s %s", s2, s.c_str());
+  else
+    ESP_LOGI(label, "%s %s", s2, s.c_str());
+#endif
+    }
+
     void vistaECPHome::printPacket(const char *label, char cbuf[], int len)
     {
       char s1[4];
@@ -1103,7 +1137,7 @@ void vistaECPHome::setup()
 
     void vistaECPHome::assignPartitionToZone(sensorObjType *zt)
     {
-
+      if (!zt->zone) return;
       for (int p = 1; p < 4; p++)
       {
         if (_partitions[p - 1])
@@ -1639,10 +1673,14 @@ void vistaECPHome::update()
               //   if (_debug > 2)
               //     printPacket("RAW",vistaCmd->extbuf,13);
               // }
-              printPacket("EXT", vistaCmd->cbuf, vistaCmd->size);
-              if (_debug > 2)
-                printPacket("RAW", vistaCmd->extbuf, vistaCmd->rawsize);
-
+              if (_debug < 4 && vistaCmd->cbuf[0] == 0xF6) { //print xx f6
+                  printF6Packet("EXT", vistaCmd->cbuf);
+                  //no raw or show sent bytes unless debug level > 3
+              } else {
+                printPacket("EXT", vistaCmd->cbuf, vistaCmd->size);
+                if (_debug > 2 )
+                  printPacket("RAW", vistaCmd->extbuf, vistaCmd->rawsize);
+              }
               // format: [0xFA] [deviceid] [subcommand] [channel/zone] [on/off] [relaydata]
             }
             if (vistaCmd->cbuf[0] == 0xFA)
@@ -2045,7 +2083,7 @@ void vistaECPHome::update()
               zt->alarm = true;
               zoneStatusUpdate(zt);
             }
-            if (!zt->partition && zt->active)
+            if (!zt->partition && zt->active && zt->zone)
               assignPartitionToZone(zt);
             zt->time = millis();
             alarmStatus->zone = vistaCmd->statusFlags.zone;
@@ -2070,7 +2108,7 @@ void vistaECPHome::update()
               zoneStatusUpdate(zt);
               // ESP_LOGD("test", "updating check zone %d,status=%d", vistaCmd->statusFlags.zone, zt->check);
             }
-            if (!zt->partition && zt->active)
+            if (!zt->partition && zt->active && zt->zone)
               assignPartitionToZone(zt);
             zt->time = millis();
           }
@@ -2095,7 +2133,7 @@ void vistaECPHome::update()
               zoneStatusUpdate(zt);
             }
             zt->external=false;
-            if (!zt->partition && zt->active)
+            if (!zt->partition && zt->active && zt->zone)
               assignPartitionToZone(zt);
 
             // ESP_LOGD("test","fault found for zone %d,status=%d",vistaCmd->statusFlags.zone,zt->open);
@@ -2116,13 +2154,13 @@ void vistaECPHome::update()
               zt->bypass = true;
               zoneStatusUpdate(zt);
             }
-            if (!zt->partition && zt->active)
+            if (!zt->partition && zt->active && zt->zone)
               assignPartitionToZone(zt);
             zt->time = millis();
 
             // ESP_LOGD("test","bypass found for zone %d,status=%d",vistaCmd->statusFlags.zone,zt->bypass);
           }
-
+ 
           // trouble lights
           if (!vistaCmd->statusFlags.acPower)
           {
@@ -2196,7 +2234,7 @@ void vistaECPHome::update()
           if ((chkTime - _lowBatteryTime) > TTL)
             currentLightState.bat = false;
 
-          if (!currentLightState.ac || currentLightState.bat || vistaCmd->statusFlags.check)
+          if (!currentLightState.ac || currentLightState.bat || vistaCmd->statusFlags.check) 
             currentLightState.trouble = true;
 
           currentLightState.alarm = alarmStatus->state;
