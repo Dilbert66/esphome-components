@@ -2651,8 +2651,10 @@ void DSCkeybushome::update()
           int y;
           char c;
           if (partitionStatus[partition].hexMode)
-            lcdLine1 = FC("(*) 1=A 6=F");
-
+            if (partitionStatus[partition].digits < 16)
+              lcdLine1 = FC("(*) 1=A 6=F");
+            else
+              lcdLine1 = FC("*");
           if (partitionStatus[partition].decimalInput)
           {
             if (partitionStatus[partition].digits == 2)
