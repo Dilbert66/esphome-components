@@ -525,14 +525,16 @@ void DSCkeybushome::setup()
           {
             // skip every 5th byte since it's a checksum
             byte y = (partitionStatus[partition - 1].editIdx / 2) + (partitionStatus[partition - 1].editIdx / 8);
+
             char k = key - 48;
-            if (partitionStatus[partition - 1].hexMode)
+            if (partitionStatus[partition - 1].hexMode) //hex A-F entry 
             {
-              if (k < 6)
-                k += 10;
+              if (k>=1 && k <= 6)
+                k += 9 ;
               else
                 return;
             }
+
 
             if (partitionStatus[partition - 1].editIdx % 2)
               dsc.pgmBuffer.data[y] = (dsc.pgmBuffer.data[y] & 0xF0) | k;
@@ -914,9 +916,9 @@ if (debug > 3){
     #endif
 } else if (debug > 0) {
     #if !defined(ARDUINO_MQTT)
-            ESP_LOGI(TAG, "Writing cmd to partition %ld, partition disabled: %d , partition locked: %d",  partition, dsc.disabled[partition - 1], partitionStatus[partition - 1].locked);
+            ESP_LOGI(TAG, "Writing keys to partition %ld, partition disabled: %d , partition locked: %d",  partition, dsc.disabled[partition - 1], partitionStatus[partition - 1].locked);
     #else
-        Serial.printf("Writing cmd to partition %d, partition disabled: %d , partition locked: %d\n",  partition, dsc.disabled[partition - 1], partitionStatus[partition - 1].locked); 
+        Serial.printf("Writing keys to partition %d, partition disabled: %d , partition locked: %d\n",  partition, dsc.disabled[partition - 1], partitionStatus[partition - 1].locked); 
     #endif
 }
      // if (dsc.disabled[partition - 1])
@@ -2514,25 +2516,25 @@ void DSCkeybushome::update()
         lcdLine2 = FCS("(5 digits)");
         break;
       case 0xEA:
-        lcdLine1 = FCS("Input hex:");
+        lcdLine1 = FCS("Input hex (*):");
         partitionStatus[partition].digits = 2;
         partitionStatus[partition].hex = true;
         lcdLine2 = FCS("(2 digits)");
         break;
       case 0xEB:
-        lcdLine1 = FCS("Input hex:");
+        lcdLine1 = FCS("Input hex (*):");
         partitionStatus[partition].digits = 4;
         partitionStatus[partition].hex = true;
         lcdLine2 = FCS("(4 digits)");
         break;
       case 0xEC:
-        lcdLine1 = FCS("Input hex:");
+        lcdLine1 = FCS("Input hex (*):");
         partitionStatus[partition].digits = 6;
         partitionStatus[partition].hex = true;
         lcdLine2 = FCS("(6 digits)");
         break;
       case 0xED:
-        lcdLine1 = FCS("Input hex:");
+        lcdLine1 = FCS("Input hex (*):");
         partitionStatus[partition].digits = 32;
         partitionStatus[partition].hex = true;
         lcdLine2 = FCS("(32 digits)  ");
@@ -2649,7 +2651,7 @@ void DSCkeybushome::update()
           int y;
           char c;
           if (partitionStatus[partition].hexMode)
-            lcdLine1 = FC("*");
+            lcdLine1 = FC("(*) 1=A 6=F");
 
           if (partitionStatus[partition].decimalInput)
           {
