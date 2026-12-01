@@ -2516,25 +2516,25 @@ void DSCkeybushome::update()
         lcdLine2 = FCS("(5 digits)");
         break;
       case 0xEA:
-        lcdLine1 = FCS("Input hex (*):");
+        lcdLine1 = FCS("Input hex:");
         partitionStatus[partition].digits = 2;
         partitionStatus[partition].hex = true;
         lcdLine2 = FCS("(2 digits)");
         break;
       case 0xEB:
-        lcdLine1 = FCS("Input hex (*):");
+        lcdLine1 = FCS("Input hex:");
         partitionStatus[partition].digits = 4;
         partitionStatus[partition].hex = true;
         lcdLine2 = FCS("(4 digits)");
         break;
       case 0xEC:
-        lcdLine1 = FCS("Input hex (*):");
+        lcdLine1 = FCS("Input hex:");
         partitionStatus[partition].digits = 6;
         partitionStatus[partition].hex = true;
         lcdLine2 = FCS("(6 digits)");
         break;
       case 0xED:
-        lcdLine1 = FCS("Input hex (*):");
+        lcdLine1 = FCS("Input hex:");
         partitionStatus[partition].digits = 32;
         partitionStatus[partition].hex = true;
         lcdLine2 = FCS("(32 digits)  ");
@@ -2650,11 +2650,12 @@ void DSCkeybushome::update()
           lcdLine2 = " ";
           int y;
           char c;
-          if (partitionStatus[partition].hexMode)
+          if (partitionStatus[partition].hexMode) {
             if (partitionStatus[partition].digits < 16)
-              lcdLine1 = FC("(*) 1=A 6=F");
+              lcdLine1 = FC("Input hex *:");
             else
               lcdLine1 = FC("*");
+          }
           if (partitionStatus[partition].decimalInput)
           {
             if (partitionStatus[partition].digits == 2)
