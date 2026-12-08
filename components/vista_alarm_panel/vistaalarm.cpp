@@ -327,13 +327,24 @@ void vistaECPHome::publishTextState(const std::string &idstr, uint8_t num, std::
       s.is_binary=is_binary;
       s.id_type=id_type;
 
-        
+
+
+#if ESPHOME_VERSION_CODE < VERSION_CODE(2026, 12, 0)
         if (is_binary) 
         {
           s.hash = reinterpret_cast<binary_sensor::BinarySensor  *>(obj)->get_object_id_hash();
         } else {
           s.hash = reinterpret_cast<text_sensor::TextSensor *>(obj)->get_object_id_hash();
         }
+#else
+        if (is_binary) 
+        {
+          s.hash = reinterpret_cast<binary_sensor::BinarySensor  *>(obj)->get_entity_key();
+        } else {
+          s.hash = reinterpret_cast<text_sensor::TextSensor *>(obj)->get_entity_key();
+        }
+#endif
+        
          
       if (serial == 0 ) 
         getRFSerial(&s);
@@ -789,7 +800,7 @@ void vistaECPHome::setup()
 #endif
       } else if (_debug > 0) {
 #if defined(ARDUINO_MQTT)
-        Serial.printf("Writing cmd to partition %d\n",  partition);
+        Serial.printf("Writing keys to partition %d\n",  partition);
 #else
     ESP_LOGD(TAG, "Writing cmd to partition %ld",  partition);
 #endif

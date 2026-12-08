@@ -243,16 +243,14 @@ async def to_code(config):
     old_dir = CORE.relative_build_path("src")    
     # if config[CONF_CLEAN] or os.path.exists(old_dir / 'vistaalarm.h'):
     #     real_clean_build()
-    input_type=0
-    if config[CONF_INPUT_MON] == "INPUT_PULLUP":
-        input_type=2
-    if config[CONF_INPUT_MON] == "INPUT_PULLDOWN":
-        if not CORE.is_esp8266:
-            input_type=3
+
+    input_mon = config[CONF_INPUT_MON]
+    if input_mon == "INPUT_PULLDOWN" and CORE.is_esp8266:
+        input_mon = "INPUT"
+
     # if  config[CONF_USEASYNC]:
     #     cg.add_define("USETASK")
-    var = cg.new_Pvariable(config[CONF_ID],config[CONF_KEYPAD1],config[CONF_RXPIN],config[CONF_TXPIN],config[CONF_MONITORPIN],config[CONF_MAXZONES],config[CONF_MAXPARTITIONS],config[CONF_INVERT_RX],config[CONF_INVERT_TX],config[CONF_INVERT_MON],cg.RawExpression(config[CONF_INPUT_RX]),input_type)
-    
+    var = cg.new_Pvariable(config[CONF_ID],config[CONF_KEYPAD1],config[CONF_RXPIN],config[CONF_TXPIN],config[CONF_MONITORPIN],config[CONF_MAXZONES],config[CONF_MAXPARTITIONS],config[CONF_INVERT_RX],config[CONF_INVERT_TX],config[CONF_INVERT_MON],cg.RawExpression(config[CONF_INPUT_RX]),cg.RawExpression(input_mon))
     if CONF_DISABLE_RETRY in config and config[CONF_DISABLE_RETRY]:
        cg.add_define("VISTA_DISABLE_RETRIES")
 
