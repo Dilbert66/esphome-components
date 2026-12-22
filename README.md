@@ -84,6 +84,7 @@ telegram_bot:
   bot_id: "123467890:SAMPLETELEGRAMBOTKEYSAMPLETELEGRAM"  #can also use a lambda value.
   chat_id: "123455222" #default chat id to send to. Can also be a group id or a lambda value.
   bot_enable: true #if you dont need to have the receive bot set to false. Only publish action will be available.
+  #verify_ssl: true #default. ESP32 only: verify the server certificate. Setting it to false saves about 22KB of flash, but anyone controlling the network can then read your bot token and send fake commands.
   allowed_chat_ids:  #chat id's that are allowed to send cmds. Can also be group id's. Use "*" to allow all.
     - "12345522"
     - "-2255221"

@@ -64,6 +64,7 @@ CONF_URL="url"
 CONF_CACHE_TIME="cache_time"
 CONF_SKIP_FIRST="skip_first"
 CONF_STACK_SIZE="stack_size"
+CONF_VERIFY_SSL="verify_ssl"
 KEY_ESP32 = "esp32"
 KEY_SDKCONFIG_OPTIONS = "sdkconfig_options"
 SDK_STACK_SIZE="CONFIG_ESP_MAIN_TASK_STACK_SIZE"
@@ -106,6 +107,9 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional(CONF_BOT_NAME,default=""):cv.string_strict,
             cv.Optional(CONF_SKIP_FIRST,default=False):cv.boolean,
             cv.Optional(CONF_STACK_SIZE):cv.int_,
+            # ESP32: verify the server certificate. Disabling saves about 22 KB of flash, but lets
+            # anyone controlling the network read the bot token and send fake commands
+            cv.Optional(CONF_VERIFY_SSL,default=True):cv.boolean,
             cv.Optional(CONF_ON_MESSAGE): automation.validate_automation(
                 {
                     cv.GenerateID(CONF_TRIGGER_ID): cv.declare_id(TelegramMessageTrigger),
@@ -334,6 +338,21 @@ async def to_code(config):
     #         stack=config[CONF_STACK_SIZE]
     #     CORE.data[KEY_ESP32][KEY_SDKCONFIG_OPTIONS][SDK_STACK_SIZE] = stack * 1024
   
+    if CORE.is_esp32 and not config[CONF_VERIFY_SSL]:
+        _LOGGER.warning(
+            "telegram_bot: verify_ssl is off, anyone controlling the network can read "
+            "the bot token and send fake commands"
+        )
+    elif CORE.is_esp32:
+        # Root CAs used to verify the Telegram server. ESPHome versions without this
+        # helper leave the bundle at the ESP-IDF default (enabled).
+        try:
+            from esphome.components.esp32 import require_certificate_bundle
+        except ImportError:
+            pass
+        else:
+            require_certificate_bundle()
+
     var = cg.new_Pvariable(config[CONF_ID])
     await cg.register_component(var, config)
     if CONF_ALLOWED_IDS in config:
@@ -347,6 +366,7 @@ async def to_code(config):
         cg.add(var.set_send_enable(config[CONF_ENABLESEND]))
     cg.add(var.set_bot_name(config[CONF_BOT_NAME]))
     cg.add(var.set_skip_first(config[CONF_SKIP_FIRST]))
+    cg.add(var.set_verify_ssl(config[CONF_VERIFY_SSL]))
     
     if CONF_CHAT_ID in config and config[CONF_CHAT_ID]:
         if (cg.is_template(config[CONF_CHAT_ID])):

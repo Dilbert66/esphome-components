@@ -210,6 +210,7 @@ namespace esphome
       void set_bot_enable(bool enable) { enableBot_ = enable; }
       void set_send_enable(bool enable) { enableSend_ = enable; }
       void set_skip_first(bool skip) {skipFirst_= skip;}
+      void set_verify_ssl(bool verify) { verifySsl_ = verify; }
       bool get_bot_status() { return enableBot_; }
       bool get_send_status() { return enableSend_; }
       bool get_connect_error() { return connectError_;}
@@ -265,6 +266,7 @@ namespace esphome
 
       bool enableBot_ = false;
       bool enableSend_ = true;
+      bool verifySsl_ = true;
       bool sending_ = false;
       bool connected_ = false;
       std::string connectErrorMessage_{};

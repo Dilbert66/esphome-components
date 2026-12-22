@@ -1875,8 +1875,13 @@ void mg_http_serve_ssi(struct mg_connection *c, const char *root,
 
 
 
+// ESPHome addition: set mg_tls_opts::ca to this value to verify the server
+// against the ESP-IDF certificate bundle (ESP32 + MbedTLS only). TLS init fails
+// if the bundle is not compiled in; it never falls back to an unverified link.
+#define MG_TLS_CA_ESP_BUNDLE "esp_crt_bundle"
+
 struct mg_tls_opts {
-  struct mg_str ca;       // PEM or DER
+  struct mg_str ca;       // PEM or DER, or MG_TLS_CA_ESP_BUNDLE
   struct mg_str cert;     // PEM or DER
   struct mg_str key;      // PEM or DER
   struct mg_str name;     // If not empty, enable host name verification

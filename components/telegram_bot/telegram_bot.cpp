@@ -365,6 +365,11 @@ namespace esphome
           ESP_LOGD(TAG, "TLS init - Before: freeheap: %5lu,minheap: %5lu,maxfree:%5d", esp_get_free_heap_size(), esp_get_minimum_free_heap_size(), heap_caps_get_largest_free_block(8));
          #endif
           struct mg_tls_opts opts = {.name = host};
+          #if defined(USE_ESP32)
+          // Verify the server certificate and host name against the ESP-IDF root CA bundle
+          if (verifySsl_)
+            opts.ca = mg_str(MG_TLS_CA_ESP_BUNDLE);
+          #endif
           mg_tls_init(c, &opts);
           if (c->tls == NULL)
           {
