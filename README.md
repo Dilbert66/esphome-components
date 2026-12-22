@@ -186,6 +186,19 @@ telegram_bot:
 
 ```
 
+To change a message that the bot sent itself, give it a tag and use the tag instead of message_id in telegram.edit_message, telegram.edit_reply_markup or telegram.delete_message. It refers to the last message published with that tag. Tags are lost on reboot.
+```
+        - telegram.publish:
+            tag: door
+            message: "Someone is at the door"
+            inline_keyboard: "[[{'text':'Open','callback_data':'open'}]]"
+        #later
+        - telegram.edit_message:
+            tag: door
+            chat_id: "123455222"
+            message: "The visitor has left" #without inline_keyboard the buttons are removed
+```
+
 Sample telegram publish actions.  message=string or !lambda. 
 ```
   - platform: template

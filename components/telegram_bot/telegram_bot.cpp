@@ -95,6 +95,7 @@ namespace esphome
       omsg.msg = builder.serialize();
       //printf("out=%s\n",omsg.msg.c_str());
       omsg.type = out.type;
+      omsg.tag = out.tag;
       messages_.push(omsg);
 
     }
@@ -234,7 +235,7 @@ namespace esphome
             x->args = "";
             if (!isAllowed(x->chat_id))
             {
-              ESP_LOGE("Chat id %s not allowed to send to bot", x->chat_id.c_str());
+              ESP_LOGE(TAG, "Chat id %s not allowed to send to bot", x->chat_id.c_str());
               return true;
             }
             parseArgs(*x);
@@ -288,6 +289,16 @@ namespace esphome
         ESP_LOGE(TAG, "Error response from server: %s", payload);
         ESP_LOGD(TAG, "Removed errored message %s", msg.msg.c_str());
       }
+      if (msg.type == mtSendMessage && msg.tag != "")
+      {
+        // Do not let later edits change an older message if this one was not sent
+        if (ok)
+          tags_[msg.tag] = root["result"]["message_id"].as<int>();
+        else
+          tags_.erase(msg.tag);
+      }
+      else if (msg.type == mtDeleteMessage && ok)
+        tags_.erase(msg.tag);
       messages_.pop();
       return true;
     }
@@ -519,9 +530,19 @@ namespace esphome
 
     void WebNotify::sendNextMessage()
     {
-      while (!messages_.empty() && messages_.front().type == mtSwitch)
+      // Messages are sent in order, one at a time: when an edit gets here, the message it
+      // refers to by tag has already been answered and its message_id is known.
+      while (!messages_.empty())
       {
         outMessage outmsg = messages_.front();
+        if (outmsg.type != mtSwitch)
+        {
+          if (outmsg.tag == "" || outmsg.type == mtSendMessage || tags_.count(outmsg.tag))
+            break;
+          ESP_LOGW(TAG, "No message with tag '%s', skipped", outmsg.tag.c_str());
+          messages_.pop();
+          continue;
+        }
         messages_.pop();
         #if defined(USE_ESP32)
         if (outmsg.state)
@@ -534,7 +555,11 @@ namespace esphome
       if (!messages_.empty())
       {
         // Stays in the queue until the server responds
-        sendPost(send_.c, messages_.front().type, messages_.front().msg);
+        const outMessage &msg = messages_.front();
+        std::string body = msg.msg;
+        if (msg.tag != "" && msg.type != mtSendMessage)
+          body = "{\"message_id\":" + std::to_string(tags_[msg.tag]) + "," + body.substr(1);
+        sendPost(send_.c, msg.type, body);
         setBusy(send_, SEND_TIMEOUT);
       }
       else if (!keepConnection_)

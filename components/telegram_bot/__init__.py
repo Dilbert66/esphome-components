@@ -57,6 +57,7 @@ CONF_ONE_TIME_KEYBOARD="one_time_keyboard"
 CONF_CALLBACK_ID="callback_query_id"
 CONF_SHOW_ALERT="show_alert"
 CONF_MESSAGE_ID="message_id"
+CONF_TAG="tag"
 CONF_TITLE="title"
 CONF_SELECTIVE="selective"
 CONF_FORCE="force"
@@ -147,6 +148,8 @@ TELEGRAM_PUBLISH_ACTION_SCHEMA = cv.Schema(
         cv.Optional(CONF_RESIZE_KEYBOARD): cv.templatable(cv.boolean),
         cv.Optional(CONF_ONE_TIME_KEYBOARD): cv.templatable(cv.boolean),
         cv.Optional(CONF_FORCE): cv.templatable(cv.boolean),
+        # Later edits and deletes can refer to the message by this tag instead of message_id
+        cv.Optional(CONF_TAG): cv.templatable(cv.string),
 
     }
 )
@@ -193,6 +196,9 @@ async def telegram_publish_action_to_code(config, action_id, template_arg, args)
     if CONF_FORCE in config:
         template_ = await cg.templatable(config[CONF_FORCE], args, cg.bool_)
         cg.add(var.set_force(template_))
+    if CONF_TAG in config:
+        template_ = await cg.templatable(config[CONF_TAG], args, cg.std_string)
+        cg.add(var.set_tag(template_))
     return var
 
 
@@ -231,12 +237,16 @@ async def telegram_answer_callback_action_to_code(config, action_id, template_ar
     return var
 
 
-TELEGRAM_DELETE_MESSAGE_ACTION_SCHEMA = cv.Schema(
-    {
-        cv.GenerateID(): cv.use_id(WebNotify),
-        cv.Required(CONF_CHAT_ID): cv.templatable(cv.string),
-        cv.Required(CONF_MESSAGE_ID): cv.templatable(cv.string),
-    }
+TELEGRAM_DELETE_MESSAGE_ACTION_SCHEMA = cv.All(
+    cv.Schema(
+        {
+            cv.GenerateID(): cv.use_id(WebNotify),
+            cv.Required(CONF_CHAT_ID): cv.templatable(cv.string),
+            cv.Optional(CONF_MESSAGE_ID): cv.templatable(cv.string),
+            cv.Optional(CONF_TAG): cv.templatable(cv.string),
+        }
+    ),
+    cv.has_exactly_one_key(CONF_MESSAGE_ID, CONF_TAG),
 )
 
 @automation.register_action(
@@ -247,20 +257,28 @@ async def telegram_delete_message_action_to_code(config, action_id, template_arg
     var = cg.new_Pvariable(action_id, template_arg, paren)
     template_ = await cg.templatable(config[CONF_CHAT_ID], args, cg.std_string)
     cg.add(var.set_chat_id(template_))
-    template_ = await cg.templatable(config[CONF_MESSAGE_ID], args, cg.std_string)
-    cg.add(var.set_message_id(template_))
+    if CONF_MESSAGE_ID in config:
+        template_ = await cg.templatable(config[CONF_MESSAGE_ID], args, cg.std_string)
+        cg.add(var.set_message_id(template_))
+    if CONF_TAG in config:
+        template_ = await cg.templatable(config[CONF_TAG], args, cg.std_string)
+        cg.add(var.set_tag(template_))
     return var
 
 
-TELEGRAM_EDIT_REPLY_MARKUP_ACTION_SCHEMA = cv.Schema(
-    {
-        cv.GenerateID(): cv.use_id(WebNotify),
-        cv.Optional(CONF_CHAT_ID): cv.templatable(cv.string),
-        cv.Required(CONF_MESSAGE_ID): cv.templatable(cv.string),
-        cv.Optional(CONF_INLINE_KEYBOARD): cv.templatable(cv.string),
-        cv.Optional(CONF_DISABLE_WEB_PREVIEW): cv.templatable(cv.boolean),
+TELEGRAM_EDIT_REPLY_MARKUP_ACTION_SCHEMA = cv.All(
+    cv.Schema(
+        {
+            cv.GenerateID(): cv.use_id(WebNotify),
+            cv.Optional(CONF_CHAT_ID): cv.templatable(cv.string),
+            cv.Optional(CONF_MESSAGE_ID): cv.templatable(cv.string),
+            cv.Optional(CONF_TAG): cv.templatable(cv.string),
+            cv.Optional(CONF_INLINE_KEYBOARD): cv.templatable(cv.string),
+            cv.Optional(CONF_DISABLE_WEB_PREVIEW): cv.templatable(cv.boolean),
 
-    }
+        }
+    ),
+    cv.has_exactly_one_key(CONF_MESSAGE_ID, CONF_TAG),
 )
 
 @automation.register_action(
@@ -270,11 +288,15 @@ async def telegram_edit_reply_markup_action_to_code(config, action_id, template_
     paren = await cg.get_variable(config[CONF_ID])
     var = cg.new_Pvariable(action_id, template_arg, paren)
     #args_ = args + [(cg.JsonObject, "root")]
-    if CONF_CHAT_ID:
+    if CONF_CHAT_ID in config:
         template_ = await cg.templatable(config[CONF_CHAT_ID], args, cg.std_string)
-    cg.add(var.set_chat_id(template_))
-    template_ = await cg.templatable(config[CONF_MESSAGE_ID], args, cg.std_string)
-    cg.add(var.set_message_id(template_))
+        cg.add(var.set_chat_id(template_))
+    if CONF_MESSAGE_ID in config:
+        template_ = await cg.templatable(config[CONF_MESSAGE_ID], args, cg.std_string)
+        cg.add(var.set_message_id(template_))
+    if CONF_TAG in config:
+        template_ = await cg.templatable(config[CONF_TAG], args, cg.std_string)
+        cg.add(var.set_tag(template_))
     if CONF_INLINE_KEYBOARD in config:
         template_ = await cg.templatable(config[CONF_INLINE_KEYBOARD], args, cg.std_string)
         cg.add(var.set_inline_keyboard(template_))
@@ -284,18 +306,22 @@ async def telegram_edit_reply_markup_action_to_code(config, action_id, template_
     return var
 
 
-TELEGRAM_EDIT_MESSAGE_ACTION_SCHEMA = cv.Schema(
-    {
-        cv.GenerateID(): cv.use_id(WebNotify),
-        cv.Required(CONF_CHAT_ID): cv.templatable(cv.string),
-        cv.Required(CONF_MESSAGE): cv.templatable(cv.string),
-        cv.Optional(CONF_INLINE_KEYBOARD): cv.templatable(cv.string),
-        cv.Optional(CONF_PARSE_MODE): cv.templatable(cv.string),
-        cv.Optional(CONF_TITLE): cv.templatable(cv.string),
-        cv.Required(CONF_MESSAGE_ID): cv.templatable(cv.string),
-        cv.Optional(CONF_DISABLE_WEB_PREVIEW): cv.templatable(cv.boolean),
+TELEGRAM_EDIT_MESSAGE_ACTION_SCHEMA = cv.All(
+    cv.Schema(
+        {
+            cv.GenerateID(): cv.use_id(WebNotify),
+            cv.Required(CONF_CHAT_ID): cv.templatable(cv.string),
+            cv.Required(CONF_MESSAGE): cv.templatable(cv.string),
+            cv.Optional(CONF_INLINE_KEYBOARD): cv.templatable(cv.string),
+            cv.Optional(CONF_PARSE_MODE): cv.templatable(cv.string),
+            cv.Optional(CONF_TITLE): cv.templatable(cv.string),
+            cv.Optional(CONF_MESSAGE_ID): cv.templatable(cv.string),
+            cv.Optional(CONF_TAG): cv.templatable(cv.string),
+            cv.Optional(CONF_DISABLE_WEB_PREVIEW): cv.templatable(cv.boolean),
 
-    }
+        }
+    ),
+    cv.has_exactly_one_key(CONF_MESSAGE_ID, CONF_TAG),
 )
 
 @automation.register_action(
@@ -309,8 +335,12 @@ async def telegram_edit_message_action_to_code(config, action_id, template_arg, 
     cg.add(var.set_chat_id(template_))
     template_ = await cg.templatable(config[CONF_MESSAGE], args, cg.std_string)
     cg.add(var.set_message(template_))
-    template_ = await cg.templatable(config[CONF_MESSAGE_ID], args, cg.std_string)
-    cg.add(var.set_message_id(template_))
+    if CONF_MESSAGE_ID in config:
+        template_ = await cg.templatable(config[CONF_MESSAGE_ID], args, cg.std_string)
+        cg.add(var.set_message_id(template_))
+    if CONF_TAG in config:
+        template_ = await cg.templatable(config[CONF_TAG], args, cg.std_string)
+        cg.add(var.set_tag(template_))
     if CONF_PARSE_MODE in config:
         template_ = await cg.templatable(config[CONF_PARSE_MODE], args, cg.std_string)
         cg.add(var.set_parse_mode(template_))

@@ -8,6 +8,7 @@
 #include "esphome/components/mg_lib/mongoose.h"
 #include <vector>
 #include <algorithm>
+#include <map>
 #include <queue>
 #ifdef USE_ESP32
 #include <deque>
@@ -252,6 +253,7 @@ namespace esphome
         void *f;
         bool state;
         msgtype type;
+        std::string tag;
       };
 
       #ifdef USETASK
@@ -315,6 +317,7 @@ namespace esphome
       void sendPost(struct mg_connection *c, msgtype type, const std::string &body);
       bool processResponse(const char *payload);
       std::queue<outMessage> messages_;
+      std::map<std::string, int> tags_; // message_id of the last message published with each tag
       std::vector<std::string> allowed_chat_ids_;
       bool isAllowed(std::string chat_id);
       void parseArgs(RemoteData &x);
@@ -336,6 +339,7 @@ namespace esphome
       TEMPLATABLE_VALUE(std::string, inline_keyboard)
       TEMPLATABLE_VALUE(std::string, parse_mode)
       TEMPLATABLE_VALUE(std::string, title)
+      TEMPLATABLE_VALUE(std::string, tag)
       TEMPLATABLE_VALUE(bool, disable_notification)
       TEMPLATABLE_VALUE(bool, disable_web_page_preview)
       TEMPLATABLE_VALUE(bool, resize_keyboard)
@@ -381,6 +385,7 @@ namespace esphome
           y->text = this->title_.value(x...) + "\n" + y->text;
         if (this->force_.value(x...))
           y->force = this->force_.value(x...);
+        y->tag = this->tag_.value(x...);
         y->type = mtSendMessage;
         this->parent_->publish(*y);
         delete y;
@@ -431,6 +436,7 @@ namespace esphome
       TelegramDeleteMessageAction(WebNotify *parent) : parent_(parent) {}
       TEMPLATABLE_VALUE(std::string, chat_id)
       TEMPLATABLE_VALUE(std::string, message_id)
+      TEMPLATABLE_VALUE(std::string, tag)
 #if ESPHOME_VERSION_CODE >= VERSION_CODE(2025, 11, 0)
   void play(const Ts&... x) override
 #else
@@ -441,6 +447,7 @@ namespace esphome
          SendData * y = new SendData;
         y->chat_id = this->chat_id_.value(x...);
         y->message_id = this->message_id_.value(x...);
+        y->tag = this->tag_.value(x...);
 
         y->type = mtDeleteMessage;
         this->parent_->publish(*y);
@@ -462,6 +469,7 @@ namespace esphome
       TEMPLATABLE_VALUE(std::string, parse_mode)
       TEMPLATABLE_VALUE(std::string, title)
       TEMPLATABLE_VALUE(std::string, message_id)
+      TEMPLATABLE_VALUE(std::string, tag)
       TEMPLATABLE_VALUE(bool, disable_web_page_preview)
       TEMPLATABLE_VALUE(std::string, reply_markup)
 
@@ -484,6 +492,7 @@ namespace esphome
           y->disable_web_page_preview = this->disable_web_page_preview_.value(x...);
         y->text = this->message_.value(x...);
         y->message_id = this->message_id_.value(x...);
+        y->tag = this->tag_.value(x...);
         if (this->title_.value(x...) != "")
           y->text = this->title_.value(x...) + "\n" + y->text;
         y->type = mtEditMessageText;
@@ -502,6 +511,7 @@ namespace esphome
       TelegramEditReplyMarkupAction(WebNotify *parent) : parent_(parent) {}
       TEMPLATABLE_VALUE(std::string, chat_id)
       TEMPLATABLE_VALUE(std::string, message_id)
+      TEMPLATABLE_VALUE(std::string, tag)
       TEMPLATABLE_VALUE(std::string, reply_markup)
       TEMPLATABLE_VALUE(std::string, inline_keyboard)
       TEMPLATABLE_VALUE(bool, disable_web_page_preview)
@@ -516,6 +526,8 @@ namespace esphome
         //SendData y;
          SendData * y = new SendData;
         y->chat_id = this->chat_id_.value(x...);
+        if (y->chat_id == "")
+          y->chat_id = this->parent_->telegramUserId_;
         if (this->inline_keyboard_.value(x...) != "")
           y->reply_markup = "{'inline_keyboard':" + std::move(this->inline_keyboard_.value(x...)) + "}";
         if (this->reply_markup_.value(x...) != "")
@@ -523,7 +535,7 @@ namespace esphome
         if (this->disable_web_page_preview_.value(x...))
           y->disable_web_page_preview = this->disable_web_page_preview_.value(x...);
         y->message_id = this->message_id_.value(x...);
-        y->text = this->message_.value(x...);
+        y->tag = this->tag_.value(x...);
         y->type = mtEditMessageReplyMarkup;
         this->parent_->publish(*y);
         delete y;
