@@ -65,6 +65,7 @@ CONF_CACHE_TIME="cache_time"
 CONF_SKIP_FIRST="skip_first"
 CONF_STACK_SIZE="stack_size"
 CONF_VERIFY_SSL="verify_ssl"
+CONF_KEEP_CONNECTION="keep_connection"
 KEY_ESP32 = "esp32"
 KEY_SDKCONFIG_OPTIONS = "sdkconfig_options"
 SDK_STACK_SIZE="CONFIG_ESP_MAIN_TASK_STACK_SIZE"
@@ -89,8 +90,8 @@ def _consume_telegram_client_sockets(config: ConfigType) -> ConfigType:
     """Register socket needs for telegram component."""
     from esphome.components import socket
 
-    # Telegram needs 1 client connections
-    sockets_needed = 1
+    # Telegram needs 1 client connection, or 2 with keep_connection: getUpdates and sending
+    sockets_needed = 2 if config[CONF_KEEP_CONNECTION] else 1
     socket.consume_sockets(sockets_needed, "telegram_bot")(config)
     return config
 
@@ -110,6 +111,9 @@ CONFIG_SCHEMA = cv.All(
             # ESP32: verify the server certificate. Disabling saves about 22 KB of flash, but lets
             # anyone controlling the network read the bot token and send fake commands
             cv.Optional(CONF_VERIFY_SSL,default=True):cv.boolean,
+            # Keep a second connection for sending open: messages go out without a TLS handshake,
+            # at the cost of about 27 KB of heap
+            cv.Optional(CONF_KEEP_CONNECTION,default=False):cv.boolean,
             cv.Optional(CONF_ON_MESSAGE): automation.validate_automation(
                 {
                     cv.GenerateID(CONF_TRIGGER_ID): cv.declare_id(TelegramMessageTrigger),
@@ -367,6 +371,7 @@ async def to_code(config):
     cg.add(var.set_bot_name(config[CONF_BOT_NAME]))
     cg.add(var.set_skip_first(config[CONF_SKIP_FIRST]))
     cg.add(var.set_verify_ssl(config[CONF_VERIFY_SSL]))
+    cg.add(var.set_keep_connection(config[CONF_KEEP_CONNECTION]))
     
     if CONF_CHAT_ID in config and config[CONF_CHAT_ID]:
         if (cg.is_template(config[CONF_CHAT_ID])):
