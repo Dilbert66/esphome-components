@@ -1,14 +1,40 @@
-// for project documentation visit https://github.com/Dilbert66/esphome-dsckeybus
+// DSC PowerSeries/Classic alarm panel component for ESPHome.
+// For project documentation visit https://github.com/Dilbert66/esphome-dsckeybus
+//
+// The dscKeybusInterface library reads and writes the Keybus. This file sits on top of it and:
+//   - publishes panel, partition and zone state to the ESPHome sensors
+//   - emulates an LCD keypad (two text lines plus the '<' '>' '*' '#' navigation keys)
+//   - offers arm/disarm/keypress services through the ESPHome API and MQTT
+//   - decodes the panel's event log into text
+//
+// Layout of this file:
+//    1. Status codes and local helpers
+//    2. Sensor publishing
+//    3. Construction and configuration
+//    4. Zone/sensor records
+//    5. Setup and Keybus start
+//    6. Commands from the user (services, MQTT, key presses)
+//    7. Keypad menus: handling of key presses
+//    8. Keypad menus: finding the next/previous item
+//    9. Main loop
+//   10. Keypad display
+//   11. Panel command processing
+//   12. Event log decoding
+//   13. Status descriptions
+//
+// Partition numbering: "partition" is 1-based in the public functions, the publish functions and the
+// menu/zone helpers. It is 0-based in setStatus(), the functions that build the display, and wherever it
+// indexes an array directly. Functions that take the 0-based form say so.
 
 #include "dscAlarm.h"
-#if !defined(ARDUINO_MQTT)
 #include "esphome/components/network/util.h"
-#endif
 
-#if defined(ESP32) 
+#if defined(ESP32)
 #include <esp_chip_info.h>
 #include <esp_task_wdt.h>
 #endif
+
+#include <cstdarg>
 
 static const char *const TAG = "dscalarm";
 
@@ -24,5033 +50,292 @@ void disconnectKeybus()
   forceDisconnect = true;
 }
 
-#if !defined(ARDUINO_MQTT)
 namespace esphome
 {
-  namespace alarm_panel
-  {
+namespace alarm_panel
+{
 
+// The ESP8266 has to copy flash (PROGMEM) strings to RAM before use. The ESP32 can read them in place.
+//   FC(s)  - s is a pointer to a string that is already in flash
+//   FCS(s) - s is a string literal, which this macro places in flash
+// On the ESP8266 the result is a temporary: use it within the same statement or copy it to a std::string.
 #if defined(ESP8266)
 #define FC(s) (String(FPSTR(s)).c_str())
-#define FCS(s) (String(PSTR(s)).c_str()) 
+#define FCS(s) (String(PSTR(s)).c_str())
 #else
-#define FC(s) ((const char*)(s))
-#define FCS(s) ((const char*)(s))
+#define FC(s) ((const char *)(s))
+#define FCS(s) ((const char *)(s))
 #endif
 
+// ---------------------------------------------------------------------------------------------------
+// 1. Status codes and local helpers
+// ---------------------------------------------------------------------------------------------------
 
+namespace
+{
 
+// Partition status codes (dsc.status[]) that this file acts on. They tell what the keypad is showing.
+// Every known code and its text is listed in describeStatus() and statusText().
+constexpr byte KP_FIRST_ARMED = 0x04; // codes below this one are the ready / zones open states
+constexpr byte KP_ALARM = 0x11;
+constexpr byte KP_DISARMED = 0x3E;
+constexpr byte KP_QUICK_EXIT = 0x8B; // codes above this one are menus, prompts and programming
+constexpr byte KP_MAIN_MENU = 0x9E;
+constexpr byte KP_ENTER_ACCESS_CODE = 0x9F;
+constexpr byte KP_BYPASS_MENU = 0xA0;
+constexpr byte KP_TROUBLE_MENU = 0xA1;
+constexpr byte KP_ALARM_MEMORY = 0xA2;
+constexpr byte KP_ACCESS_CODE_MENU = 0xA6;
+constexpr byte KP_USER_MENU = 0xA9;
+constexpr byte KP_ENTER_DATE_TIME = 0xAA;
+constexpr byte KP_ENTER_AUTO_ARM_TIME = 0xAB;
+constexpr byte KP_OUTPUT_MENU = 0xB2;
+constexpr byte KP_LOW_BATTERY_ZONES = 0xBA;
+constexpr byte KP_FAULTED_ZONES = 0xC6;
+constexpr byte KP_SERVICE_MENU = 0xC8;
+constexpr byte KP_ZONE_OPTIONS = 0xEE;
 
+// partitionType::responseStatus value: '#' was sent, so ignore the first menu response that follows
+constexpr byte RESPONSE_SKIP_NEXT = 0xFF;
+// partitionType::currentSelection value: '#' was pressed, nothing is selected
+constexpr byte SELECTION_NONE = 0xFF;
+
+// Keypad lights (dsc.lights[])
+constexpr byte LIGHT_BYPASS = 0x08;
+constexpr byte LIGHT_TROUBLE = 0x10;
+
+// Pages of the status menu, shown while disarmed. These index statusMenu[].
+constexpr byte PAGE_READY = 1;
+constexpr byte PAGE_TROUBLE = 2;
+constexpr byte PAGE_BYPASS = 3;
+constexpr byte PAGE_ALARMS = 4;
+constexpr byte PAGE_OPEN_ZONES = 5;
+
+constexpr byte EVENT_VIEWER_ITEM = 6; // "Event Buffer" in userMenu[]
+constexpr byte MAX_USER_CODE = 95;
+
+// Timeouts, in milliseconds
+constexpr unsigned long BEEP_TIMEOUT = 2000;         // reset the beep sensors to 0
+constexpr unsigned long KEYPAD_IN_USE_TIME = 3000;   // a menu that opens later than this after our last key isn't ours
+constexpr unsigned long MENU_TIMEOUT = 10000;        // return to the default status page
+constexpr unsigned long CONNECT_TIMEOUT = 15000;     // report the panel as offline
+constexpr unsigned long FIRST_REFRESH_DELAY = 10000; // after start: publish everything
+constexpr unsigned long FIRST_TROUBLE_FETCH_DELAY = 20000; // after start: ask the panel for its troubles
+constexpr unsigned long TROUBLE_FETCH_INTERVAL = 20000;    // minimum time between fetches when the light changes
+
+// Lets other tasks run, so that long processing doesn't trip the watchdog.
+void yieldToSystem()
+{
+#if defined(USE_ESP_IDF)
+  taskYIELD();
+#elif defined(ESP8266) || defined(ESP32)
+  yield();
 #endif
-    DSCkeybushome *alarmPanelPtr;
+}
+
+// printf-style formatting for one LCD line. Longer text is cut at 49 characters.
+std::string formatLine(const char *format, ...)
+{
+  char line[50];
+  va_list args;
+  va_start(args, format);
+  vsnprintf(line, sizeof(line), format, args);
+  va_end(args);
+  return line;
+}
+
+// Previous/next index in a fixed list of menu items, wrapping around at the ends.
+byte previousItem(byte current, byte count)
+{
+  if (current == 0 || current >= count)
+    return count - 1;
+  return current - 1;
+}
+
+byte nextItem(byte current, byte count) { return current >= count - 1 ? 0 : current + 1; }
+
+// Positions that take a digit ('X') in the data entry fields that have gaps between the digits.
+// Fields shorter than the template only use the start of it.
+const char *dataEntryTemplate(byte status)
+{
+  switch (status)
+  {
+  case KP_ENTER_DATE_TIME: return "XXXX    XXXXXX  XXXXXXXXXXXXXXXX";
+  case KP_ENTER_AUTO_ARM_TIME: return "XXXX                            ";
+  default: return "XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX";
+  }
+}
+
+// Index in dsc.pgmBuffer.data of a hex digit. There are 2 digits per byte, and every 5th byte is
+// skipped because it is a checksum.
+byte dataEntryByte(byte digit) { return (digit / 2) + (digit / 8); }
+
+// The event log numbers access codes without gaps, but the panel doesn't use all numbers.
+// Event groups 0x00-0x02 cover codes 1-34 and 40-42.
+byte shortListAccessCode(byte index) { return index >= 35 ? index + 5 : index; }
+
+// Event groups 0x05, 0x17 and 0x18 cover codes 1-39 and 43-95.
+byte longListAccessCode(byte index) { return index >= 40 ? index + 3 : index; }
+
+bool isAccessCode(const std::string &code)
+{
+  return (code.length() == 4 || code.length() == 6) && code.find_first_not_of("0123456789") == std::string::npos;
+}
+
+#ifdef USE_JSON_EVENT
+// Returns text as a JSON string, with the quotes around it.
+std::string jsonString(const std::string &text)
+{
+  std::string json = "\"";
+  for (const char c : text)
+  {
+    if (c == '"' || c == '\\')
+      json.append(1, '\\').append(1, c);
+    else if (static_cast<unsigned char>(c) < 0x20) // control characters aren't allowed
+      json.append(1, ' ');
+    else
+      json.append(1, c);
+  }
+  return json.append(1, '"');
+}
+#endif
+
+bool inRange(byte value, byte first, byte last) { return value >= first && value <= last; }
+
+} // namespace
+
+DSCkeybushome *alarmPanelPtr;
 #if defined(ESPHOME_MQTT)
-    std::function<void(const std::string &, JsonObject)> mqtt_callback;
+std::function<void(const std::string &, JsonObject)> mqtt_callback;
 #endif
-    void DSCkeybushome::stop()
-    {
-      disconnectKeybus();
-    }
 
-#if defined(ARDUINO_MQTT)
-    void DSCkeybushome::publishBinaryState(const std::string *idstr, uint8_t num, bool open)
-    {
-      if (binarySensorCallback != NULL)
-        binarySensorCallback(idstr, num, open);
-    }
+// ---------------------------------------------------------------------------------------------------
+// 2. Sensor publishing
+// ---------------------------------------------------------------------------------------------------
 
-    void DSCkeybushome::publishTextState(const std::string *idstr, uint8_t num, std::string *text)
-    {
-      if (textSensorCallback != NULL)
-        textSensorCallback(idstr, num, text);
-    }
-#else
+// Sensors are found by their type id, for example "ac", "rdy_1" or "ln1_2". num is the partition number
+// that becomes the suffix, or 0 for sensors without one.
+
 void DSCkeybushome::publishBinaryState(const std::string &idstr, uint8_t num, bool open)
 {
   std::string id = idstr;
   if (num)
-  {
     id += "_" + std::to_string(num);
-  }
-  auto s=getSensorObj(id.c_str());
-  if (s != nullptr && s->sensorPtr != nullptr  && s->is_binary) {
-    binary_sensor::BinarySensor * bs = reinterpret_cast<binary_sensor::BinarySensor*> (s->sensorPtr);
-    bs->publish_state(open);
-  }
+
+  sensorObjType *s = getSensorObj(id.c_str());
+  if (s != nullptr && s->sensorPtr != nullptr && s->is_binary)
+    reinterpret_cast<binary_sensor::BinarySensor *>(s->sensorPtr)->publish_state(open);
 }
 
 void DSCkeybushome::publishTextState(const std::string &idstr, uint8_t num, std::string *text)
 {
   std::string id = idstr;
   if (num)
-  {
     id += "_" + std::to_string(num);
-  }
-  auto s=getSensorObj(id.c_str());
-  if (s != nullptr && s->sensorPtr != nullptr && !s->is_binary) {
-    text_sensor::TextSensor * ts = reinterpret_cast<text_sensor::TextSensor*>(s->sensorPtr);
-    ts->publish_state(*text);
-  }
 
+  sensorObjType *s = getSensorObj(id.c_str());
+  if (s != nullptr && s->sensorPtr != nullptr && !s->is_binary)
+    reinterpret_cast<text_sensor::TextSensor *>(s->sensorPtr)->publish_state(*text);
 }
-#endif
 
-    DSCkeybushome::DSCkeybushome(byte dscClockPin, byte dscReadPin, byte dscWritePin, bool invertWrite)
-        : dscClockPin(dscClockPin),
-          dscReadPin(dscReadPin),
-          dscWritePin(dscWritePin),
-          invertWrite(invertWrite)
-    {
+// ---------------------------------------------------------------------------------------------------
+// 3. Construction and configuration
+// ---------------------------------------------------------------------------------------------------
 
-      alarmPanelPtr = this;
-
-#if defined(USE_MQTT)
-      mqtt_callback = on_json_message_callback;
-#endif
-    }
-
-    std::string DSCkeybushome::getZoneName(int zone, bool append)
-    {
-     if (zone < 1 || zone > maxZones) return "";
-#if !defined(ARDUINO_MQTT)
-
-      auto it = std::find_if(zoneStatus.begin(), zoneStatus.end(), [zone](sensorObjType &f)
-                             { return f.zone == zone; });
-
-      if (it != zoneStatus.end()) {
-                auto s = (*it);
-                if (s.sensorPtr != nullptr) {
-                const char * name;
-            #if ESPHOME_VERSION_CODE >= VERSION_CODE(2026, 11, 0)  
-                char name_buf[ENTITY_NAME_BUF_SIZE];   
-                if (s.is_binary) {
-                  name = reinterpret_cast<binary_sensor::BinarySensor *>(s.sensorPtr)->get_name_to(name_buf).c_str();
-                } else {
-                  name = reinterpret_cast<text_sensor::TextSensor *>(s.sensorPtr)->get_name_to(name_buf).c_str();
-                }
-            #else
-                if (s.is_binary) {
-                  name = reinterpret_cast<binary_sensor::BinarySensor *>(s.sensorPtr)->get_name().c_str();
-                } else {
-                  name = reinterpret_cast<text_sensor::TextSensor *>(s.sensorPtr)->get_name().c_str();
-                }
-           #endif
-                   if (append)
-                  return std::string(name).append(" (").append(std::to_string(zone)).append(")");
-                  else
-                  return  std::string(name);
-                }
-      }
-      
-#endif
-      return "";
-    }
-
-    void DSCkeybushome::set_panel_time()
-    {
-#if defined(USE_TIME)
-      ESPTime rtc = now();
-      if (!rtc.is_valid())
-        return;
-      ESP_LOGI(TAG, "Setting panel time...");
-      dsc.setDateTime(rtc.year, rtc.month, rtc.day_of_month, rtc.hour, rtc.minute);
-#endif
-    }
-
-    void DSCkeybushome::set_panel_time_manual(int32_t year, int32_t month, int32_t day, int32_t hour, int32_t minute)
-    {
-#if defined(ARDUINO_MQTT)
-      Serial.printf("Setting panel time - manual...\n");
-#else
-  ESP_LOGI(TAG, "Setting panel time - manual...");
-#endif
-      dsc.setDateTime(year, month, day, hour, minute);
-    }
-
-#if defined(USE_MQTT)
-    // void set_mqtt_id(mqtt::MQTTClientComponent *mqtt_id) { mqttId = mqtt_id; }
-#endif
-    void DSCkeybushome::set_accessCode(const char *ac) { accessCode = ac; }
-    void DSCkeybushome::set_maxZones(int mz) { maxZones = mz; }
-    void DSCkeybushome::set_userCodes(const char *uc) { userCodes = uc; }
-    void DSCkeybushome::set_defaultPartition(uint8_t dp) { defaultPartition = dp; }
-    void DSCkeybushome::set_debug(uint8_t db) { debug = db; }
-    void DSCkeybushome::set_trouble_fetch(bool fetch) { troubleFetch = fetch; }
-    void DSCkeybushome::set_trouble_fetch_cmd(const char *cmd) { fetchCmd = cmd; }
-    void DSCkeybushome::set_expanderAddr(uint8_t addr)
-    {
-      #if not defined(DISABLE_EXPANDER)
-      dsc.addModule(addr);
-      #endif
-    }
-    void DSCkeybushome::set_refresh_time(uint8_t rt)
-    {
-      if (rt >= 60)
-        refreshTimeSetting = rt * 1000; // convert seconds to ms
-      if (rt == 0)
-        troubleFetch = false;
-    }
-
-    DSCkeybushome::sensorObjType *DSCkeybushome::getZone(byte z,bool create)
-    {
-      // zone=0 to maxZones-1
-      auto it = std::find_if(zoneStatus.begin(), zoneStatus.end(), [&z](sensorObjType &f)
-                             { return f.zone == z + 1; });
-      if (it != zoneStatus.end())
-        return &(*it);
-      else {
-        sensorObjType_NULL=sensorObjType_INIT;
-        return create?createZone(z+1):&sensorObjType_NULL;
-      }
-
-    }
-
-    DSCkeybushome::sensorObjType *DSCkeybushome::getSensorObj(const char *id_type)
-    {
- 
-      auto it = std::find_if(zoneStatus.begin(), zoneStatus.end(), [id_type](sensorObjType &f)
-                             { return strcmp(f.id_type,id_type) == 0; });
-
-      return it != zoneStatus.end()? &(*it):nullptr;
-
-    }
-
-
-
-    const char * DSCkeybushome::getIdType(uint32_t hash)
-    {
-
-       if (hash==0) return "";
-      auto it = std::find_if(zoneStatus.begin(), zoneStatus.end(), [hash](sensorObjType &f)
-      { return f.hash == hash; });
-
-      return it != zoneStatus.end()?(*it).id_type:"";
-
-       
-    }
-
-#if defined(ARDUINO_MQTT)
-  public:
-    void DSCkeybushome::begin()
-    {
-#else
-void DSCkeybushome::setup()
+DSCkeybushome::DSCkeybushome(byte dscClockPin, byte dscReadPin, byte dscWritePin, bool invertWrite)
+    : dscClockPin(dscClockPin), dscReadPin(dscReadPin), dscWritePin(dscWritePin), invertWrite(invertWrite)
 {
+  alarmPanelPtr = this;
+#if defined(USE_MQTT)
+  mqtt_callback = on_json_message_callback;
 #endif
-      eventStatusMsg.reserve(64);
-      #if defined(ARDUINO_MQTT)
-       if (debug > 2)
-         Serial.begin(115200);
-      #endif
- set_update_interval(8); // set looptime to 8ms
-#if defined(ESPHOME_MQTT)
-
-      topic_prefix = mqtt::global_mqtt_client->get_topic_prefix();
-      mqtt::MQTTDiscoveryInfo mqttDiscInfo = mqtt::global_mqtt_client->get_discovery_info();
-      std::string discovery_prefix = mqttDiscInfo.prefix;
-      topic = discovery_prefix + "/alarm_control_panel/" + topic_prefix + "/config";
-      mqtt::global_mqtt_client->subscribe_json(topic_prefix + setalarmcommandtopic, mqtt_callback);
-#endif
-#if defined(USE_API)
- #if defined(USE_API_CUSTOM_SERVICES) or defined(USE_API_SERVICES)
-      register_service(&DSCkeybushome::set_alarm_state, "set_alarm_state", {"state", "code", "partition"});
-      register_service(&DSCkeybushome::alarm_disarm, "alarm_disarm", {"code"});
-  #if defined(USE_TIME)
-      register_service(&DSCkeybushome::set_panel_time, "set_panel_time", {});
- #endif
-      register_service(&DSCkeybushome::set_panel_time_manual, "set_panel_time_manual", {"year", "month", "day", "hour", "minute"});
-
-
-      register_service(&DSCkeybushome::alarm_arm_home, "alarm_arm_home");
-      register_service(&DSCkeybushome::alarm_arm_night,"alarm_arm_night", {"code"});
-      register_service(&DSCkeybushome::alarm_arm_away, "alarm_arm_away");
-      register_service(&DSCkeybushome::alarm_trigger_panic, "alarm_trigger_panic");
-      register_service(&DSCkeybushome::alarm_trigger_fire, "alarm_trigger_fire");
-      register_service(&DSCkeybushome::alarm_keypress, "alarm_keypress", {"keys"});
-      register_service(&DSCkeybushome::alarm_keypress_partition, "alarm_keypress_partition", {"keys", "partition"});
-      register_service(&DSCkeybushome::set_zone_fault, "set_zone_fault", {"zone", "fault"});
-     // register_service(&DSCkeybushome::set_default_partition, "set_default_partition", {"partition"});
-#else
-  #error "Missing "custom_services: true" line in the api: section"
-#endif //api_custom_services/api_services
-#endif //use api
-
-      publishSystemStatus(FC(STATUS_OFFLINE));
-      forceDisconnect = false;
-#ifdef MODULESUPERVISION
-      dsc.enableModuleSupervision = true;
-#endif
-#if not defined(DISABLE_EXPANDER)
-      dsc.addModule(expanderAddr1);
-      dsc.addModule(expanderAddr2);
-#endif
-      dsc.maxZones = maxZones;
-      dsc.resetStatus();
-      dsc.processModuleData = true;
-
-// #ifdef USE_ESP_IDF
-//       esp_chip_info_t info;
-//       esp_chip_info(&info);
-//       ESP_LOGE(TAG, "Cores: %d", info.cores);
-//       ESP_LOGE(TAG,"Running on core %d",xPortGetCoreID());
-//       uint8_t core = info.cores > 1 ? 1 : 0;
-//       TaskHandle_t setupHandle;
-//       xTaskCreatePinnedToCore(
-//       this->setupTask, // setup task
-//       "setupTask",     // Name of the task
-//         3000,               // Stack size in words
-//       (void *)this,       // Task input parameter
-//       10,                 // Priority of the task
-//       &setupHandle            // Task handle.
-//       ,
-//       core // Core where the task should run. If only one core, core will be ignored
-//   );
-
-// #else
-//       if (dscClockPin && dscReadPin )
-//         dsc.begin(dscClockPin, dscReadPin, dscWritePin, invertWrite);
-//       else
-//         dsc.begin();
-// #endif
-      for (int p = 0; p < dscPartitions; p++)
-      {
-
-        partitionStatus[p]={0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0};
-        publishBeeps("0", p + 1);
-        publishPartitionMsg("No messages", p + 1);
-        publishPartitionStatus("No messages", p + 1);
-        publishLine1(FC("ESP Module Start"), p + 1);
-        publishLine2(" ", p + 1);
-        publishUserArmingDisarming(" ", p + 1);
-        publishZoneAlarm(" ", p + 1);
-      }
-      for (int x = 0; x < dscZones; x++)
-        programZones[x] = 0;
-
-      system1 = 0;
-      system0 = 0;
-      publishTroubleMsgStatus("No messages");
-      publishEventInfo(FC("ESP module start"));
-      publishZoneMsgStatus("No messages");
-    }
-
-#ifdef USE_ESP_IDF
-    void DSCkeybushome::setupTask(void *args)
-    {
-      //ensure we run dsc setup on correct core.  This task is only setup to init the interrupts and pins, otherwise it's idle
-      DSCkeybushome *_this = (DSCkeybushome *)args;
-      dsc.begin(_this->dscClockPin, _this->dscReadPin, _this->dscWritePin, _this->invertWrite);
-      unsigned long checkTime=_this->millis();
-      for (;;)
-      {
-          vTaskDelay(1000 / portTICK_PERIOD_MS);
-          if (_this->millis() - checkTime > 300000)
-          {
-            checkTime = _this->millis();
-#if not defined(ARDUINO_MQTT)
-            UBaseType_t uxHighWaterMark = uxTaskGetStackHighWaterMark(NULL);
-           // ESP_LOGD(TAG, "High water stack level: %5d", (uint16_t)uxHighWaterMark);
-#endif
-          }
-      }
-
-    }
-#endif
-
-    std::string DSCkeybushome::getUserName(int usercode, bool append, bool returncode)
-    {
-      std::string name = "";
-      std::string code = std::to_string(usercode);
-
-      if (userCodes && *userCodes)
-      {
-        std::string s = userCodes;
-        std::string token1, token2, token3;
-        size_t pos, pos1;
-        s.append(",");
-        while ((pos = s.find(',')) != std::string::npos)
-        {
-          token1 = s.substr(0, pos); // store the substring
-          pos1 = token1.find(':');
-          token2 = token1.substr(0, pos1);
-          token3 = token1.substr(pos1 + 1);
-          if (token2 == code)
-          {
-            name = token3;
-            if (append)
-              return name.substr(0, 24).append(" (").append(code).append(")");
-            else
-              return name.substr(0, 24);
-          }
-          s.erase(0, pos + 1); /* erase() function store the current positon and move to next token. */
-        }
-      }
-      if (returncode)
-        return code;
-      else
-        return "";
-    }
-
-    void DSCkeybushome::set_default_partition(int32_t partition)
-    {
-      if (partition > 0 && partition < dscPartitions)
-      {
-        defaultPartition = partition;
-        dsc.currentDefaultPartition = partition;
-      }
-    }
-
-    void DSCkeybushome::set_zone_fault(int32_t zone, bool fault)
-    {
-#if not defined(DISABLE_EXPANDER)
-#if !defined(ARDUINO_MQTT)
-      ESP_LOGI(TAG, "Setting Zone Fault: %ld,%d", zone, fault);
-#else
-      Serial.printf("Setting Zone Fault: %d,%d\n", zone, fault); 
-#endif
-      dsc.setZoneFault(zone, fault);
-
-#endif
-    }
-
-    void DSCkeybushome::alarm_disarm(std::string code)
-    {
-
-      set_alarm_state("D", code, defaultPartition);
-    }
-
-    void DSCkeybushome::alarm_arm_home()
-    {
-
-      set_alarm_state("S", "", defaultPartition);
-    }
-
-    void DSCkeybushome::alarm_arm_night(std::string code)
-    {
-
-      set_alarm_state("N", code, defaultPartition);
-    }
-
-    void DSCkeybushome::alarm_arm_away()
-    {
-
-      set_alarm_state("W", "", defaultPartition);
-    }
-
-    void DSCkeybushome::alarm_trigger_fire()
-    {
-
-      set_alarm_state("F", "", defaultPartition);
-    }
-
-    void DSCkeybushome::alarm_trigger_panic()
-    {
-
-      set_alarm_state("P", "", defaultPartition);
-    }
-
-    void DSCkeybushome::processMenu(byte key, byte partition)
-    {
-
-      if (partition < 1)
-        partition = defaultPartition;
-      byte *currentSelection = &partitionStatus[partition - 1].currentSelection;
-      byte *selectedZone = &partitionStatus[partition - 1].selectedZone;
-
-      if (partitionStatus[partition - 1].locked)
-      {
-        publishLine1(FC("System"), partition);
-        publishLine2(FC("not available"), partition);
-        return;
-      }
-      /*
-      if (partitionStatus[partition - 1].sectionDigits > 0) { //program mode data input
-        if (key > 47 && key < 58) {
-            decimalInputBuffer[partitionStatus[partition - 1].editIdx] = key;
-            partitionStatus[partition - 1].editIdx = partitionStatus[partition - 1].editIdx+1
-        }
-       dsc.write(key, partition);
-       return;
-      }
-      */
-      if (partitionStatus[partition - 1].digits > 0)
-      { // program mode data input
-        std::string tpl =FCS("XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX");
-        if (dsc.status[partition - 1] == 0xAA)
-        { // time entry
-          tpl = FCS("XXXX    XXXXXX  XXXXXXXXXXXXXXXX");
-        }
-        if (dsc.status[partition - 1] == 0xAB)
-        { // time entry
-          tpl = FCS("XXXX                            ");
-        }
-
-        if (key == '#')
-        {
-          partitionStatus[partition - 1].newData = false;
-          if ( partitionStatus[partition - 1].hex && partitionStatus[partition - 1].digits > 2)
-          {
-            dsc.setLCDSend(partition, (partitionStatus[partition - 1].digits > 8));
-          }
-          else
-          {
-            dsc.write(key, partition);
-          }
-          return;
-        }
-        else if (key == '>')
-        {
-          getNextIdx(tpl.c_str(), partition);
-          if (partitionStatus[partition - 1].editIdx == 0 && (!partitionStatus[partition - 1].hex || partitionStatus[partition - 1].digits < 3))
-          {
-            dsc.setLCDSend(partition);
-            partitionStatus[partition - 1].newData = false;
-            return;
-          }
-        }
-        else if (key == '<')
-        {
-          getPrevIdx(tpl.c_str(), partition);
-        }
-        else if (key != '*')
-        {
-          if (partitionStatus[partition - 1].decimalInput)
-          {
-            int num;
-            decimalInputBuffer[partitionStatus[partition - 1].editIdx] = key;
-            sscanf(decimalInputBuffer, "%d", &num);
-            dsc.pgmBuffer.data[0] = num;
-            // convert data to int and store it to data[0];
-          }
-          else
-          {
-            // skip every 5th byte since it's a checksum
-            byte y = (partitionStatus[partition - 1].editIdx / 2) + (partitionStatus[partition - 1].editIdx / 8);
-
-            char k = key - 48;
-            if (partitionStatus[partition - 1].hexMode) //hex A-F entry 
-            {
-              if (k>=1 && k <= 6)
-                k += 9 ;
-              else
-                return;
-            }
-
-
-            if (partitionStatus[partition - 1].editIdx % 2)
-              dsc.pgmBuffer.data[y] = (dsc.pgmBuffer.data[y] & 0xF0) | k;
-            else
-              dsc.pgmBuffer.data[y] = (dsc.pgmBuffer.data[y] & 0x0F) | (k << 4);
-          }
-          getNextIdx(tpl.c_str(), partition);
-          if (partitionStatus[partition - 1].editIdx == 0 && partitionStatus[partition - 1].digits < 32)
-          {
-            dsc.setLCDSend(partition);
-            partitionStatus[partition - 1].newData = false;
-          
-            return;
-          }
-        }
-        else if (key == '*')
-        {
-          if (partitionStatus[partition - 1].hex)
-          {
-            partitionStatus[partition - 1].hexMode = partitionStatus[partition - 1].hexMode ? false : true;
-          }
-          else
-          {
-            dsc.write(key, partition);
-            return;
-          }
-        }
-        dsc.write("$", partition); // place holder character .
-        setStatus(partition - 1, true);
-        return;
-      }
-
-      if (key == '#')
-      {
-        *currentSelection = 0xFF;
-        *selectedZone = 0;
-        partitionStatus[partition - 1].eventViewer = false;
-        activePartition = defaultPartition;
-        partitionStatus[partition-1].responseStatus=0xFF;
-        dsc.write(key, partition);
-
-        return;
-      }
-
-      if (dsc.status[partition - 1] < 0x04)
-      {
-        if (dsc.keybusVersion1)
-        { // older versions don't support top level navigation
-          if (key == '<' || key == '>')
-            return;
-        }
-        else
-        {
-
-          if (key == '<')
-          {
-            getPreviousMainOption(partition);
-          }
-          else if (key == '>')
-          {
-            getNextMainOption(partition);
-          };
-        }
-        dsc.write(key, partition);
-        setStatus(partition - 1, true);
-      }
-      else if (dsc.status[partition - 1] == 0x9E)
-      { // * mainmenu
-        if (key == '<')
-        {
-          *currentSelection = *currentSelection >= mmsize ? mmsize - 1 : (*currentSelection > 0 ? *currentSelection - 1 : mmsize - 1);
-          if (*currentSelection == 8)
-            *currentSelection -= 1; // skip empty item
-          if (*currentSelection < mmsize)
-            publishLine2(FC(mainMenu[*currentSelection]), partition);
-        }
-        else if (key == '>')
-        {
-          *currentSelection = *currentSelection >= (mmsize - 1) ? 0 : *currentSelection + 1;
-          if (*currentSelection == 8)
-            *currentSelection += 1;
-          if (*currentSelection < mmsize)
-            publishLine2(FC(mainMenu[*currentSelection]), partition);
-        }
-        else if (key == '*' && *currentSelection > 0)
-        {
-          dsc.write(key, partition);
-          char s[5];
-          sprintf(s, "%d", *currentSelection % (mmsize - 1));
-          // const char * out = strcpy(new char[3], s);
-          *currentSelection = 0;
-          dsc.write(s, partition);
-        }
-        else
-        {
-          dsc.write(key, partition);
-          *currentSelection = 0;
-        }
-      }
-      else if (dsc.status[partition - 1] == 0xA1)
-      { // trouble
-        if (key == '*' && *currentSelection > 0)
-        {
-          char s[5];
-          sprintf(s, "%d", *currentSelection);
-          *currentSelection = 0;
-          dsc.write(s, partition);
-        }
-        else if (key == '>')
-        {
-          *currentSelection = getNextOption(*currentSelection);
-          if (*currentSelection < tmsize)
-            publishLine2(FC(troubleMenu[*currentSelection]), partition);
-        }
-        else if (key == '<')
-        {
-          *currentSelection = getPreviousOption(*currentSelection);
-          if (*currentSelection < tmsize)
-            publishLine2(FC(troubleMenu[*currentSelection]), partition);
-        }
-        else
-        {
-          *currentSelection = 0;
-          dsc.write(key, partition);
-        }
-      }
-      else if (dsc.status[partition - 1] == 0xC8)
-      { // service
-        if (key == '*' && *currentSelection > 0)
-        {
-          char s[5];
-          sprintf(s, "%d", *currentSelection);
-          // const char * out = strcpy(new char[3], s);
-          *currentSelection = 0;
-          dsc.write(s, partition);
-        }
-        else if (key == '>')
-        {
-          *currentSelection = getNextOption(*currentSelection);
-          if (*currentSelection < smsize)
-            publishLine2(FC(serviceMenu[*currentSelection]), partition);
-        }
-        else if (key == '<')
-        {
-          *currentSelection = getPreviousOption(*currentSelection);
-          if (*currentSelection < smsize)
-            publishLine2(FC(serviceMenu[*currentSelection]), partition);
-        }
-        else
-        {
-          *currentSelection = 0;
-          dsc.write(key, partition);
-        }
-      }
-      else if (dsc.status[partition - 1] == 0xA9 && !partitionStatus[partition - 1].eventViewer)
-      { // * user functions
-        if (key == '<')
-        {
-          *currentSelection = *currentSelection >= umsize ? (umsize - 1) : (*currentSelection > 0 ? *currentSelection - 1 : (umsize - 1));
-          if (*currentSelection < umsize)
-            publishLine2(FC(userMenu[*currentSelection]), partition);
-        }
-        else if (key == '>')
-        {
-          *currentSelection = *currentSelection >= (umsize - 1) ? 0 : *currentSelection + 1;
-          if (*currentSelection < umsize)
-            publishLine2(FC(userMenu[*currentSelection]), partition);
-        }
-        else if (key == '*' && *currentSelection > 0)
-        {
-          char s[5];
-          if (*currentSelection == 6)
-          { // event viewer.
-            partitionStatus[partition - 1].eventViewer = true;
-            activePartition = partition;
-            dsc.write('b', partition);
-          }
-          else
-          {
-            sprintf(s, "%d", *currentSelection % (umsize - 1));
-            // const char * out = strcpy(new char[3], s);
-            *currentSelection = 0;
-            dsc.write(s, partition);
-          }
-        }
-        else
-        {
-          dsc.write(key, partition);
-          *currentSelection = 0;
-        }
-      }
-      else if (dsc.status[partition - 1] == 0xA2)
-      { // alarm memory
-        if (key == '>')
-        {
-          *currentSelection = getNextOption(*currentSelection);
-          dsc.write(key, partition);
-        }
-        else if (key == '<')
-        {
-          *currentSelection = getPreviousOption(*currentSelection);
-          dsc.write(key, partition);
-        }
-        else
-        {
-          *currentSelection = 0;
-          dsc.write(key, partition);
-        }
-        setStatus(partition - 1, true);
-      }
-      else if (dsc.status[partition - 1] == 0xBA || dsc.status[partition - 1] == 0xC6)
-      { // low battery/faulted zones
-        if (key == '>')
-        {
-          *currentSelection = getNextOption(*currentSelection);
-          dsc.write(key, partition);
-        }
-        else if (key == '<')
-        {
-          *currentSelection = getPreviousOption(*currentSelection);
-          dsc.write(key, partition);
-        }
-        else
-        {
-          *currentSelection = 0;
-          dsc.write(key, partition);
-        }
-
-        setStatus(partition - 1, true);
-      }
-      else if (dsc.status[partition - 1] == 0xA6)
-      { // user codes
-        if (key == '*')
-        {
-          char s[5];
-          sprintf(s, "%02d", *currentSelection);
-          // const char * out = strcpy(new char[3], s);
-          dsc.write(s, partition);
-        }
-        else if (key == '>')
-        {
-          *currentSelection = getNextUserCode(*currentSelection);
-          dsc.write(key, partition);
-        }
-        else if (key == '<')
-        {
-          *currentSelection = getPreviousUserCode(*currentSelection);
-          dsc.write(key, partition);
-        }
-        else
-        {
-          *currentSelection = 0;
-          dsc.write(key, partition);
-        }
-        setStatus(partition - 1, true);
-      }
-      else if (dsc.status[partition - 1] == 0x11)
-      { // alarms
-        if (key == '>')
-        {
-          *currentSelection = getNextAlarmedZone(*currentSelection, partition);
-          dsc.write(key, partition);
-        }
-        else if (key == '<')
-        {
-          *currentSelection = getPreviousAlarmedZone(*currentSelection, partition);
-          dsc.write(key, partition);
-        }
-        else
-        {
-          *currentSelection = 0;
-          dsc.write(key, partition);
-        }
-        setStatus(partition - 1, true);
-      }
-      else if (dsc.status[partition - 1] == 0xA0)
-      { // bypass
-        if (key == '*')
-        {
-          char s[5];
-          sprintf(s, "%02d", *currentSelection);
-          // const char * out = strcpy(new char[3], s);
-          dsc.write(s, partition);
-        }
-        else if (key == '>')
-        {
-          *currentSelection = getNextEnabledZone(*currentSelection, partition);
-          dsc.write(key, partition);
-        }
-        else if (key == '<')
-        {
-          *currentSelection = getPreviousEnabledZone(*currentSelection, partition);
-          dsc.write(key, partition);
-        }
-        else
-        {
-          *currentSelection = 0;
-          dsc.write(key, partition);
-        }
-        setStatus(partition - 1, true);
-      }
-      else if (dsc.status[partition - 1] == 0xB2)
-      { // output control
-        if (key == '<')
-        {
-          *currentSelection = *currentSelection >= omsize ? (omsize - 1) : (*currentSelection > 0 ? *currentSelection - 1 : (omsize - 1));
-          if (*currentSelection < omsize)
-            publishLine2(FC(outputMenu[*currentSelection]), partition);
-          dsc.write(key, partition);
-        }
-        else if (key == '>')
-        {
-          *currentSelection = *currentSelection >= (omsize - 1) ? 0 : *currentSelection + 1;
-          if (*currentSelection < omsize)
-            publishLine2(FC(outputMenu[*currentSelection]), partition);
-          dsc.write(key, partition);
-        }
-        else if (key == '*' && *currentSelection > 0)
-        {
-          char s[5];
-          sprintf(s, "%d", *currentSelection);
-          // const char * out = strcpy(new char[3], s);
-          *currentSelection = 0;
-          dsc.write(s, partition);
-        }
-        else
-        {
-          *currentSelection = 0;
-          dsc.write(key, partition);
-        }
-        setStatus(partition - 1, true);
-      }
-      else
-      {
-        dsc.write(key, partition);
-        setStatus(partition - 1, false);
-      }
-    }
-
-    void DSCkeybushome::getPrevIdx(const char *tpl, byte partition)
-    {
-      int count = 0;
-      do
-      {
-        partitionStatus[partition - 1].editIdx = partitionStatus[partition - 1].editIdx > 0 ? partitionStatus[partition - 1].editIdx - 1 : partitionStatus[partition - 1].digits - 1;
-        count++;
-      } while (tpl[partitionStatus[partition - 1].editIdx] != 'X' && count <= partitionStatus[partition - 1].digits);
-    }
-
-    void DSCkeybushome::getNextIdx(const char *tpl, byte partition)
-    {
-      int count = 0;
-      do
-      {
-        partitionStatus[partition - 1].editIdx = partitionStatus[partition - 1].editIdx + 1 < partitionStatus[partition - 1].digits ? partitionStatus[partition - 1].editIdx + 1 : 0;
-        count++;
-      } while (tpl[partitionStatus[partition - 1].editIdx] != 'X' && count <= partitionStatus[partition - 1].digits);
-    }
-
-    void DSCkeybushome::alarm_keypress(std::string keystring)
-    {
-      alarm_keypress_partition(keystring, defaultPartition);
-    }
-
-    void DSCkeybushome::alarm_keypress_partition(std::string keystring, int32_t partition)
-    {
-      if (!partition)
-        partition = defaultPartition;
-      if (keystring == "R")
-      {
-        forceRefresh = true;
-        return;
-      }
-if (debug > 3){
-    #if !defined(ARDUINO_MQTT)
-            ESP_LOGI(TAG, "Writing keys: %s to partition %ld, partition disabled: %d , partition locked: %d", keystring.c_str(), partition, dsc.disabled[partition - 1], partitionStatus[partition - 1].locked);
-    #else
-        Serial.printf("Writing keys: %s to partition %d, partition disabled: %d , partition locked: %d\n", keystring.c_str(), partition, dsc.disabled[partition - 1], partitionStatus[partition - 1].locked); 
-    #endif
-} else if (debug > 0) {
-    #if !defined(ARDUINO_MQTT)
-            ESP_LOGI(TAG, "Writing keys to partition %ld, partition disabled: %d , partition locked: %d",  partition, dsc.disabled[partition - 1], partitionStatus[partition - 1].locked);
-    #else
-        Serial.printf("Writing keys to partition %d, partition disabled: %d , partition locked: %d\n",  partition, dsc.disabled[partition - 1], partitionStatus[partition - 1].locked); 
-    #endif
 }
-     // if (dsc.disabled[partition - 1])
-      //  return;
-      partitionStatus[partition - 1].keyPressTime = millis();
-      if (keystring.length() == 1)
-      {
-        processMenu(keystring.c_str()[0], partition);
-      }
-      else
-      {
-        if (!partitionStatus[partition - 1].locked)
-          dsc.write(keystring.c_str(), partition);
-        setStatus(partition - 1, true);
-      }
-    }
 
-#if defined(ESPHOME_MQTT)
-    void DSCkeybushome::on_json_message_callback(const std::string &topic, JsonObject payload)
-    {
-      alarmPanelPtr->on_json_message(topic, payload);
-    }
+void DSCkeybushome::stop() { disconnectKeybus(); }
 
-    void DSCkeybushome::on_json_message(const std::string &topic, JsonObject payload)
-    {
-      int p = 0;
-      if (topic.find(setalarmcommandtopic) != std::string::npos)
-      {
-        if (payload["partition"].is<int>())
-          p = payload["partition"];
+void DSCkeybushome::set_accessCode(const char *ac) { accessCode = ac; }
+void DSCkeybushome::set_maxZones(int mz) { maxZones = mz; }
+void DSCkeybushome::set_userCodes(const char *uc) { userCodes = uc; }
+void DSCkeybushome::set_debug(uint8_t db) { debug = db; }
+void DSCkeybushome::set_trouble_fetch(bool fetch) { troubleFetch = fetch; }
+void DSCkeybushome::set_trouble_fetch_cmd(const char *cmd) { fetchCmd = cmd; }
 
-        if (payload["state"].is<std::string>())
-        {
-          const char *c = "";
-          if (payload["code"].is<std::string>())
-            c = payload["code"];
-          std::string code = c;
-          std::string s = payload["state"];
-          set_alarm_state(s, code, p);
-        }
-        else if (payload["keys"].is<std::string>())
-        {
-          std::string s = payload["keys"];
-          alarm_keypress_partition(s, p);
-        }
-        else if (payload["fault"].is<bool>() && payload["cont"].is<int>())
-        {
-          bool b = false;
-          std::string s1 = payload["fault"];
-          if (s1 == "ON" || s1 == "on" || s1 == "1")
-            b = true;
-          p = payload["zone"];
-          // ESP_LOGI(TAG,"set zone fault %s,%s,%d,%d",s2.c_str(),c,b,p);
-          set_zone_fault(p, b);
-        }
-      }
-    }
-
-#endif
-
-    bool DSCkeybushome::isInt(std::string s, int base)
-    {
-      if (s.empty() || std::isspace(s[0]))
-        return false;
-      char *p;
-      strtol(s.c_str(), &p, base);
-      return (*p == 0);
-    }
-
-    void DSCkeybushome::set_alarm_state(std::string state, std::string code, int32_t partition)
-    {
-
-      if (code.length() != 4 || !isInt(code, 10))
-        code = ""; // ensure we get a numeric 4 digit code
-      // const char * alarmCode = strcpy(new char[code.length() + 1], code.c_str());
-      if (!partition)
-        partition = defaultPartition;
-
-#if !defined(ARDUINO_MQTT)
-      ESP_LOGI(TAG, "Setting Alarm state: %s to partition %ld", state.c_str(), partition);
-#else
-  Serial.printf("Setting Alarm state: %s to partition %d\n", state.c_str(), partition);
-#endif
-      if (partitionStatus[partition - 1].locked)
-        return;
-
-      // Arm stay
-      if (state.compare("S") == 0 && !dsc.armed[partition - 1] && !dsc.exitDelay[partition - 1])
-      {
-#if !defined(ARDUINO_MQTT)
-        if (debug > 1)
-          ESP_LOGI(TAG, "Arming stay");
-#endif
-        dsc.write('s', partition); // Virtual keypad arm stay
-      }
-      // Arm away
-      else if ((state.compare("A") == 0 || state.compare("W") == 0) && !dsc.armed[partition - 1] && !dsc.exitDelay[partition - 1])
-      {
-#if !defined(ARDUINO_MQTT)
-        if (debug > 1)
-          ESP_LOGI(TAG, "Arming away");
-#endif
-        dsc.write('w', partition); // Virtual keypad arm away
-      }
-      // Arm night  ** this depends on the accessCode setup in the yaml
-      else if (state.compare("N") == 0 && !dsc.armed[partition - 1] && !dsc.exitDelay[partition - 1])
-      {
-#if !defined(ARDUINO_MQTT)
-        if (debug > 1)
-          ESP_LOGI(TAG, "Arming night");
-#endif
-        dsc.write('n', partition); // Virtual keypad arm away
-      }
-      // Fire command
-      else if (state.compare("F") == 0)
-      {
-        dsc.write('f', partition); // Virtual keypad arm away
-      }
-      // Panic command
-      else if (state.compare("P") == 0)
-      {
-        dsc.write('p', partition); // Virtual keypad arm away
-      }
-      // Disarm
-      else if (state.compare("D") == 0 && (dsc.armed[partition - 1] || dsc.exitDelay[partition - 1]))
-      {
-        if (code.length() == 4)
-        { // ensure we get 4 digit code
-#if !defined(ARDUINO_MQTT)
-          if (debug > 1)
-            ESP_LOGI(TAG, "Disarming ... ");
-#endif
-          dsc.write(code.c_str(), partition);
-        }
-      }
-      partitionStatus[partition - 1].keyPressTime = millis();
-    }
-
-
-    void DSCkeybushome::printXXPacket(const char *label, char cmd, volatile byte cbuf[], int len)
-    {
-
-      //#hide data keys 
-
-      char s1[4];
-
-      std::string s = "";
-      char s2[25];
-#if !defined(ARDUINO_MQTT) && defined(USE_TIME)
-    
-      ESPTime rtc = now();
-      sprintf(s2, "[%02d-%02d-%02d %02d:%02d]", rtc.year, rtc.month, rtc.day_of_month, rtc.hour, rtc.minute);
-#endif
-      for (int c = 0; c < 2; c++)
-      {
-        sprintf(s1, "%02X ", cbuf[c]); //first 2 bytes
-        s = s.append(s1);
-      }
-
-      for (int c = 2; c < len; c++) //rest of buffer
-      {
-         sprintf(s1, "XX ");
-        s = s.append(s1);
-      }
-#if defined(ARDUINO_MQTT)
-      Serial.printf("%s: %02X: %s(%d)\n", label, cmd, s.c_str(), dsc.panelBitCount);
-#else
-  ESP_LOGI(label, "%s %02X: %s(%d)", s2, cmd, s.c_str(), dsc.panelBitCount);
-#endif
-    }
-
-    void DSCkeybushome::printPacket(const char *label, char cmd, volatile byte cbuf[], int len)
-    {
-
-      char s1[4];
-
-      std::string s = "";
-      char s2[25];
-#if !defined(ARDUINO_MQTT) && defined(USE_TIME)
-    
-      ESPTime rtc = now();
-      sprintf(s2, "[%02d-%02d-%02d %02d:%02d]", rtc.year, rtc.month, rtc.day_of_month, rtc.hour, rtc.minute);
-#endif
-      for (int c = 0; c < len; c++)
-      {
-        sprintf(s1, "%02X ", cbuf[c]);
-        s = s.append(s1);
-      }
-#if defined(ARDUINO_MQTT)
-      Serial.printf("%s: %02X: %s(%d)\n", label, cmd, s.c_str(), dsc.panelBitCount);
-#else
-  ESP_LOGI(label, "%s %02X: %s(%d)", s2, cmd, s.c_str(), dsc.panelBitCount);
-#endif
-    }
-
-  
-
-    byte DSCkeybushome::getPartitionE6(byte partitionByte)
-    {
-
-      for (byte bit = 0; bit <= 7; bit++)
-      {
-        if (bitRead(dsc.panelData[partitionByte], bit))
-        {
-          return bit + 1;
-        }
-  
-      }
-      return defaultPartition;
-    }
-
-    bool DSCkeybushome::getEnabledZonesB1(byte inputByte, byte startZone, byte partition)
-    {
-      bool zonesEnabled = false;
-      byte zone;
-      for (byte panelByte = inputByte; panelByte <= inputByte + 3; panelByte++)
-      {
-        if (dsc.panelData[panelByte] != 0)
-        {
-          zonesEnabled = true;
-          for (byte zoneBit = 0; zoneBit < 8; zoneBit++)
-          {
-            zone = (zoneBit + startZone) + ((panelByte - inputByte) * 8) - 1;
-            if (zone >= maxZones)
-              continue;
-            if (bitRead(dsc.panelData[panelByte], zoneBit))
-            {
-              getZone(zone,true)->partition = partition; //create zone record if it doesnt exist
-              getZone(zone)->enabled = true;
-              if (debug > 2) ESP_LOGD(TAG,"B1: Enabled zone %d on partition %d",zone+1,partition);
-            }
-            else if (getZone(zone)->partition == partition)
-            {
-              getZone(zone)->enabled = false;
-              if (debug > 2) ESP_LOGD(TAG,"B1: Disabled zone %d on partition %d",zone+1,partition);
-            }
-          }
-        }
-      }
-      return zonesEnabled;
-    }
-
-    bool DSCkeybushome::getEnabledZonesE6(byte inputByte, byte startZone, byte partitionByte)
-    {
-      bool zonesEnabled = false;
-      byte zone;
-
-      byte partition = getPartitionE6(partitionByte) ;
-      for (byte panelByte = inputByte; panelByte <= inputByte + 3; panelByte++)
-      {
-        if (dsc.panelData[panelByte] != 0)
-        {
-          zonesEnabled = true;
-          for (byte zoneBit = 0; zoneBit < 8; zoneBit++)
-          {
-            zone = (zoneBit + startZone) + ((panelByte - inputByte) * 8) - 1;
-            if (zone >= maxZones)
-              continue;
-            if (bitRead(dsc.panelData[panelByte], zoneBit))
-            {
-              getZone(zone,true)->partition = partition; //create zone record if it doesnt exist
-              getZone(zone)->enabled = true;
-              if (debug > 2) ESP_LOGD(TAG,"E6: Enabled zone %d on partition %d",zone+1,partition);
-            }
-            else if (getZone(zone)->partition == partition)
-            {
-              getZone(zone)->enabled = false;
-              if (debug > 2) ESP_LOGD(TAG,"E6: Disabled zone %d on partition %d",zone+1,partition);
-            }
-          }
-        }
-
-      }
-      return zonesEnabled;
-    }
-
-    std::string DSCkeybushome::getOptionsString()
-    {
-
-      char s1[4];
-      std::string options;
-      options = " ";
-      byte option;
-      for (byte optionGroup = 0; optionGroup < dscZones; optionGroup++)
-      {
-        for (byte optionBit = 0; optionBit < 8; optionBit++)
-        {
-          option = optionBit + 1 + (optionGroup * 8);
-          if (bitRead(programZones[optionGroup], optionBit))
-          {
-            sprintf(s1, "%d", option);
-            options.append(s1);
-          }
-        }
-      }
-      return options.c_str();
-    }
-
-    bool DSCkeybushome::checkUserCode(byte code)
-    {
-      byte option, optionGroup;
-      for (optionGroup = 0; optionGroup < dscZones; optionGroup++)
-      {
-        for (byte optionBit = 0; optionBit < 8; optionBit++)
-        {
-          option = optionBit + 1 + (optionGroup * 8);
-          if (bitRead(programZones[optionGroup], optionBit) && option == code)
-          {
-            return true;
-          }
-        }
-      }
-      return false;
-    }
-
-    byte DSCkeybushome::getNextOption(byte start)
-    {
-      byte option, optionGroup, optionBit;
-      byte s = start >= maxZones ? 0 : start;
-      for (optionGroup = 0; optionGroup < dscZones; optionGroup++)
-      {
-        for (optionBit = 0; optionBit < 8; optionBit++)
-        {
-          option = optionBit + 1 + (optionGroup * 8);
-          if (bitRead(programZones[optionGroup], optionBit) && option > s)
-          {
-            return option;
-          }
-        }
-      }
-      if (start > 0)
-        return getNextOption(0);
-      else
-        return 0;
-    }
-
-    byte DSCkeybushome::getPreviousOption(byte start)
-    {
-      byte option, optionGroup, optionBit;
-      byte s = start > 0 ? start : maxZones;
-
-      for (optionGroup = dscZones - 1; optionGroup < dscZones; optionGroup--)
-      {
-        for (optionBit = 7; optionBit < 8; optionBit--)
-        {
-          option = optionBit + 1 + (optionGroup * 8);
-          if (bitRead(programZones[optionGroup], optionBit) && option < s)
-          {
-            return option;
-          }
-        }
-      }
-      if (start > 0)
-        return getPreviousOption(0);
-      else
-        return 0;
-    }
-
-    byte DSCkeybushome::getNextUserCode(byte start)
-    {
-      if (start < 95)
-        return start + 1;
-      else
-        return 1;
-    }
-
-    byte DSCkeybushome::getPreviousUserCode(byte start)
-    {
-      if (start > 1)
-        return (byte)start - 1;
-      else
-        return 95;
-    }
-
-    void DSCkeybushome::getPreviousMainOption(byte partition)
-    {
-
-      byte menu = 0;
-      byte zone = 0;
-
-      if (partitionStatus[partition - 1].currentSelection > 5)
-      {
-        partitionStatus[partition - 1].currentSelection = 0;
-        partitionStatus[partition - 1].selectedZone = 0;
-        return;
-      }
-      else if (partitionStatus[partition - 1].currentSelection == 5)
-      { // open zones
-        partitionStatus[partition - 1].selectedZone = getPreviousOpenZone(partitionStatus[partition - 1].selectedZone, partition);
-        if (partitionStatus[partition - 1].selectedZone)
-          return;
-      }
-      else if (partitionStatus[partition - 1].currentSelection < 2)
-        partitionStatus[partition - 1].currentSelection = 6;
-
-      for (int x = partitionStatus[partition - 1].currentSelection; x >= 0; x--)
-      {
-
-        if ((x == 6))
-        { // openzones
-          menu = 5;
-          zone = 0;
-          break;
-        }
-        else if (x == 3 && dsc.lights[partition - 1] & 0x10)
-        { // trouble
-          menu = 2;
-          zone = 0;
-          break;
-        }
-        else if (x == 4 && dsc.lights[partition - 1] & 0x08)
-        { // bypass
-          menu = 3;
-          zone = 0;
-          break;
-        }
-        else if (x == 5 && getNextAlarmedZone(0, partition))
-        { // alarms
-          menu = 4;
-          zone = 0;
-          break;
-        }
-      }
-      partitionStatus[partition - 1].currentSelection = menu;
-      partitionStatus[partition - 1].selectedZone = zone;
-    }
-
-    void DSCkeybushome::clearZoneAlarms(byte partition)
-    {
-      for (int zone = 0; zone < maxZones; zone++)
-      {
-        uint8_t p = getZone(zone)->partition;
-        if (p == partition || p == 0)
-        {
-          getZone(zone)->alarm = false;
-        }
-      }
-      publishZoneAlarm(" ", partition);
-    }
-
-    void DSCkeybushome::clearZoneBypass(byte partition)
-    {
-      for (int zone = 0; zone < maxZones; zone++)
-      {
-        uint8_t p = getZone(zone)->partition;
-        if (p == partition || p == 0)
-          getZone(zone)->bypassed = false;
-      }
-    }
-
-    byte DSCkeybushome::getNextOpenZone(byte start, byte partition)
-    {
-      if (start >= maxZones)
-        start = 0;
-      for (int zone = start; zone < maxZones; zone++)
-      {
-        if (getZone(zone)->enabled && getZone(zone)->partition == partition && getZone(zone)->open)
-        {
-          return (byte)zone + 1;
-        }
-      }
-      return 0;
-    }
-
-    byte DSCkeybushome::getPreviousOpenZone(byte start, byte partition)
-    {
-      if (start == 1)
-        return 0;
-      if (start == 0 || start > maxZones)
-        start = maxZones;
-      for (int zone = start - 2; zone >= 0; zone--)
-      {
-        if (getZone(zone)->enabled && getZone(zone)->partition == partition && getZone(zone)->open)
-        {
-          return (byte)zone + 1;
-        }
-      }
-      return 0;
-    }
-
-    void DSCkeybushome::getNextMainOption(byte partition)
-    {
-
-      byte menu = 0;
-      byte zone = 0;
-
-      if (partitionStatus[partition - 1].currentSelection > 5)
-      {
-        partitionStatus[partition - 1].currentSelection = 0;
-        return;
-      }
-      else if (partitionStatus[partition - 1].currentSelection == 5)
-      { // open zones
-        partitionStatus[partition - 1].selectedZone = getNextOpenZone(partitionStatus[partition - 1].selectedZone, partition);
-        if (partitionStatus[partition - 1].selectedZone)
-          return;
-      }
-
-      for (int x = partitionStatus[partition - 1].currentSelection; x < 6; x++)
-      {
-        if ((x == 0 || x == 1) && dsc.lights[partition - 1] & 0x10)
-        { // trouble
-          menu = 2;
-          zone = 0;
-          break;
-        }
-        else if (x == 2 && dsc.lights[partition - 1] & 0x08)
-        { // bypass
-          menu = 3;
-          zone = 0;
-          break;
-        }
-        else if (x == 3 && getNextAlarmedZone(0, partition))
-        { // alarm
-          menu = 4;
-          zone = 0;
-          break;
-        }
-        else if (x == 4)
-        { // open
-          menu = 5;
-          zone = 0;
-          break;
-        }
-      }
-      partitionStatus[partition - 1].currentSelection = menu;
-      partitionStatus[partition - 1].selectedZone = zone;
-    }
-
-    byte DSCkeybushome::getNextEnabledZone(byte start, byte partition)
-    {
-      if (start >= maxZones)
-        start = 0;
-      for (int zone = start; zone < maxZones; zone++)
-      {
-        if (getZone(zone)->partition == partition && getZone(zone)->enabled)
-        {
-          return (byte)zone + 1;
-        }
-      }
-      return 0;
-    }
-
-    byte DSCkeybushome::getPreviousEnabledZone(byte start, byte partition)
-    {
-
-      if (start < 2 || start > maxZones)
-        start = maxZones;
-      int zone;
-      for (zone = start - 2; zone >= 0; zone--)
-      {
-        if (getZone(zone)->partition == partition && getZone(zone)->enabled)
-        {
-          return (byte)zone + 1;
-        }
-      }
-      if (zone < 0)
-        start = maxZones;
-      for (zone = start - 2; zone >= 0; zone--)
-      {
-        if (getZone(zone)->partition == partition && getZone(zone)->enabled)
-        {
-          return (byte)zone + 1;
-        }
-      }
-
-      return 0;
-    }
-
-    byte DSCkeybushome::getNextAlarmedZone(byte start, byte partition)
-    {
-      if (start >= maxZones)
-        start = 0;
-      for (int zone = start; zone < maxZones; zone++)
-      {
-        if (getZone(zone)->partition == partition && getZone(zone)->alarm)
-        {
-          return (byte)zone + 1;
-        }
-      }
-      return 0;
-    }
-
-    byte DSCkeybushome::getPreviousAlarmedZone(byte start, byte partition)
-    {
-      if (start < 2 || start > maxZones)
-        start = maxZones;
-      int zone;
-      for (zone = start - 2; zone >= 0; zone--)
-      {
-        if (getZone(zone)->partition == partition && getZone(zone)->alarm)
-        {
-          return (byte)zone + 1;
-        }
-      }
-      if (zone < 0)
-        start = maxZones;
-      for (zone = start - 2; zone >= 0 && zone < maxZones; zone--)
-      {
-        if (getZone(zone)->partition == partition && getZone(zone)->alarm)
-        {
-          return (byte)zone + 1;
-        }
-      }
-      return 0;
-    }
-    void DSCkeybushome::getBypassZones(byte partition)
-    {
-      if (!partition) return;
-
-      for (byte zoneGroup = 0; zoneGroup < dscZones; zoneGroup++)
-      {
-        for (byte zoneBit = 0; zoneBit < 8; zoneBit++)
-        {
-          zone = zoneBit + (zoneGroup * 8);
-          if (zone >= maxZones ) break;
-         if ( getZone(zone)->partition != partition  ) continue;
-          if (bitRead(programZones[zoneGroup], zoneBit))
-          {
-            getZone(zone)->bypassed = true;
-          }
-          else
-          {
-        
-            getZone(zone)->bypassed = false;
-          }
-        }
-      }
-    }
-
-    
-#if defined(ARDUINO_MQTT)
-
-    void DSCkeybushome::loop()
-    {
-#else
-void DSCkeybushome::update()
+// Values that aren't a partition are ignored, because the default partition is used as an array index.
+void DSCkeybushome::set_defaultPartition(uint8_t dp)
 {
+  if (dp >= 1 && dp <= dscPartitions)
+    defaultPartition = dp;
+}
+
+void DSCkeybushome::set_expanderAddr(uint8_t addr)
+{
+#if not defined(DISABLE_EXPANDER)
+  dsc.addModule(addr);
 #endif
-
-      if (forceDisconnect) {
-        return;
-      }
-
-#if defined(ESPHOME_MQTT)
-      static bool firstrunmqtt = true;
-      if (firstrunmqtt && mqtt::global_mqtt_client->is_connected())
-      {
-        mqtt::global_mqtt_client->publish(topic, "{\"name\":\"command\", \"cmd_t\":\"" + topic_prefix + setalarmcommandtopic + "\"}", 0, 1);
-        firstrunmqtt = false;
-      }
-#endif
-
-
-      if (dsc.firstrun && network::is_connected()) { //wait till network connected before starting dsc isr's
-
-        #ifdef USE_ESP_IDF
-              esp_chip_info_t info;
-              esp_chip_info(&info);
-              ESP_LOGE(TAG, "Cores: %d", info.cores);
-              ESP_LOGE(TAG,"Running on core %d",xPortGetCoreID());
-              uint8_t core = info.cores > 1 ? 1 : 0;
-              TaskHandle_t setupHandle;
-              xTaskCreatePinnedToCore(
-              this->setupTask, // setup task
-              "setupTask",     // Name of the task
-                3000,               // Stack size in words
-              (void *)this,       // Task input parameter
-              10,                 // Priority of the task
-              &setupHandle            // Task handle.
-              ,
-              core // Core where the task should run. If only one core, core will be ignored
-          );
-
-        #else
-           dsc.begin(dscClockPin, dscReadPin, dscWritePin, invertWrite);
-
-        #endif
-
-      }
-
-
-      if (beeps > 0 && millis() - beepTime > 2000)
-      {
-        beeps = 0;
-        for (byte partition = 1; partition <= dscPartitions; partition++)
-        {
-          publishBeeps("0", partition);
-        }
-        beepTime = millis();
-      }
-      /*
-      if (millis() - eventTime > 30000) {
-        publishEventInfo("");
-        eventTime = millis();
-      }
-      */
-
-      static unsigned long refreshTime;
-      if (dsc.running && refreshTimeSetting > 0 && millis() - refreshTime > refreshTimeSetting)
-      {
-        refreshTime = millis();
-        forceRefresh = true;
-        if (dsc.trouble && !partitionStatus[defaultPartition - 1].inprogram && !dsc.armed[defaultPartition - 1] && !dsc.alarm[defaultPartition - 1] && !dsc.disabled[defaultPartition - 1] && !partitionStatus[defaultPartition - 1].locked && troubleFetch)
-
-        {
-          partitionStatus[defaultPartition - 1].keyPressTime = millis();
-          ESP_LOGD(TAG, "Periodic trouble flag fetch...");
-          dsc.write("*2##", defaultPartition); // fetch panel troubles 
-        }
-
-      }
-
-      if ((dsc.loop() || forceRefresh))
-      { // Processes data only when a valid Keybus command has been read
-
-           if (dsc.bufferOverflow) {
-  
-#if !defined(ARDUINO_MQTT)
-
-          ESP_LOGE(TAG, "Keybus buffer overflow");
-#else
-        Serial.printf("Keybus buffer overflow\n"); 
-#endif
-          dsc.bufferOverflow = false;
-        }
-
-        static unsigned long errorTime = millis();
-    
-        // Checks if the interface is connected to the Keybus
-        if ((dsc.keybusChanged) || forceRefresh )
-        {
-          dsc.keybusChanged = false; // Resets the Keybus data status flag
-          if (dsc.keybusConnected )
-          {
-            ESP_LOGD(TAG, "Panel keybus connected...");
-            publishSystemStatus(FC(STATUS_ONLINE));
-            errorTime=millis();
-          }
-          else
-          {
-
-            if (millis() - errorTime > 15000 )
-            {
-              errorTime = millis();
-              ESP_LOGE(TAG, "Panel keybus connect timeout! Is the panel connected?");
-              publishSystemStatus(FC(STATUS_OFFLINE));
-              return;
-            }
-          }
-        }
-
-
-
-
-        if (!dsc.panelData[0])
-          return; // not valid data
-
-        static uint8_t delayedStart = 1;
-        static unsigned long startWait = millis();
-        if (delayedStart == 1 && millis() - startWait > 10000)
-        {
-          forceRefresh = true;
-          delayedStart++;
-        }
-        else if (delayedStart == 2 && millis() - startWait > 20000 )
-        {
-            if (!dsc.disabled[defaultPartition - 1] && !partitionStatus[defaultPartition - 1].locked && !dsc.armed[defaultPartition - 1] && !partitionStatus[defaultPartition - 1].inprogram && troubleFetch && zonesEnabled)
-          {
-            partitionStatus[defaultPartition - 1].keyPressTime = millis();
-            dsc.write(fetchCmd, defaultPartition); // fetch panel troubles /zone module low battery
-            delayedStart++;
-          }
-        }
-
-     //   bool valid05 = check051bCmd();
-       #if defined(ESP8266) || defined(ESP32)
-  #if defined(USE_ESP_IDF)
-  taskYIELD ();
-  #else
-  yield();
-  #endif
-  #endif
-        if (debug > 1) {
-
-          if (debug < 4 && (dsc.panelData[0]==0x6e )) 
-            printXXPacket("Panel", dsc.panelData[0], dsc.panelData, 16); //if debug < 4 hide sent keys
-          else
-            printPacket("Panel ", dsc.panelData[0], dsc.panelData, 16);
-
-        }
-  
-        // if (!valid05) {
-        //   if (debug > 1)
-        //     ESP_LOGW(TAG,"Bit count mismatch. Ignoring cmd");
-        //   return;
-        // }
-#ifdef SERIALDEBUGCOMMANDS
-        if (debug > 2)
-        {
-        #if defined(ARDUINO_MQTT)
-          Serial.print(" ");
-          dsc.printPanelBinary(); // Optionally prints without spaces: printPanelBinary(false);
-          Serial.print(" [");
-          dsc.printPanelCommand(); // Prints the panel command as hex
-          Serial.print("] ");
-          dsc.printPanelMessage(); // Prints the decoded message
-          Serial.println();
-        #else
-          ESP_LOGD(TAG," ");
-          dsc.printPanelBinary(); // Optionally prints without spaces: printPanelBinary(false);
-          Serial.print(" [");
-          dsc.printPanelCommand(); // Prints the panel command as hex
-          Serial.print("] ");
-          dsc.printPanelMessage(); // Prints the decoded message
-          Serial.println();
-        #endif
-        }
-#endif
-
-        processStatus();
-
-        for (byte partition = 0; partition < dscPartitions; partition++) //reset menu display to default after timeout
-        {
-          if (millis() - partitionStatus[partition].keyPressTime > 10000 && dsc.status[partition] < 0x04  && partitionStatus[partition].currentSelection != 1) {
-            partitionStatus[partition].currentSelection=1;
-            partitionStatus[partition].selectedZone=0;
-            partitionStatus[partition].keyPressTime=millis();
-            setStatus(partition,true);
-          }
-        }
-
-      if (!forceDisconnect && (dsc.statusChanged || forceRefresh) && dsc.panelData[0])
-      {                            // Processes data only when a valid Keybus command has been read and statuses were changed
-        dsc.statusChanged = false; // Reset the status tracking flag
- 
-
-
-
-        //Main system statuses
-        if (dsc.powerChanged || forceRefresh)
-        {
-          dsc.powerChanged = false;
-          publishPanelStatus(FC(ACSTATUS), !dsc.powerTrouble, 0);
-        }
-
-        if (dsc.batteryChanged || forceRefresh)
-        {
-          dsc.batteryChanged = false;
-          publishPanelStatus(FC(BATSTATUS), dsc.batteryTrouble, 0);
-        }
-
-        // if (dsc.keypadFireAlarm)
-        // {
-        //   dsc.keypadFireAlarm = false;
-        //   // partitionMsgChangeCallback("Keypad Fire Alarm",defaultPartition);
-        // }
-
-        // if (dsc.keypadPanicAlarm)
-        // {
-        //   dsc.keypadPanicAlarm = false;
-        //   // partitionMsgChangeCallback("Keypad Panic Alarm",defaultPartition);
-        // }
-
-        if (dsc.troubleChanged || forceRefresh)
-        {
-          dsc.troubleChanged = false; // Resets the trouble status flag
-
-          publishPanelStatus(FC(TRSTATUS), dsc.trouble, 0);
-          
-          if (!forceRefresh && !partitionStatus[defaultPartition - 1].inprogram && !dsc.armed[defaultPartition - 1] && !dsc.alarm[defaultPartition - 1] && !dsc.disabled[defaultPartition - 1] && !partitionStatus[defaultPartition - 1].locked && troubleFetch && (millis() - lastTroubleLightTime) > 20000)
-          {
-            partitionStatus[defaultPartition - 1].keyPressTime = millis();
-            ESP_LOGD(TAG, "Fetching troubles..");
-            dsc.write(fetchCmd, defaultPartition); // fetch panel troubles /zone module low battery
-            lastTroubleLightTime=millis();
-          }
-        }
-
-        // Publishes status per partition
-        for (byte partition = 0; partition < dscPartitions; partition++)
-        {
-
-          // if (firstrun)
-          // {
-          //   publishBeeps("0", partition + 1);
-          //   partitionStatus[partition].chime = 0;
-          //   for (int x = 1; x <= maxRelays; x++)
-          //     publishRelayStatus(x, false);
-          // }
-
-          // setStatus(partition, forceRefresh || dsc.status[partition] == 0xEE || dsc.status[partition] == 0xA0);
-
-          if (lastStatus[partition] != dsc.status[partition])
-          {
-            lastStatus[partition] = dsc.status[partition];
-            char msg[50];
-            sprintf(msg, "%02x %s", dsc.status[partition],FC(statusText(dsc.status[partition])));
-            publishPartitionMsg(msg, partition + 1);
-          }
-           setStatus(partition, forceRefresh || dsc.status[partition] == 0xEE || dsc.status[partition] == 0xA0);
-          // if (partition==0)
-          //   publishPanelStatus(FC(TRSTATUS), bitRead(dsc.lights[partition],4), 0)  //also publish the general tr flag for legacy support
-
-          publishPanelStatus(FC(TRSTATUS), bitRead(dsc.lights[partition],4), partition+1);//trouble light (we have the global one set above but here we can set the per partition light)
-       
-          // Publishes alarm status
-          if (dsc.alarmChanged[partition] || forceRefresh)
-          {
-            dsc.alarmChanged[partition] = false; // Resets the partition alarm status flag
-            if (dsc.alarm[partition])
-            {
-              dsc.readyChanged[partition] = false; // if we are triggered no need to trigger a ready state change
-              dsc.armedChanged[partition] = false; // no need to display armed changed
-            }
-          }
-
-          // Publishes armed/disarmed status
-        //  ESP_LOGD("test","partition=%d,armed=%d,armedstay=%d,armedAway=%d,noentrydelay=%d,forced=%d",partition+1,dsc.armed[partition],dsc.armedStay[partition],dsc.armedAway[partition],dsc.noEntryDelay[partition],forceRefresh);
-          if (dsc.armedChanged[partition] || forceRefresh)
-          {
-            dsc.armedChanged[partition] = false; // Resets the partition armed status flag
-
-            if (dsc.armed[partition] && !dsc.alarm[partition])
-            {
-              clearZoneAlarms(partition + 1);
-              publishPanelStatus(FC(ARMSTATUS), true, partition + 1);
-            }
-            else if (!dsc.exitDelay[partition] && !dsc.alarm[partition])
-            {
-              if (!forceRefresh)
-              {
-                clearZoneBypass(partition + 1);
-              }
-              publishPanelStatus(FC(ARMSTATUS), false, partition + 1);
-            }
-          }
-          // Publishes exit delay status
-          if (dsc.exitDelayChanged[partition] || forceRefresh)
-          {
-            clearZoneAlarms(partition + 1);
-            dsc.exitDelayChanged[partition] = false; // Resets the exit delay status flag
-          }
-
-          // Publishes ready status
-
-          if (dsc.readyChanged[partition] || forceRefresh)
-          {
-            dsc.readyChanged[partition] = false; // Resets the partition alarm status flag
-            publishPanelStatus(FC(RDYSTATUS),dsc.ready[partition], partition + 1);
-            
-          }
-
-          // Publishes fire alarm status
-          if (dsc.fireChanged[partition] || forceRefresh)
-          {
-            dsc.fireChanged[partition] = false; // Resets the fire status flag
-             publishFireStatus(dsc.fire[partition], partition + 1); // Fire alarm restored
-          }
-
-          if (forceRefresh)
-          {
-            publishPanelStatus(FC(CHIMESTATUS), partitionStatus[partition].chime, partition + 1);
-          }
-
-          std::string ps;
-          getPartitionStatus(partition,ps);
-          if (ps!="")
-            publishPartitionStatus(ps.c_str(), partition + 1);
-
-
-        } //for each partition
-
-
-
-        // Publishes zones 1-64 status in a separate topic per zone
-        // Zone status is stored in the openZones[] and openZonesChanged[] arrays using 1 bit per zone, up to 64 zones:
-        //   openZones[0] and openZonesChanged[0]: Bit 0 = Zone 1 ... Bit 7 = Zone 8
-        //   openZones[1] and openZonesChanged[1]: Bit 0 = Zone 9 ... Bit 7 = Zone 16
-        //   ...
-        //   openZones[7] and openZonesChanged[7]: Bit 0 = Zone 57 ... Bit 7 = Zone 64
-
-        if (dsc.openZonesStatusChanged || forceRefresh)
-        {
-          for (byte zoneGroup = 0; zoneGroup < dscZones; zoneGroup++)
-          {
-            for (byte zoneBit = 0; zoneBit < 8; zoneBit++)
-            {
-              if (bitRead(dsc.openZonesChanged[zoneGroup], zoneBit) || forceRefresh)
-              {                                                        // Checks an individual open zone status flag
-                bitWrite(dsc.openZonesChanged[zoneGroup], zoneBit, 0); // Resets the individual open zone status flag
-                zone = zoneBit + (zoneGroup * 8);
-                if (zone >= maxZones)
-                  continue;
-                sensorObjType *zt = getZone(zone);
-                if (bitRead(dsc.openZones[zoneGroup], zoneBit))
-                {
-
-                  zt->open = true;
-                }
-                else
-                {
-                  zt->open = false;
-                }
-                publishZoneStatus(zt);
-              }
-            }
-
-          }
-        }
-
-        std::string zoneStatusMsg;
-        zoneStatusMsg = "";
-        char s1[10];
-        for (auto &x : zoneStatus)
-        {
-          if (!x.enabled)
-              continue;
-
-          if (x.open)
-          {
-            if (zoneStatusMsg != "")
-              sprintf(s1, FC(",OP:%d"), x.zone);
-            else
-              sprintf(s1, FC("OP:%d"), x.zone);
-            zoneStatusMsg.append(s1);
-          }
-
-          if (x.alarm)
-          {
-            if (zoneStatusMsg != "")
-              sprintf(s1, FC(",AL:%d"), x.zone);
-            else
-              sprintf(s1, FC("AL:%d"), x.zone);
-            zoneStatusMsg.append(s1);
-          }
-          if (x.bypassed)
-          {
-            if (zoneStatusMsg != "")
-              sprintf(s1, FC(",BY:%d"), x.zone);
-            else
-              sprintf(s1, FC("BY:%d"), x.zone);
-            zoneStatusMsg.append(s1);
-          }
-
-          if (x.tamper)
-          {
-            if (zoneStatusMsg != "")
-              sprintf(s1, FC(",TA:%d"), x.zone);
-            else
-              sprintf(s1, FC("TA:%d"), x.zone);
-            zoneStatusMsg.append(s1);
-          }
-
-          if (x.battery_low)
-          {
-            if (zoneStatusMsg != "")
-              sprintf(s1, FC(",LB:%d"), x.zone);
-            else
-              sprintf(s1, FC("LB:%d"), x.zone);
-            zoneStatusMsg.append(s1);
-          }
-          if (x.fault)
-          {
-            if (zoneStatusMsg != "")
-              sprintf(s1, FC(",ZF:%d"), x.zone);
-            else
-              sprintf(s1, FC("ZF:%d"), x.zone);
-            zoneStatusMsg.append(s1);
-          }
-
-        }
-        // if (zoneStatusMsg == "")
-        // zoneStatusMsg = "Pending";
-
-        if (zoneStatusMsg != previousZoneStatusMsg || forceRefresh)
-          publishZoneMsgStatus(zoneStatusMsg);
-
-        previousZoneStatusMsg = zoneStatusMsg;
-
-        std::string system0Msg = "";
-        std::string system1Msg = "";
-
-        if (system0Changed || system1Changed || forceRefresh)
-        {
-
-          if (system1Changed)
-            previousSystem1 = system1;
-          else
-            system1 = previousSystem1;
-
-          if (bitRead(system1, 0))
-          {
-            system1Msg.append(FC("BAT "));
-            if (system1Changed)
-            {
-              dsc.batteryTrouble = true;
-              publishPanelStatus(FC(BATSTATUS), true, 0);
-            }
-          }
-          else
-          {
-            if (system1Changed)
-            {
-              dsc.batteryTrouble = false;
-              publishPanelStatus(FC(BATSTATUS), false, 0);
-            }
-          }
-
-          if (bitRead(system1, 1))
-          {
-            system1Msg.append(FC("BELL "));
-          }
-          if (bitRead(system1, 2))
-          {
-            system1Msg.append(FC("SYS "));
-          }
-          if (bitRead(system1, 3))
-          {
-            system1Msg.append(FC("TAMP "));
-          }
-          if (bitRead(system1, 4))
-          {
-            system1Msg.append(FC("SUP "));
-          }
-          if (bitRead(system1, 5))
-          {
-            system1Msg.append(FC("RF "));
-          }
-          /*
-          if (bitRead(system1, 6)) {
-            system1Msg.append(FC("B4 "));
-          }
-          if (bitRead(system1, 7)) {
-            system1Msg.append(FC("A4 "));
-          }
-          */
-
-          if (system0Changed)
-            previousSystem0 = system0;
-          else
-            system0 = previousSystem0;
-
-          if (bitRead(system0, 1))
-          {
-            system0Msg.append(FC("AC "));
-          }
-          if (bitRead(system0, 2))
-          {
-            system0Msg.append(FC("TEL "));
-          }
-          if (bitRead(system0, 3))
-          {
-            system0Msg.append(FC("COM "));
-          }
-          if (bitRead(system0, 4))
-          {
-            system0Msg.append(FC("ZF "));
-          }
-          if (bitRead(system0, 5))
-          {
-            system0Msg.append(FC("ZT "));
-          }
-          if (bitRead(system0, 6))
-          {
-            system0Msg.append(FC("DBAT "));
-          }
-          if (bitRead(system0, 7))
-          {
-            system0Msg.append(FC("TIME "));
-          }
-          publishTroubleMsgStatus(system0Msg.append(system1Msg));
-        }
-        system0Changed = false;
-        system1Changed = false;
-      }
-
-
-      forceRefresh = false;
-     // firstrun = false;
-
-    } //dsc.loop
-
-      if (!forceDisconnect && dsc.handleModule() && dsc.moduleCmd)
-      {
-        if (dsc.panelData[0] == 0x41)
-        {
-          for (byte zoneByte = 0; zoneByte < 4; zoneByte++)
-          {
-            byte zoneBit = 0;
-            for (int x = 7; x >= 0; x--)
-            {
-              zone = zoneBit + (zoneByte * 8);
-              if (zone >= maxZones)
-                continue;
-              if (!bitRead(dsc.moduleData[zoneByte + 2], x))
-              { // Checks an individual zone battery status flag for low
-                getZone(zone)->battery_low = true;
-              }
-              else if (!bitRead(dsc.moduleData[zoneByte + 6], x))
-              { // Checks an individual zone battery status flag for restore
-                getZone(zone)->battery_low = false;
-              }
-              zoneBit++;
-            }
-
-
-          }
-        }
-  #if defined(ESP8266) || defined(ESP32)
-  #if defined(USE_ESP_IDF)
-  taskYIELD ();
-  #else
-  yield();
-  #endif
-  #endif
-        if (debug > 1 ) {
-          if (debug < 4 && (dsc.moduleCmd==0x05 || dsc.moduleCmd==0x70)) 
-            printXXPacket("Module", dsc.moduleCmd, dsc.moduleData, 16); //if debug < 4 hide sent keys
-          else
-           printPacket("Module", dsc.moduleCmd, dsc.moduleData, 16);
-        }
-
-#ifdef DEBUGCOMMANDS
-        if (debug > 2) //esp-idf
-        {
-          #if defined (ARDUINO_MQTT)
-         Serial.print("[MODULE] ");
-          Serial.print(dsc.panelData[0], HEX);
-          Serial.print(": ");
-          dsc.printModuleBinary(); // Optionally prints without spaces: printKeybusBinary(false);
-          Serial.print(" ");
-          dsc.printModuleMessage(); // Prints the decoded message
-          Serial.println();
-        #endif
-
-        }
-          
-#endif
-      }
-
-    }
-
-     const char * DSCkeybushome::getPartitionStatus(byte partition,std::string & status)
-    {
-
-      status="";
-      if (dsc.status[partition] == 0x3e)
-        status = FC(STATUS_DISARMED);
-      else if (dsc.alarm[partition])
-        status = FC(STATUS_TRIGGERED);
-      else if (dsc.exitDelay[partition])
-       status = FC(STATUS_EXIT);
-      else if (dsc.entryDelay[partition])
-        status = FC(STATUS_ENTRY);
-      else if (dsc.noEntryDelay[partition])
-        status = FC(STATUS_NIGHT);
-      else if (dsc.armedStay[partition])
-        status = FC(STATUS_STAY);
-      else if (dsc.armedAway[partition])
-        status = FC(STATUS_ARM);
-#ifdef DETAILED_PARTITION_STATE
-      else if (dsc.ready[partition])
-        status = FC(STATUS_READY);
-      else if (dsc.status[partition] != 0x9f && !(dsc.status[partition] > 0x03 && dsc.status[partition] < 0x0e))
-        status = FC(STATUS_NOT_READY);
-#endif
-      else
-        status = FC(STATUS_DISARMED);
-      return status.c_str();
-    }
-
-    void DSCkeybushome::setStatus(byte partition, bool force, bool skip)
-    {
-      if (partition >= dscPartitions)
-        return;
-      if (dsc.status[partition] == partitionStatus[partition].lastStatus && beeps == 0 && !force)
-        return;
-      byte *currentSelection = &partitionStatus[partition].currentSelection;
-      byte *selectedOpenZone = &partitionStatus[partition].selectedZone;
-      std::string lcdLine1;
-      std::string lcdLine2;
-      options = false;
-      partitionStatus[partition].digits = 0;
-      partitionStatus[partition].hex = false;
-      partitionStatus[partition].decimalInput = false;
-#if !defined(ARDUINO_MQTT)
-      if (debug > 1 &&  dsc.status[partition] != partitionStatus[partition].lastStatus ) {
-        ESP_LOGI(TAG, "status %02X, last status %02X,selection %02X,partition=%d,skip=%d,force=%d", dsc.status[partition], partitionStatus[partition].lastStatus, *currentSelection, partition + 1, skip, force);
-      }
-        #else
-  if (debug > 1 &&  dsc.status[partition] != partitionStatus[partition].lastStatus ) {
-    Serial.printf("status %02X, last status %02X,selection %02X,partition=%d,skip=%d,force=%d\n", dsc.status[partition], partitionStatus[partition].lastStatus, *currentSelection, partition + 1, skip, force); 
-    }
-    #endif
-      switch (dsc.status[partition])
-      {
-      case 0x01:
-        lcdLine1 = FCS("Partition ready");
-        lcdLine2 = FCS(" ");
-        break;
-      case 0x02:
-        lcdLine1 = FCS("Stay");
-        lcdLine2 = FCS("zones open");
-        break;
-      case 0x03:
-        lcdLine1 = FCS("Zones open  <>");
-        lcdLine2 = FCS(" ");
-        break;
-      case 0x04:
-        lcdLine1 = FCS("Armed");
-        lcdLine2 = FCS("Stay");
-        break;
-      case 0x05:
-        lcdLine1 = FCS("Armed");
-        lcdLine2 = FCS("Away");
-        break;
-      case 0x06:
-        lcdLine1 = FCS("Armed Stay");
-        lcdLine2 = FCS("No entry delay");
-        break;
-      case 0x07:
-        lcdLine1 = FCS("Failed");
-        lcdLine2 = FCS("to arm");
-        break;
-      case 0x08:
-        lcdLine1 = FCS("Exit delay");
-        lcdLine2 = FCS("in progress");
-        break;
-      case 0x09:
-        lcdLine1 = FCS("Arming");
-        lcdLine2 = FCS("No entry delay");
-        break;
-      case 0x0B:
-        lcdLine1 = FCS("Quick exit");
-        lcdLine2 = FCS("in progress");
-        break;
-      case 0x0C:
-        lcdLine1 = FCS("Entry delay");
-        lcdLine2 = FCS("in progress");
-        break;
-      case 0x0D:
-        lcdLine1 = FCS("Entry delay");
-        lcdLine2 = FCS("after alarm");
-        break;
-      case 0x0E:
-        lcdLine1 = FCS("Not");
-        lcdLine2 = FCS("available");
-        break;
-      case 0x10:
-        lcdLine1 = FCS("Keypad");
-        lcdLine2 = FCS("lockout");
-        break;
-      case 0x11:
-        lcdLine1 = FCS("Partition in alarm");
-        lcdLine2 = FCS("  ");
-        break;
-      case 0x12:
-        lcdLine1 = FCS("Battery check");
-        lcdLine2 = FCS("in progress");
-        break;
-      case 0x14:
-        lcdLine1 = FCS("Auto-arm");
-        lcdLine2 = FCS("in progress");
-        break;
-      case 0x15:
-        lcdLine1 = FCS("Arming with");
-        lcdLine2 = FCS("bypass zones");
-        break;
-      case 0x16:
-        lcdLine1 = FCS("Armed away");
-        lcdLine2 = FCS("No entry delay");
-        break;
-      case 0x17:
-        lcdLine1 = FCS("Keypad blanked");
-        lcdLine2 = FCS("Enter access code");
-        break;
-      case 0x19:
-        lcdLine1 = FCS("Alarm");
-        lcdLine2 = FCS("occurred");
-        break;
-      case 0x22:
-        lcdLine1 = FCS("Alarms occurred");
-        lcdLine2 = FCS("Press # to exit");
-        break;
-      case 0x2F:
-        lcdLine1 = FCS("Keypad LCD");
-        lcdLine2 = FCS("test");
-        break;
-      case 0x33:
-        lcdLine1 = FCS("Command");
-        lcdLine2 = FCS("output active");
-        break;
-      case 0x3D:
-        lcdLine1 = FCS("Alarm");
-        lcdLine2 = FCS("occurred");
-        break;
-      case 0x3E:
-        lcdLine1 = FCS("Disarmed");
-        lcdLine2 = FCS(" ");
-        break;
-      case 0x40:
-        lcdLine1 = FCS("Keypad blanked");
-        lcdLine2 = FCS("Enter access code");
-        break;
-      case 0x80:
-        lcdLine1 = FCS("Invalid entry");
-        lcdLine2 = FCS(" ");
-        break;
-      case 0x8A:
-        lcdLine1 = FCS("Activate");
-        lcdLine2 = FCS("stay/away zones ");
-        break;
-      case 0x8B:
-        lcdLine1 = FCS("Quick exit");
-        lcdLine2 = FCS(" ");
-        break;
-      case 0x8E:
-        lcdLine1 = FCS("Invalid");
-        lcdLine2 = FCS("option");
-        break;
-      case 0x8F:
-        lcdLine1 = FCS("Invalid");
-        lcdLine2 = FCS("Access_code");
-        break;
-      case 0x9E:
-        lcdLine1 = FCS("Press (*) for <>");
-        lcdLine2 = FCS(" ");
-        break;
-      case 0x9F:
-        lcdLine1 = FCS("Enter");
-        lcdLine2 = FCS("Access_code");
-        break;
-      case 0xA0:
-        lcdLine1 = FCS("Zone bypass <>");
-        lcdLine2 = FCS(" ");
-        break;
-      case 0xA1:
-        lcdLine1 = FCS("Trouble menu <>");
-        lcdLine2 = FCS(" ");
-        break;
-      case 0xA2:
-        lcdLine1 = FCS("Alarm memory <>");
-        lcdLine2 = FCS(" ");
-        break;
-      case 0xA3:
-        lcdLine1 = FCS("Door");
-        lcdLine2 = FCS("chime enabled");
-        partitionStatus[partition].chime = true;
-        publishPanelStatus(FC(CHIMESTATUS), true, partition + 1);
-        break;
-      case 0xA4:
-        lcdLine1 = FCS("Door");
-        lcdLine2 = FCS("chime disabled  ");
-        partitionStatus[partition].chime = false;
-        publishPanelStatus(FC(CHIMESTATUS), false, partition + 1);
-        break;
-      case 0xA5:
-        lcdLine1 = FCS("Enter");
-        lcdLine2 = FCS("Master code");
-        break;
-      case 0xA6:
-        lcdLine1 = FCS("*5:  Access code");
-        lcdLine2 = FCS("code? (2 digits)");
-        // digits = 2;
-        break;
-      case 0xA7:
-        lcdLine1 = FCS("*5 Enter new");
-        lcdLine2 = FCS("4-digit code");
-        partitionStatus[partition].digits = 4;
-        break;
-      case 0xA9:
-        lcdLine1 = FCS("*6: User functions");
-        lcdLine2 = FCS("function?");
-        break;
-      case 0xAA:
-        lcdLine1 = FCS(" HHMM    MMDDYY");
-        lcdLine2 = "";
-        partitionStatus[partition].digits = 16;
-        break;
-      case 0xAB:
-        lcdLine1 = FCS(" HHMM");
-        lcdLine2 = "";
-        partitionStatus[partition].digits = 4;
-        break;
-      case 0xAC:
-        lcdLine1 = FCS("*6");
-        lcdLine2 = FCS("Auto-arm on");
-        break;
-      case 0xAD:
-        lcdLine1 = FCS("*6");
-        lcdLine2 = FCS("Auto-arm off");
-        break;
-      case 0xAF:
-        lcdLine1 = FCS("*6");
-        lcdLine2 = FCS("System test");
-        break;
-      case 0xB0:
-        lcdLine1 = FCS("*6");
-        lcdLine2 = FCS("Enable DLS");
-        break;
-      case 0xB1:
-        lcdLine1 = FCS("*6");
-        lcdLine2 = FCS("b1 command");
-        break;
-      case 0xB2:
-      case 0xB3:
-        lcdLine1 = FCS("*7");
-        lcdLine2 = FCS("Command output");
-        break;
-      case 0xB7:
-        lcdLine1 = FCS("Enter");
-        lcdLine2 = FCS("installer code");
-        break;
-      case 0xB8:
-        lcdLine1 = FCS("Enter *");
-        lcdLine2 = FCS("function code");
-        break;
-      case 0xB9:
-        lcdLine1 = FCS("Zone Tamper <>");
-        lcdLine2 = FCS(" ");
-        break;
-      case 0xBA:
-        lcdLine1 = FCS("Zones low battery <>");
-        lcdLine2 = FCS(" ");
-        break;
-      case 0xBC:
-        lcdLine1 = FCS("*5 Enter new");
-        lcdLine2 = FCS("6-digit code");
-        partitionStatus[partition].digits = 6;
-        break;
-      case 0xBF:
-        lcdLine1 = FCS("Select day:");
-        lcdLine2 = FCS("Sun=1,Tue=2,Sat=7");
-        break;
-      case 0xC6:
-        lcdLine1 = FCS(" Zone faults  <>");
-        lcdLine2 = FCS(" ");
-        break;
-      case 0xC7:
-        lcdLine1 = FCS("Partition");
-        lcdLine2 = FCS("disabled        ");
-        break;
-      case 0xC8:
-        lcdLine1 = FCS("Service req. <>");
-        lcdLine2 = FCS(" ");
-        break;
-      case 0xCD:
-        lcdLine1 = FCS("Downloading in progress");
-        lcdLine2 = FCS(" ");
-        break;
-      case 0xCE:
-        lcdLine1 = FCS("Active camera");
-        lcdLine2 = FCS("monitor select. ");
-        break;
-      case 0xD0:
-        lcdLine1 = FCS("*2: Keypads");
-        lcdLine2 = FCS("low battery");
-        break;
-      case 0xD1:
-        lcdLine1 = FCS("*2: Keyfobs");
-        lcdLine2 = FCS("low battery");
-        break;
-      case 0xD4:
-        lcdLine1 = FCS("*2: Sensors");
-        lcdLine2 = FCS("RF Delinquency");
-        break;
-      case 0xE4:
-        lcdLine1 = FCS("Section:");
-        lcdLine2 = FCS("(3 digits)");
-        break;
-      case 0xE5:
-        lcdLine1 = FCS("Keypad");
-        lcdLine2 = FCS("slot assignmen");
-        break;
-      case 0xE6:
-        lcdLine1 = FCS("Input:");
-        lcdLine2 = FCS("(2 digits)");
-        partitionStatus[partition].digits = 2;
-        break;
-      case 0xE7:
-        lcdLine1 = FCS("Input:");
-        partitionStatus[partition].digits = 3;
-        lcdLine2 = FCS("(3 digits)");
-        partitionStatus[partition].decimalInput = true;
-        break;
-      case 0xE8:
-        lcdLine1 = FCS("Input:");
-        partitionStatus[partition].digits = 4;
-        lcdLine2 = FCS("(4 digits)");
-        break;
-      case 0xE9:
-        lcdLine1 = FCS("Input:");
-        partitionStatus[partition].digits = 5;
-        lcdLine2 = FCS("(5 digits)");
-        break;
-      case 0xEA:
-        lcdLine1 = FCS("Input hex:");
-        partitionStatus[partition].digits = 2;
-        partitionStatus[partition].hex = true;
-        lcdLine2 = FCS("(2 digits)");
-        break;
-      case 0xEB:
-        lcdLine1 = FCS("Input hex:");
-        partitionStatus[partition].digits = 4;
-        partitionStatus[partition].hex = true;
-        lcdLine2 = FCS("(4 digits)");
-        break;
-      case 0xEC:
-        lcdLine1 = FCS("Input hex:");
-        partitionStatus[partition].digits = 6;
-        partitionStatus[partition].hex = true;
-        lcdLine2 = FCS("(6 digits)");
-        break;
-      case 0xED:
-        lcdLine1 = FCS("Input hex:");
-        partitionStatus[partition].digits = 32;
-        partitionStatus[partition].hex = true;
-        lcdLine2 = FCS("(32 digits)  ");
-        break;
-      case 0xEE:
-        lcdLine1 = FCS("options:");
-        options = true;
-        lcdLine2 = FCS("option per zone ");
-        break;
-      case 0xEF:
-        lcdLine1 = FCS("Module");
-        lcdLine2 = FCS("supervision");
-        break;
-      case 0xF0:
-        lcdLine1 = FCS("Function");
-        lcdLine2 = FCS("key 1");
-        break;
-      case 0xF1:
-        lcdLine1 = FCS("Function");
-        lcdLine2 = FCS("key 2");
-        break;
-      case 0xF2:
-        lcdLine1 = FCS("Function");
-        lcdLine2 = FCS("key 3");
-        break;
-      case 0xF3:
-        lcdLine1 = FCS("Function");
-        lcdLine2 = FCS("key 4");
-        break;
-      case 0xF4:
-        lcdLine1 = FCS("Function");
-        lcdLine2 = FCS("key 5");
-        break;
-      case 0xF5:
-        lcdLine1 = FCS("Wireless mod.");
-        lcdLine2 = FCS("placement test");
-        break;
-      case 0xF6:
-        lcdLine1 = FCS("Activate");
-        lcdLine2 = FCS("device for test");
-        break;
-      case 0xF7:
-        lcdLine1 = FCS("Sub-section:");
-        lcdLine2 = FCS("(2 digits)");
-        break;
-      case 0xF8:
-        lcdLine1 = FCS("Keypad");
-        lcdLine2 = FCS("programming");
-        break;
-      case 0xFA:
-        lcdLine1 = FCS("Input:");
-        partitionStatus[partition].digits = 6;
-        lcdLine2 = FCS("(6 digits) ");
-        break;
-      default:
-        lcdLine2 = std::to_string(dsc.status[partition]);
-        partitionStatus[partition].digits = 0;
-      }
-
-      if (dsc.status[partition] != 0xA9)
-        partitionStatus[partition].eventViewer = false;
-
-      if (partitionStatus[partition].digits == 0)
-        partitionStatus[partition].newData = false;
-
-      if (millis() - partitionStatus[partition].keyPressTime > 3000 && dsc.status[partition] > 0x8B)
-      {
-        if (!partitionStatus[partition].inprogram)
-        {
-          partitionStatus[partition].locked = true;
-          partitionStatus[partition].lastStatus = dsc.status[partition];
-          return;
-        }
-        else
-          partitionStatus[partition].locked = false;
-      }
-      else if (dsc.status[partition] > 0x8B && !partitionStatus[partition].locked)
-      {
-        partitionStatus[partition].inprogram = true;
-      }
-      if (dsc.status[partition] < 0x8B)
-      {
-        partitionStatus[partition].locked = false;
-        partitionStatus[partition].inprogram = false;
-        activePartition = defaultPartition;
-      }
-
-      if (!skip)
-      {
-
-        // ESP_LOGI("test", "digits = %d,status=%02X,previoustatus=%02X,newdata=%d,locked=%d,partition=%d,selection=%d", partitionStatus[partition].digits, dsc.status[partition], partitionStatus[partition].lastStatus, partitionStatus[partition].newData, partitionStatus[partition].locked, partition + 1, *currentSelection);
-
-        // if multi digit field, setup for 6E request to panel
-        if (dsc.status[partition] != partitionStatus[partition].lastStatus && !partitionStatus[partition].locked && partitionStatus[partition].digits && !partitionStatus[partition].newData)
-        {
-
-          // ESP_LOGI("test", "in setlcd: digits = %d,status=%02X,previoustatus=%02X,newdata=%d,locked=%d", partitionStatus[partition].digits, dsc.status[partition], partitionStatus[partition].lastStatus, partitionStatus[partition].newData, partitionStatus[partition].locked);
-
-          dsc.setLCDReceive(partitionStatus[partition].digits, partition + 1);
-          partitionStatus[partition].editIdx = 0;
-          partitionStatus[partition].hexMode = false;
-          partitionStatus[partition].newData = true;
-          lcdLine1 = FC("");
-          lcdLine2 = FC("");
-
-          // ok, we should have the data now so display it
-        }
-        else if (partitionStatus[partition].digits && partitionStatus[partition].newData && dsc.pgmBuffer.dataPending)
-        {
-          char s[8];
-          if (partitionStatus[partition].digits > 16)
-            lcdLine1 = " ";
-          lcdLine2 = " ";
-          int y;
-          char c;
-          if (partitionStatus[partition].hexMode) {
-            if (partitionStatus[partition].digits < 16)
-              lcdLine1 = FC("Input hex *:");
-            else
-              lcdLine1 = FC("*");
-          }
-          if (partitionStatus[partition].decimalInput)
-          {
-            if (partitionStatus[partition].digits == 2)
-              sprintf(decimalInputBuffer, FC("%2d"), dsc.pgmBuffer.data[0]);
-            else
-              sprintf(decimalInputBuffer, FC("%03d"), dsc.pgmBuffer.data[0]);
-          }
-          for (int x = 0; x < partitionStatus[partition].digits; x++)
-          {
-            y = (x / 2) + (x / 8); // skip every 5th byte since it's a checksum
-            if (partitionStatus[partition].decimalInput)
-              c = decimalInputBuffer[x] - 48;
-            else
-              c = x % 2 ? dsc.pgmBuffer.data[y] & 0x0F : (dsc.pgmBuffer.data[y] & 0xF0) >> 4;
-            std::string tpl = FCS("XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX");
-
-            if (dsc.status[partition] == 0xAA)
-            {
-              tpl = FCS("XXXX    XXXXXX  XXXXXXXXXXXXXXXX");
-            }
-            if (dsc.status[partition] == 0xAB)
-            {
-              tpl = FCS("XXXX");
-            }
-            if (tpl[x] == 'X')
-            {
-              if (x == partitionStatus[partition].editIdx)
-                sprintf(s, FC("[%1X]"), c);
-              else
-                sprintf(s, FC("%1X"), c);
-            }
-            else
-              sprintf(s, " ");
-
-            if (partitionStatus[partition].digits < 17)
-              lcdLine2 += s;
-            else
-            {
-              if (x < 16)
-                lcdLine1 += s;
-              else
-                lcdLine2 += s;
-            }
-          }
-        }
-        else if (partitionStatus[partition].digits)
-        {
-          lcdLine1 = "";
-          lcdLine2 = "";
-        }
-
-        if (dsc.status[partition] < 0x04)
-        { // status menu/open zones
-
-
-          if (dsc.status[partition] != partitionStatus[partition].lastStatus) 
-              *currentSelection = 0;
-
-          if (*currentSelection > 1 && *currentSelection < amsize)
-          {
-            std::string s = FC(statusMenu[*currentSelection]);
-            int pos = s.find(":");
-            lcdLine1 = s.substr(0, pos);
-            lcdLine2 = s.substr(pos + 1);
-          }
-          else
-          {
-            byte c = dsc.ready[partition] ? 0 : 1;
-            std::string s = FC(statusMenuLabels[c]);
-            int pos = s.find(":");
-            lcdLine1 = s.substr(0, pos);
-            lcdLine2 = s.substr(pos + 1);
-            *currentSelection = 1;
-          }
-          if (*selectedOpenZone && *selectedOpenZone < maxZones)
-          { // open zones
-            char s[51];
-            std::string name = getZoneName(*selectedOpenZone);
-
-            if (name != "")
-              snprintf(s, 50, FC("%02d %s"), *selectedOpenZone, name.c_str());
-            else
-              snprintf(s, 50, FC("%02d"), *selectedOpenZone);
-            lcdLine2 = s;
-          }
-        }
-        else if (dsc.status[partition] == 0xA0)
-        { // bypass
-
-          if (*currentSelection==0xff || partitionStatus[partition].responseStatus != 0xA0) return;
-
-
-           if (*currentSelection == 0 || dsc.status[partition] != partitionStatus[partition].lastStatus) {
-           
-             *currentSelection = getNextEnabledZone(0, partition + 1);
-           }
-          if (*currentSelection < maxZones && *currentSelection > 0)
-          {
-            char s[51];
-            char bypassStatus = ' ';
-            if (getZone(*currentSelection - 1)->bypassed)
-              bypassStatus = 'B';
-            else if (getZone(*currentSelection - 1)->open)
-              bypassStatus = 'O';
-            std::string name = getZoneName(*currentSelection);
-            if (name != "")
-                if (bypassStatus==' ')
-                  snprintf(s, 50, FC("%02d %s"), *currentSelection, name.c_str());
-                else
-                  snprintf(s, 50, FC("%02d %s %c"), *currentSelection, name.c_str(), bypassStatus);
-            else if (bypassStatus==' ')
-                snprintf(s, 50, FC("%02d"), *currentSelection);
-              else
-                snprintf(s, 50, FC("%02d %c"), *currentSelection, bypassStatus);
-            lcdLine2 = s;
-          }
-        }
-        else if (dsc.status[partition] == 0x11)
-        { // alarms
-          if (*currentSelection == 0 || dsc.status[partition] != partitionStatus[partition].lastStatus)
-            *currentSelection = getNextAlarmedZone(0, partition + 1);
-          if (*currentSelection < maxZones && *currentSelection > 0)
-          {
-            char s[51];
-            std::string name = getZoneName(*currentSelection);
-            if (name != "")
-              snprintf(s, 50, FC("%02d %s"), *currentSelection, name.c_str());
-            else
-              snprintf(s, 50, FC("%02d "), *currentSelection);
-            lcdLine2 = s;
-          }
-          else
-            lcdLine2 = " ";
-        }
-        else if (dsc.status[partition] == 0xA2)
-        { // alarm memory
-          if (*currentSelection == 0 || dsc.status[partition] != partitionStatus[partition].lastStatus)
-            *currentSelection = getNextOption(0);
-
-            
-          if (*currentSelection < maxZones && *currentSelection > 0)
-          {
-            char s[51];
-            std::string name = getZoneName(*currentSelection);
-            if (name != "")
-              snprintf(s, 50, FC("%02d (%s)"), *currentSelection, name.c_str());
-            else
-              snprintf(s, 50, FC("%02d"), *currentSelection);
-
-            lcdLine2 = s;
-          }
-          else if (!force)
-          {
-            lcdLine1 = FCS("No alarms");
-            lcdLine2 = FCS("in memory");
-          }
-        }
-        else if (dsc.status[partition] == 0xBA || dsc.status[partition] == 0xC6) 
-        { 
-         // ESP_LOGD("test","laststatus:%02x,status:%02x,currentselection:%02x,zonestatus=%02x",partitionStatus[partition].lastStatus,dsc.status[partition],*currentSelection,partitionStatus[partition].responseStatus);
-
-          if (*currentSelection==0xff || ( partitionStatus[partition].responseStatus != 0xBA &&  partitionStatus[partition].responseStatus != 0xC6)) return; //if we have not got the bit response yet
-
-           if (*currentSelection == 0 || dsc.status[partition] != partitionStatus[partition].lastStatus) {
-           
-             *currentSelection = getNextOption(0);
-           }
-
-          if (*currentSelection < maxZones && *currentSelection > 0)
-          {
-            char s[51];
-            std::string name = getZoneName(*currentSelection);
-            if (name != "")
-              snprintf(s, 50, FC("%02d (%s)"), *currentSelection, name.c_str());
-            else
-              snprintf(s, 50, FC("%02d"), *currentSelection);
-
-            lcdLine2 = s;
-          }
-          else
-          {
-            if (dsc.status[partition] == 0xBA) 
-            { 
-            lcdLine1 = FCS("There are no");
-            lcdLine2 = FCS("low battery zones");
-            } 
-            else
-            {
-            lcdLine1 = FCS("There are no");
-            lcdLine2 = FCS("zone faults");
-            }
-
-          }
-        }
-        else if (dsc.status[partition] == 0x9E)
-        { // mainmenu
-
-          if (*currentSelection == 0 || dsc.status[partition] != partitionStatus[partition].lastStatus)
-          {
-            *currentSelection = 1;
-          }
-          if (*currentSelection < mmsize)
-            lcdLine2 =FC(mainMenu[*currentSelection]);
-        }
-        else if (dsc.status[partition] == 0xB2)
-        { // output menu
-          if (*currentSelection == 0 || dsc.status[partition] != partitionStatus[partition].lastStatus)
-          {
-            *currentSelection = 1;
-          }
-          if (*currentSelection < omsize)
-            lcdLine2 = FC(outputMenu[*currentSelection]);
-        }
-        else if (dsc.status[partition] == 0xA9 && !partitionStatus[partition].eventViewer)
-        { // user menu
-          if (*currentSelection == 0 || dsc.status[partition] != partitionStatus[partition].lastStatus)
-          {
-            *currentSelection = 1;
-          }
-          if (*currentSelection < umsize)
-            lcdLine2 = FC(userMenu[*currentSelection]);
-        }
-        else if (dsc.status[partition] == 0xA1)
-        { // trouble
-    
-
-          if (dsc.status[partition] != partitionStatus[partition].lastStatus) {
-              *currentSelection = 0;
-
-           } 
-          *currentSelection = getNextOption(0);
-
-
-          if (*currentSelection < tmsize)
-          {
-            lcdLine2 = FC(troubleMenu[*currentSelection]);
-          }
-
-        }
-        else if (dsc.status[partition] == 0xC8)
-        { // service
-          if (dsc.status[partition] != partitionStatus[partition].lastStatus) {
-              *currentSelection = 0;
-           } 
-          *currentSelection = getNextOption(0);
-          if (*currentSelection < smsize)
-          {
-            lcdLine2 = FC(serviceMenu[*currentSelection]);
-          }
-        }
-        else if (dsc.status[partition] == 0xA6)
-        { // user code
-          if (*currentSelection == 0)
-            *currentSelection = getNextUserCode(0);
-          if (*currentSelection < 96)
-          {
-            char s[51];
-            char programmed = ' ';
-            if (checkUserCode(*currentSelection))
-              programmed = 'P';
-            std::string name = getUserName(*currentSelection);
-            if (name != "")
-              snprintf(s, 50, FC("%02d (%s)   %c"), *currentSelection, name.c_str(), programmed);
-            else
-              snprintf(s, 50, FC("%02d   %c"), *currentSelection, programmed);
-            lcdLine2 = s;
-          }
-        }
-        else // Sends the Access_code when needed by the panel for arming
-          if (dsc.status[partition] == 0x9F && dsc.accessCodePrompt && isInt(accessCode, 10))
-          {
-            dsc.accessCodePrompt = false;
-            dsc.write(accessCode, partition + 1);
-            if (debug > 0)
-              ESP_LOGI(TAG, "got Access code prompt for partition %d", partition + 1);
-          }
-
-        if (options)
-        {
-          lcdLine2 = getOptionsString();
-        }
-        
-
-      } // if skip
-
-      if (lcdLine1 != "")
-        publishLine1(lcdLine1.c_str(), partition + 1);
-      if (lcdLine2 != "")
-        publishLine2(lcdLine2.c_str(), partition + 1);
-
-      partitionStatus[partition].lastStatus = dsc.status[partition];
-    }
-
-    // Processes status data not natively handled within the library
-    void DSCkeybushome::processStatus()
-    {
-      
-          byte partition=0;
-          byte status=0;
-      switch (dsc.panelData[0])
-      {
-      case 0x0A: 
-      case 0x0F: 
-          partition=dsc.panelData[0]==0x0A?1:2;
-        
-          if (partitionStatus[partition-1].responseStatus == 0xFF) { //0xFF is flag for # sent so we skip the first response back
-            status=0;
-         } else
-            status=dsc.panelData[3];
-
-         partitionStatus[partition-1].responseStatus=status;
-         // ESP_LOGD("test","0F partition=%02x,status=%02x,dscstatus=%02x",partition,status,dsc.status[partition-1]);
-
-          processProgramZones(4, 0);
-
-          if (status  == 0xA0) 
-            getBypassZones(partition);
-          else if (status == 0xC6) 
-            getFaultedZones(partition);
-          else if (status == 0xBA) 
-            getLowBatteryZones(partition);
-
-        if (dsc.panelData[3] == 0xA1)
-        { // system status
-          system0 = dsc.panelData[4];
-          system0Changed = true;
-        }
-        if (dsc.panelData[3] == 0xC8)
-        { // service required menu
-          system1 = dsc.panelData[4];
-          system1Changed = true;
-        }
-        break;
-      case 0x5D:
-      case 0x63:
-
-        if ((dsc.panelData[2] & 0x04) == 0x04)
-        { // Alarm memory zones 1-32
-          processProgramZones(3, 0);
-        }
-        break;
-
-      case 0xA5:
-
-        processEventBufferAA(true);
-        break;
-      case 0xAA:
-
-        processEventBufferAA();
-        break;
-      case 0x6E:
-        printPanel_0x6E();
-        break;
-      case 0x69:
-          processBeeps(2,1); //partition 2
-          break;
-      case 0x64:
-        processBeeps(2,0); //partition 1
-        break;
-      case 0x75: // tones 1
-      case 0x7A:
-        // ESP_LOGI(TAG, "Sent tones cmd %02X,%02X", dsc.panelData[0], dsc.panelData[3]);
-        break;   // tones 2
-      case 0x7F: //buzzer
-        processBuzzer(2,1);
-        break;
-      case 0x82:
-        processBuzzer(2,2);
-        break;
-      case 0x87: // relay cmd
-        processRelayCmd();
-        break;
-      case 0xB1:
-      zonesEnabled=true;
-      getEnabledZonesB1(2, 1, 1);
-      getEnabledZonesB1(6, 1, 2);
-       break;
-      case 0xE6:
-        switch (dsc.panelData[2])
-        {
-        case 0x01: 
-        case 0x02: 
-        case 0x03: 
-        case 0x04: 
-        case 0x05: 
-        case 0x06: 
-        case 0x20: 
-        case 0x21: 
-
-          switch (dsc.panelData[2]) 
-          {
-          case 0x01: partition=3;break;
-          case 0x02: partition=4;break;
-          case 0x03: partition=5;break;
-          case 0x04: partition=6;break;
-          case 0x05: partition=7;break;
-          case 0x06: partition=8;break;
-          case 0x20: partition=1;break;
-          case 0x21: partition=2;break;
-          }
-   
-         if (partitionStatus[partition-1].responseStatus == 0xFF) { //0xFF is flag for # sent so we skip processing the first response back
-            status=0;
-         } else
-            status=dsc.panelData[4];
-
-          partitionStatus[partition-1].responseStatus=status;
-
-          if (!(dsc.panelData[9] & 0x80))
-            processProgramZones(5, 0);
-          else
-            processProgramZones(5, 4);
-
-          if (status  == 0xA0) 
-            getBypassZones(partition);
-          else if (status == 0xC6) 
-            getFaultedZones(partition);
-          else if (status == 0xBA) 
-            getLowBatteryZones(partition);
-
-          break;
-
-        case 0x1D: // ESP_LOGI(TAG, "Sent tones cmd %02X,%02X", dsc.panelData[0], dsc.panelData[4]);
-          break;   // tones 3-8
-        case 0x19:
-          processBeeps19(4,3);
-          break;
-        case 0x1A:
-          break;
-        case 0x1F: //buzzer
-          processBuzzer(4,dsc.panelData[3]);
-          break;
-        case 0x18:
-          if ((dsc.panelData[4] & 0x04) == 0x04)
-            processProgramZones(5, 4);
-          break; // Alarm memory zones 33-64
-        case 0x2B:
-          zonesEnabled=true;
-          getEnabledZonesE6(4, 1, 3);
-          break;
-        case 0x2C:
-          getEnabledZonesE6(4, 33, 3);
-          break;
-        };
-
-        break;
-      case 0xEB:
-
-        if (dsc.panelData[7] == 1)
-          switch (dsc.panelData[8])
-          {
-          case 0xAE:
-            publishLine2(FC("Walk test end"), activePartition);
-            break;
-          case 0xAF:
-            publishLine2(FC("Walk test begin"), activePartition);
-            break;
-          };
-        processEventBufferEC(true);
-        break;
-      case 0xEC:
-        processEventBufferEC();
-        break;
-      }
-      
-    }
-
-    void DSCkeybushome::processPanelTone(byte panelByte)
-    {
-
-      if (dsc.panelData[panelByte] == 0)
-      {
-        // stream->print(F("none"));
-
-        return;
-      }
-
-      if ((dsc.panelData[panelByte] & 0x80) == 0x80)
-      {
-        // stream->print(F("constant tone "));
-      }
-
-      if ((dsc.panelData[panelByte] & 0x70) != 0)
-      {
-        // stream->print((panelData[panelByte] & 0x70) >> 4);
-        // stream->print(F(" beep "));
-      }
-
-      if ((dsc.panelData[panelByte] & 0x0F) != 0)
-      {
-        //  stream->print(panelData[panelByte] & 0x0F);
-        //  stream->print(F("s interval"));
-      }
-    }
-
-    void  DSCkeybushome::processBuzzer(byte toneByte,byte partition) {
-      uint8_t toneDuration = dsc.panelData[toneByte] < 2?dsc.panelData[toneByte]:2; //not used currently
-      dsc.pending70=false;
-      publishBeeps("6",partition+1);
-    }
-
-    void DSCkeybushome::processBeeps(byte beepByte,byte partition)
-    {
-      dsc.pending70=false;
-      dsc.statusChanged = true;
-      beeps = dsc.panelData[beepByte] / 2;
-      char s[4];
-      sprintf(s, "%d", beeps);
-        publishBeeps(s, partition + 1);
-        if (beeps == 2 && partitionStatus[partition].digits)
-        {
-          dsc.setLCDReceive(partitionStatus[partition].digits, partition);
-          partitionStatus[partition].editIdx = 0;
-          partitionStatus[partition].hexMode = false;
-          partitionStatus[partition].newData = true;
-        }
-
-      beepTime = millis();
-    }
-
-    void DSCkeybushome::processBeeps19(byte beepByte,byte partitionByte)
-    {
-      dsc.pending70=false;
-      dsc.statusChanged = true;
-      beeps = dsc.panelData[beepByte] / 2;
-      char s[4];
-      sprintf(s, "%d", beeps);
-      byte bitCount = 0;
-      for (byte bit = 0; bit <= 7; bit++) {
-       if (bitRead(dsc.panelData[partitionByte], bit)) {
-        byte partition=bitCount;
-        publishBeeps(s,partition+1);
-        if (beeps == 2 && partitionStatus[partition].digits)
-        {
-          dsc.setLCDReceive(partitionStatus[partition].digits, partition);
-          partitionStatus[partition].editIdx = 0;
-          partitionStatus[partition].hexMode = false;
-          partitionStatus[partition].newData = true;
-        }
-
-      }
-      bitCount++;
-     }
-      beepTime = millis();
-    }
-
-    void DSCkeybushome::printPanel_0x6E()
-    {
-      if (dsc.pgmBuffer.partition && dsc.pgmBuffer.partition <= dscPartitions)
-      {
-        if (dsc.pgmBuffer.idx == dsc.pgmBuffer.len)
-          setStatus(dsc.pgmBuffer.partition - 1, true);
-      }
-    }
-    // 0A: 0A 00 80 BA 00 10 00 00 00 54 00 00 00 00 00 00 (74)
-    void DSCkeybushome::getLowBatteryZones(byte partition )
-    {
-      if (!partition) return;
-      for (byte zoneGroup = 0; zoneGroup < dscZones; zoneGroup++)
-      {
-        for (byte zoneBit = 0; zoneBit < 8; zoneBit++)
-        {
-          zone = zoneBit + (zoneGroup * 8);
-          if (zone >= maxZones) break;
-          if ( getZone(zone)->partition != partition  ) continue;
-          if (bitRead(programZones[zoneGroup], zoneBit))
-          {
-            getZone(zone)->battery_low = true;
-          }
-          else
-          {
-            getZone(zone)->battery_low = false;
-          }
-        }
-      }
-    }
-
-
-
-
-
-        // 0A: 0A 00 80 BA 00 10 00 00 00 54 00 00 00 00 00 00 (74)
-    void DSCkeybushome::getFaultedZones(byte partition)
-    {
-      if (!partition) return;
-      for (byte zoneGroup = 0; zoneGroup < dscZones; zoneGroup++)
-      {
-        for (byte zoneBit = 0; zoneBit < 8; zoneBit++)
-        {
-          zone = zoneBit + (zoneGroup * 8);
-          if (zone >= maxZones) break;
-          if ( getZone(zone)->partition != partition  ) continue;
-          if (bitRead(programZones[zoneGroup], zoneBit))
-          {
-            getZone(zone)->fault = true;
-          }
-          else
-          {
-            getZone(zone)->fault = false;
-          }
-        }
-      }
-    }
-
-    void DSCkeybushome::processRelayCmd()
-    {
-      byte rchan;
-      byte pgm = 2;
-      for (byte relayByte = 2; relayByte < 4; relayByte++)
-      {
-        for (byte x = 0; x < 8; x++)
-        {
-
-          if (relayByte == 3)
-          {
-            if (x < 2)
-              pgm = 0;
-            else if (x == 2 || x == 3)
-              continue;
-            else if (x > 3)
-              pgm = 6;
-          }
-          rchan = pgm + x;
-          if (bitRead(dsc.panelData[relayByte], x))
-          {
-            relayStatus[rchan] = true;
-          }
-          else
-          {
-            relayStatus[rchan] = false;
-          }
-          if (previousRelayStatus[rchan] != relayStatus[rchan])
-            publishRelayStatus(rchan + 1, relayStatus[rchan]);
-          previousRelayStatus[rchan] = relayStatus[rchan];
-        }
-      }
-    }
-
-    void DSCkeybushome::processProgramZones(byte startByte, byte zoneStart)
-    {
-      byte byteCount = 0;
-      byte zone;
-
-      for (byte zoneGroup = zoneStart; zoneGroup < zoneStart + 4; zoneGroup++)
-      {
-        programZones[zoneGroup] = dsc.panelData[startByte + byteCount];
-        byteCount++;
-      }
-      if (zoneStart == 0)
-      {
-        // clear upper group
-        for (int x = 4; x < dscZones; x++)
-        {
-          programZones[x] = 0;
-        }
-      }
-
-      dsc.statusChanged = true;
-    }
-
-    void DSCkeybushome::processEventBufferAA(bool showEvent)
-    {
-#ifndef dscClassicSeries
-      if (extendedBufferFlag)
-        return; // Skips 0xAA data when 0xEC extended event buffer data is available
-      eventStatusMsg = "";
-      char eventInfo[45] = "";
-      char charBuffer[5];
-      if (showEvent)
-      {
-#ifdef USE_JSON_EVENT
-        strcat_P(eventInfo, FC("'time':'"));
-#else
-        strcat_P(eventInfo, FC("["));
-#endif
-      }
-      if (!showEvent)
-      {
-        strcat_P(eventInfo, FC("E:"));
-        itoa(dsc.panelData[7], charBuffer, 10);
-        if (dsc.panelData[7] < 10)
-          strcat_P(eventInfo, FC("00"));
-        else if (dsc.panelData[7] < 100)
-          strcat(eventInfo, "0");
-        strcat(eventInfo, charBuffer);
-        strcat(eventInfo, " ");
-      }
-      byte dscYear3 = dsc.panelData[2] >> 4;
-      byte dscYear4 = dsc.panelData[2] & 0x0F;
-      byte dscMonth = dsc.panelData[2 + 1] << 2;
-      dscMonth >>= 4;
-      byte dscDay1 = dsc.panelData[2 + 1] << 6;
-      dscDay1 >>= 3;
-      byte dscDay2 = dsc.panelData[2 + 2] >> 5;
-      byte dscDay = dscDay1 | dscDay2;
-      byte dscHour = dsc.panelData[2 + 2] & 0x1F;
-      byte dscMinute = dsc.panelData[2 + 3] >> 2;
-
-      if (dscYear3 >= 7)
-        strcat_P(eventInfo, FC("19"));
-      else
-        strcat_P(eventInfo, FC("20"));
-      itoa(dscYear3, charBuffer, 10);
-      strcat(eventInfo, charBuffer);
-      itoa(dscYear4, charBuffer, 10);
-      strcat(eventInfo, charBuffer);
-      strcat(eventInfo, ".");
-      if (dscMonth < 10)
-        strcat(eventInfo, "0");
-      itoa(dscMonth, charBuffer, 10);
-      strcat(eventInfo, charBuffer);
-      strcat(eventInfo, ".");
-      if (dscDay < 10)
-        strcat(eventInfo, "0");
-      itoa(dscDay, charBuffer, 10);
-      strcat(eventInfo, charBuffer);
-      strcat(eventInfo, " ");
-      if (dscHour < 10)
-        strcat(eventInfo, "0");
-      itoa(dscHour, charBuffer, 10);
-      strcat(eventInfo, charBuffer);
-      strcat(eventInfo, ":");
-      if (dscMinute < 10)
-        strcat(eventInfo, "0");
-      itoa(dscMinute, charBuffer, 10);
-      strcat(eventInfo, charBuffer);
-      if (showEvent)
-      {
-#ifdef USE_JSON_EVENT
-        strcat(eventInfo, "'");
-#else
-        strcat(eventInfo, "] ");
-#endif
-      }
-      if (dsc.panelData[6] == 0 && dsc.panelData[7] == 0)
-      {
-        // timestamp
-        return;
-      }
-      byte partition = dsc.panelData[3] >> 6;
-
-      if (!partition)
-        partition = activePartition;
-
-      if (!showEvent)
-      {
-        strcat_P(eventInfo, FC(", p:"));
-        itoa(partition, charBuffer, 10);
-        strcat(eventInfo, charBuffer);
-      }
-
-      if (showEvent)
-        eventStatusMsg = eventInfo;
-      else
-        publishLine1(eventInfo, activePartition);
-
-      switch (dsc.panelData[5] & 0x03)
-      {
-      case 0x00:
-        printPanelStatus0(6, partition, showEvent);
-        break;
-      case 0x01:
-        printPanelStatus1(6, partition, showEvent);
-        break;
-      case 0x02:
-        printPanelStatus2(6, partition, showEvent);
-        break;
-      case 0x03:
-        printPanelStatus3(6, partition, showEvent);
-        break;
-      }
-      if (showEvent && eventStatusMsg != "")
-      {
-       std::string ps;
-#ifdef USE_JSON_EVENT
-        eventStatusMsg =("{") + eventStatusMsg.append(FC(",'status':'")).append(getPartitionStatus(partition - 1,ps)).append(FC(",'partition':")).append(partition).append("}");
-#else
-        if (maxPartitions() > 1)
-          eventStatusMsg.append(FC(", Partition ")).append(std::to_string(partition)).append(FC(" status is ")).append(getPartitionStatus(partition - 1,ps));
-        else
-          eventStatusMsg.append(FC(", Partition status is ")).append(getPartitionStatus(partition - 1,ps));
-#endif
-        publishEventInfo(eventStatusMsg);
-        eventTime = millis();
-        eventTime = millis();
-      }
-#endif
-    }
-
-    void DSCkeybushome::processEventBufferEC(bool showEvent)
-    {
-#ifndef dscClassicSeries
-      if (!extendedBufferFlag)
-        extendedBufferFlag = true;
-      eventStatusMsg = "";
-      char eventInfo[45] = "";
-      char charBuffer[5];
-      if (showEvent)
-      {
-#ifdef USE_JSON_EVENT
-        strcat_P(eventInfo, FC("'time':'"));
-#else
-        strcat_P(eventInfo, FC("["));
-#endif
-      }
-
-      if (!showEvent)
-      {
-        strcat(eventInfo, "E:");
-        int eventNumber = dsc.panelData[9] + ((dsc.panelData[4] >> 6) * 256);
-        itoa(eventNumber, charBuffer, 10);
-        if (eventNumber < 10)
-          strcat_P(eventInfo, FC("00"));
-        else if (eventNumber < 100)
-          strcat(eventInfo, "0");
-        strcat(eventInfo, charBuffer);
-        strcat(eventInfo, " ");
-      }
-
-      byte dscYear3 = dsc.panelData[3] >> 4;
-      byte dscYear4 = dsc.panelData[3] & 0x0F;
-      byte dscMonth = dsc.panelData[4] << 2;
-      dscMonth >>= 4;
-      byte dscDay1 = dsc.panelData[4] << 6;
-      dscDay1 >>= 3;
-      byte dscDay2 = dsc.panelData[5] >> 5;
-      byte dscDay = dscDay1 | dscDay2;
-      byte dscHour = dsc.panelData[5] & 0x1F;
-      byte dscMinute = dsc.panelData[6] >> 2;
-
-      if (dscYear3 >= 7)
-        strcat_P(eventInfo, FC("19"));
-      else
-        strcat_P(eventInfo, FC("20"));
-      itoa(dscYear3, charBuffer, 10);
-      strcat(eventInfo, charBuffer);
-      itoa(dscYear4, charBuffer, 10);
-      strcat(eventInfo, charBuffer);
-      strcat(eventInfo, ".");
-      if (dscMonth < 10)
-        strcat(eventInfo, "0");
-      itoa(dscMonth, charBuffer, 10);
-      strcat(eventInfo, charBuffer);
-      strcat(eventInfo, ".");
-      if (dscDay < 10)
-        strcat(eventInfo, "0");
-      itoa(dscDay, charBuffer, 10);
-      strcat(eventInfo, charBuffer);
-      strcat(eventInfo, " ");
-      if (dscHour < 10)
-        strcat(eventInfo, "0");
-      itoa(dscHour, charBuffer, 10);
-      strcat(eventInfo, charBuffer);
-      strcat(eventInfo, ":");
-      if (dscMinute < 10)
-        strcat(eventInfo, "0");
-      itoa(dscMinute, charBuffer, 10);
-      strcat(eventInfo, charBuffer);
-
-      if (showEvent)
-      {
-#ifdef USE_JSON_EVENT
-        strcat(eventInfo, "'");
-#else
-        strcat_P(eventInfo, FC("] "));
-#endif
-      }
-
-      byte partition = activePartition;
-
-      if (dsc.panelData[2] != 0)
-      {
-
-        if (!showEvent)
-        {
-          strcat_P(eventInfo, FC(", p:"));
-        }
-
-        byte bitCount = 0;
-        for (byte bit = 0; bit <= 7; bit++)
-        {
-          if (bitRead(dsc.panelData[2], bit))
-          {
-            partition = bitCount + 1;
-            break;
-          }
-          bitCount++;
-        }
-        if (!showEvent)
-        {
-          itoa(partition, charBuffer, 10);
-          strcat(eventInfo, charBuffer);
-        }
-      }
-      if (showEvent)
-        eventStatusMsg = eventInfo;
-      else
-        publishLine1(eventInfo, activePartition);
-
-      switch (dsc.panelData[7])
-      {
-      case 0x00:
-        printPanelStatus0(8, partition, showEvent);
-        break;
-      case 0x01:
-        printPanelStatus1(8, partition, showEvent);
-        break;
-      case 0x02:
-        printPanelStatus2(8, partition, showEvent);
-        break;
-      case 0x03:
-        printPanelStatus3(8, partition, showEvent);
-        break;
-      case 0x04:
-        printPanelStatus4(8, partition, showEvent);
-        break;
-      case 0x05:
-        printPanelStatus5(8, partition, showEvent);
-        break;
-      case 0x14:
-        printPanelStatus14(8, partition, showEvent);
-        break;
-      case 0x16:
-        printPanelStatus16(8, partition, showEvent);
-        break;
-      case 0x17:
-        printPanelStatus17(8, partition, showEvent);
-        break;
-      case 0x18:
-        printPanelStatus18(8, partition, showEvent);
-        break;
-      case 0x1B:
-        printPanelStatus1B(8, partition, showEvent);
-        break;
-      }
-      if (showEvent && eventStatusMsg != "")
-      {
-       std::string ps;
-#ifdef USE_JSON_EVENT
-        eventStatusMsg = ("{") + eventStatusMsg.append(FC(",'status':'")).append(getPartitionStatus(partition - 1,ps)).append(FC(",'partition':")).append(partition).append("}");
-#else
-        if (maxPartitions() > 1)
-          eventStatusMsg.append(FC(", Partition ")).append(std::to_string(partition)).append(FC(" status is ")).append(getPartitionStatus(partition - 1,ps));
-        else
-          eventStatusMsg.append(FC(", Partition status is ")).append(getPartitionStatus(partition - 1,ps));
-#endif
-
-        publishEventInfo(eventStatusMsg);
-        eventTime = millis();
-      }
-#endif
-    }
-
-    void DSCkeybushome::printPanelStatus0(byte panelByte, byte partition, bool showEvent)
-    {
-      bool decoded = true;
-
-      std::string lcdLine1;
-      std::string lcdLine2;
-      std::string eventstr, userstr, zonestr, statusstr, zonenamestr;
-      switch (dsc.panelData[panelByte])
-      {
-      case 0x49:
-        lcdLine1 = FCS("Duress alarm");
-        lcdLine2 = FCS(" ");
-        break;
-      case 0x4A:
-        lcdLine1 = FCS("Disarmed");
-        lcdLine2 = FCS("Alarm mem");
-        break;
-      case 0x4B:
-        lcdLine1 = FCS("Recent");
-        lcdLine2 = FCS("closing alarm");
-        break;
-      case 0x4C:
-        lcdLine1 = FCS("Zone exp");
-        lcdLine2 = FCS("suprvis. alarm");
-        break;
-      case 0x4D:
-        lcdLine1 = FCS("Zone exp");
-        lcdLine2 = FCS("suprvis. rest");
-        break;
-      case 0x4E:
-        lcdLine1 = FCS("Keypad Fire");
-        lcdLine2 = FCS("alarm");
-        break;
-      case 0x4F:
-        lcdLine1 = FCS("Keypad Aux");
-        lcdLine2 = FCS("alarm");
-        break;
-      case 0x50:
-        lcdLine1 = FCS("Keypad Panic");
-        lcdLine2 = FCS("alarm");
-        break;
-      case 0x51:
-        lcdLine1 = FCS("Aux input");
-        lcdLine2 = FCS("alarm");
-        break;
-      case 0x52:
-        lcdLine1 = FCS("Keypad Fire");
-        lcdLine2 = FCS("alarm rest");
-        break;
-      case 0x53:
-        lcdLine1 = FCS("Keypad Aux");
-        lcdLine2 = FCS("alarm rest");
-        break;
-      case 0x54:
-        lcdLine1 = FCS("Keypad Panic");
-        lcdLine2 = FCS("alarm rest");
-        break;
-      case 0x55:
-        lcdLine1 = FCS("Aux input");
-        lcdLine2 = FCS("alarm rest");
-        break;
-        // 0x56 - 0x75: Zone tamper, zones 1-32
-        // 0x76 - 0x95: Zone tamper restored, zones 1-32
-      case 0x98:
-        lcdLine1 = FCS("Keypad");
-        lcdLine2 = FCS("lockout");
-        break;
-        // 0x99 - 0xBD: Armed: Access_codes 1-34, 40-42
-      case 0xBE:
-        lcdLine1 = FCS("Armed");
-        lcdLine2 = FCS("Partial");
-        break;
-      case 0xBF:
-        lcdLine1 = FCS("Armed");
-        lcdLine2 = FCS("Special");
-        publishUserArmingDisarming("<quick arm>", partition);
-        break;
-        // 0xC0 - 0xE4: Disarmed: Access_codes 1-34, 40-42
-      case 0xE5:
-        lcdLine1 = FCS("Auto-arm");
-        lcdLine2 = FCS("canc");
-        break;
-      case 0xE6:
-        lcdLine1 = FCS("Disarmed");
-        lcdLine2 = FCS("Special");
-        break;
-      case 0xE7:
-        lcdLine1 = FCS("Panel bat");
-        lcdLine2 = FCS("trble");
-        break;
-      case 0xE8:
-        lcdLine1 = FCS("Panel AC");
-        lcdLine2 = FCS("trble");
-        break;
-      case 0xE9:
-        lcdLine1 = FCS("Bell trble");
-        lcdLine2 = FCS(" ");
-        break;
-      case 0xEA:
-        lcdLine1 = FCS("Fire zone");
-        lcdLine2 = FCS("trble");
-        break;
-      case 0xEB:
-        lcdLine1 = FCS("Panel aux sup");
-        lcdLine2 = FCS("trble");
-        break;
-      case 0xEC:
-        lcdLine1 = FCS("Tel line");
-        lcdLine2 = FCS("trble");
-        break;
-      case 0xEF:
-        lcdLine1 = FCS("Panel bat");
-        lcdLine2 = FCS("rest");
-        break;
-      case 0xF0:
-        lcdLine1 = FCS("Panel AC");
-        lcdLine2 = FCS("rest");
-        break;
-      case 0xF1:
-        lcdLine1 = FCS("Bell rest");
-        lcdLine2 = FCS(" ");
-        break;
-      case 0xF2:
-        lcdLine1 = FCS("Fire zone");
-        lcdLine2 = FCS("trble rest");
-        break;
-      case 0xF3:
-        lcdLine1 = FCS("Panel aux sup");
-        lcdLine2 = FCS("rest");
-        break;
-      case 0xF4:
-        lcdLine1 = FCS("Tel line");
-        lcdLine2 = FCS("rest");
-        break;
-      case 0xF7:
-        lcdLine1 = FCS("Phone 1 FTC");
-        lcdLine2 = FCS(" ");
-        break;
-      case 0xF8:
-        lcdLine1 = FCS("Phone 2 FTC");
-        lcdLine2 = FCS(" ");
-        break;
-      case 0xF9:
-        lcdLine1 = FCS("Event buffer");
-        lcdLine2 = FCS("threshold");
-        break;
-      case 0xFA:
-        lcdLine1 = FCS("DLS lead-in");
-        lcdLine2 = FCS(" ");
-        break;
-      case 0xFB:
-        lcdLine1 = FCS("DLS lead-out");
-        lcdLine2 = FCS(" ");
-        break;
-      case 0xFE:
-        lcdLine1 = FCS("Periodic test");
-        lcdLine2 = FCS("trans");
-        break;
-      case 0xFF:
-        lcdLine1 = FCS("System test");
-        lcdLine2 = FCS(" ");
-        break;
-      default:
-        decoded = false;
-      }
-      if (decoded)
-        eventstr = std::string(lcdLine1.c_str()) + std::string(" ") + std::string(lcdLine2.c_str());
-
-      if (dsc.panelData[panelByte] >= 0x09 && dsc.panelData[panelByte] <= 0x28)
-      {
-        lcdLine1 = FCS("Zone alarm on");
-        byte zone = dsc.panelData[panelByte] - 8;
-
-        if (zone > 0 && zone < maxZones)
-          getZone(zone-1)->alarm = true;
-        decoded = true;
-        zonestr = getZoneName(zone, false);
-        lcdLine2 = zonestr.c_str();
-        eventstr = lcdLine1.c_str();
-        publishZoneAlarm(zonestr, partition);
-        dsc.statusChanged = true;
-      }
-
-      if (dsc.panelData[panelByte] >= 0x29 && dsc.panelData[panelByte] <= 0x48)
-      {
-        lcdLine1 = FCS("Zone alarm off");
-        byte zone = dsc.panelData[panelByte] - 40;
-        // if (zone > 0 && zone < maxZones)
-        //getZone(zone-1)->alarm=false;
-        decoded = true;
-        zonestr = getZoneName(zone, false);
-        lcdLine2 = zonestr.c_str();
-        eventstr = lcdLine1.c_str();
-        dsc.statusChanged = true;
-      }
-
-      if (dsc.panelData[panelByte] >= 0x56 && dsc.panelData[panelByte] <= 0x75)
-      {
-        lcdLine1 = FCS("Zone tamper ON");
-        byte zone = dsc.panelData[panelByte] - 0x54;
-        // if (zone > 0 && zone < maxZones)
-        //   getZone(zone - 1)->tamper = true;
-        decoded = true;
-        zonestr = getZoneName(zone, false);
-        lcdLine2 = zonestr.c_str();
-        eventstr = lcdLine1.c_str();
-        dsc.statusChanged = true;
-      }
-
-      if (dsc.panelData[panelByte] >= 0x76 && dsc.panelData[panelByte] <= 0x95)
-      {
-        lcdLine1 = FCS("Zone tamper OFF");
-        byte zone = dsc.panelData[panelByte] - 0x74;
-        // if (zone > 0 && zone < maxZones)
-        //   getZone(zone - 1)->tamper = false;
-        decoded = true;
-        zonestr = getZoneName(zone, false);
-        lcdLine2 = zonestr.c_str();
-        eventstr = lcdLine1.c_str();
-        dsc.statusChanged = true;
-      }
-
-      if (dsc.panelData[panelByte] >= 0x99 && dsc.panelData[panelByte] <= 0xBD)
-      {
-        lcdLine1 = FCS("Armed by");
-        byte dscCode = dsc.panelData[panelByte] - 0x98;
-        if (dscCode >= 35)
-          dscCode += 5;
-        userstr = getUserName(dscCode, false, true);
-        lcdLine2 = userstr.c_str();
-        decoded = true;
-        eventstr = lcdLine1.c_str();
-        publishUserArmingDisarming(userstr, partition);
-      }
-
-      if (dsc.panelData[panelByte] >= 0xC0 && dsc.panelData[panelByte] <= 0xE4)
-      {
-        lcdLine1 = FCS("Disarmed by");
-        byte dscCode = dsc.panelData[panelByte] - 0xBF;
-        if (dscCode >= 35)
-          dscCode += 5;
-        userstr = getUserName(dscCode, false, true);
-        lcdLine2 = userstr.c_str();
-        decoded = true;
-        eventstr = lcdLine1.c_str();
-        publishUserArmingDisarming(userstr, partition);
-      }
-
-      if (!decoded)
-      {
-        lcdLine1 = FCS("Unknown_data0");
-        lcdLine2 = " ";
-        eventstr = FCS("unknown data");
-      }
-
-      if (showEvent)
-      {
-#ifdef USE_JSON_EVENT
-        toLower(&eventstr);
-        eventStatusMsg.append(FC("'event':'")).append(eventstr).append(FC("','user':'")).append(userstr).append(FC("','zone':'")).append(zonestr).append("'");
-#else
-    eventStatusMsg.append(eventstr);
-    if (userstr != "")
-      eventStatusMsg.append(" ").append(userstr);
-    if (zonestr != "")
-      eventStatusMsg.append(FC(" for ")).append(zonestr);
-#endif
-      }
-      else
-        publishLine2(lcdLine1 + " " + lcdLine2, activePartition);
-    }
-
-    void DSCkeybushome::printPanelStatus1(byte panelByte, byte partition, bool showEvent)
-    {
-      bool decoded = true;
-      std::string lcdLine1;
-      std::string lcdLine2;
-      std::string eventstr, userstr, zonestr, statusstr, zonenamestr;
-      byte pb = dsc.panelData[panelByte];
-      switch (pb)
-      {
-      case 0x03:
-        lcdLine1 = FCS("Cross zone");
-        lcdLine2 = FCS("alarm");
-        break;
-      case 0x04:
-        lcdLine1 = FCS("Delinquency");
-        lcdLine2 = FCS("alarm");
-        break;
-      case 0x05:
-        lcdLine1 = FCS("Late to close");
-        lcdLine2 = FCS(" ");
-        break;
-        // 0x24 - 0x28: Access codes 33-34, 40-42
-      case 0x29:
-        lcdLine1 = FCS("Download");
-        lcdLine2 = FCS("forced ans");
-        break;
-      case 0x2B:
-        lcdLine1 = FCS("Armed");
-        lcdLine2 = FCS("Auto-arm");
-        break;
-          // 0x2C - 0x4B: Zone battery restored, zones 1-32
-        // 0x4C - 0x6B: Zone battery low, zones 1-32
-        // 0x6C - 0x8B: Zone fault restored, zones 1-32
-        // 0x8C - 0xAB: Zone fault, zones 1-32
-      case 0xAC:
-        lcdLine1 = FCS("Exit inst");
-        lcdLine2 = FCS("prog");
-        break;
-      case 0xAD:
-        lcdLine1 = FCS("Enter inst");
-        lcdLine2 = FCS("prog");
-        break;
-      case 0xAE:
-        lcdLine1 = FCS("Walk test");
-        lcdLine2 = FCS("end");
-        break;
-      case 0xAF:
-        lcdLine1 = FCS("Walk test");
-        lcdLine2 = FCS("begin");
-        break;
-        // 0xB0 - 0xCF: Zones bypassed, zones 1-32
-      case 0xD0:
-        lcdLine1 = FCS("Command");
-        lcdLine2 = FCS("output 4");
-        break;
-      case 0xD1:
-        lcdLine1 = FCS("Exit fault");
-        lcdLine2 = FCS("pre-alert");
-        break;
-      case 0xD2:
-        lcdLine1 = FCS("Armed");
-        lcdLine2 = FCS("Entry delay");
-        break;
-      case 0xD3:
-        lcdLine1 = FCS("Downlook rem");
-        lcdLine2 = FCS("trig");
-        break;
-      default:
-
-        decoded = false;
-      }
-      if (decoded)
-        eventstr = std::string(lcdLine1.c_str()) + std::string(" ") + std::string(lcdLine2.c_str());
-
-      if (dsc.panelData[panelByte] >= 0x24 && dsc.panelData[panelByte] <= 0x28)
-      {
-        byte dscCode = dsc.panelData[panelByte] - 0x03;
-        if (dscCode >= 35)
-          dscCode += 5;
-        lcdLine1 = FCS("User ");
-        userstr = getUserName(dscCode, false, true);
-        lcdLine2 = userstr.c_str();
-        ;
-        decoded = true;
-        eventstr = lcdLine1.c_str();
-      }
-
-      if (dsc.panelData[panelByte] >= 0x2C && dsc.panelData[panelByte] <= 0x4B)
-      {
-        lcdLine1 = FCS("Zone bat OK");
-        byte zone = dsc.panelData[panelByte] - 0x2B;
-        getZone(zone-1)->battery_low = false;
-        zonestr = getZoneName(zone, false);
-        lcdLine2 = zonestr.c_str();
-        decoded = true;
-        dsc.statusChanged = true;
-      }
-
-      if (dsc.panelData[panelByte] >= 0x4C && dsc.panelData[panelByte] <= 0x6B)
-      {
-        lcdLine1 = FCS("Zone bat LOW");
-        byte zone = dsc.panelData[panelByte] - 0x4B;
-        getZone(zone-1)->battery_low = true;
-        zonestr = getZoneName(zone, false);
-        lcdLine2 = zonestr.c_str();
-        decoded = true;
-        dsc.statusChanged = true;
-        eventstr = lcdLine1.c_str();
-      }
-
-      if (dsc.panelData[panelByte] >= 0x6C && dsc.panelData[panelByte] <= 0x8B)
-      {
-        lcdLine1 = FCS("Zone fault OFF");
-        byte zone = dsc.panelData[panelByte] - 0x6B;
-        getZone(zone-1)->fault=false;
-        zonestr = getZoneName(zone, false);
-        lcdLine2 = zonestr.c_str();
-        decoded = true;
-        dsc.statusChanged = true;
-        eventstr = lcdLine1.c_str();
-      }
-
-      if (dsc.panelData[panelByte] >= 0x8C && dsc.panelData[panelByte] <= 0xAB)
-      {
-        lcdLine1 = FCS("Zone fault ON");
-        byte zone = dsc.panelData[panelByte] - 0x8B;
-        getZone(zone-1)->fault=true;
-        zonestr = getZoneName(zone, false);
-        lcdLine2 = zonestr.c_str();
-        decoded = true;
-        dsc.statusChanged = true;
-        eventstr = lcdLine1.c_str();
-      }
-
-      if (dsc.panelData[panelByte] >= 0xB0 && dsc.panelData[panelByte] <= 0xCF)
-      {
-        lcdLine1 = FCS("Zone bypass ON");
-        byte zone = dsc.panelData[panelByte] - 0xAF;
-        getZone(zone-1)->bypassed=true;
-        zonestr = getZoneName(zone, false);
-        lcdLine2 = zonestr.c_str();
-        decoded = true;
-        dsc.statusChanged = true;
-        eventstr = lcdLine1.c_str();
-      }
-
-      if (!decoded)
-      {
-        lcdLine1 = FCS("Unknown data1");
-        lcdLine2 = FCS(" ");
-        eventstr = FCS("unknown data");
-      }
-
-      if (showEvent)
-      {
-#ifdef USE_JSON_EVENT
-        toLower(&eventstr);
-        eventStatusMsg.append(FC("'event':'")).append(eventstr).append(FC("','user':'")).append(userstr).append(FC("','zone':'")).append(zonestr).append("'");
-#else
-    eventStatusMsg.append(eventstr);
-    if (userstr != "")
-      eventStatusMsg.append(" ").append(userstr);
-    if (zonestr != "")
-      eventStatusMsg.append(FC(" for ")).append(zonestr);
-#endif
-      }
-      else
-        publishLine2(lcdLine1 + " " + lcdLine2, activePartition);
-    }
-
-    void DSCkeybushome::printPanelStatus2(byte panelByte, byte partition, bool showEvent)
-    {
-      bool decoded = true;
-      std::string lcdLine1;
-      std::string lcdLine2;
-      std::string eventstr, userstr, zonestr, statusstr, zonenamestr;
-      switch (dsc.panelData[panelByte])
-      {
-      case 0x2A:
-        lcdLine1 = FCS("Quick exit");
-        lcdLine2 = FCS(" ");
-        break;
-      case 0x63:
-        lcdLine1 = FCS("Keybus fault");
-        lcdLine2 = FCS("rest");
-        break;
-      case 0x64:
-        lcdLine1 = FCS("Keybus fault");
-        lcdLine2 = FCS(" ");
-        break;
-      case 0x66:
-        lcdLine1 = FCS("Zone bypass");
-        lcdLine2 = FCS("program");
-        break;
-      case 0x67:
-        lcdLine1 = FCS("Command");
-        lcdLine2 = FCS("output 1");
-        break;
-      case 0x68:
-        lcdLine1 = FCS("Command");
-        lcdLine2 = FCS("output 2");
-        break;
-      case 0x69:
-        lcdLine1 = FCS("Command");
-        lcdLine2 = FCS("output 3");
-        break;
-      case 0x8C:
-        lcdLine1 = FCS("Cold start");
-        lcdLine2 = FCS(" ");
-        break;
-      case 0x8D:
-        lcdLine1 = FCS("Warm start");
-        lcdLine2 = FCS(" ");
-        break;
-      case 0x8E:
-        lcdLine1 = FCS("Panel factory");
-        lcdLine2 = FCS("default");
-        break;
-      case 0x91:
-        lcdLine1 = FCS("Swinger shutdown");
-        lcdLine2 = FCS(" ");
-        break;
-      case 0x93:
-        lcdLine1 = FCS("Disarmed");
-        lcdLine2 = FCS("Keyswitch");
-        break;
-      case 0x96:
-        lcdLine1 = FCS("Armed");
-        lcdLine2 = FCS("Keyswitch");
-        break;
-      case 0x97:
-        lcdLine1 = FCS("Armed");
-        lcdLine2 = FCS("Keypad away");
-        break;
-      case 0x98:
-        lcdLine1 = FCS("Armed");
-        lcdLine2 = FCS("Quick-arm");
-        break;
-      case 0x99:
-        lcdLine1 = FCS("Activate");
-        lcdLine2 = FCS("stay/away zones");
-        break;
-      case 0x9A:
-        lcdLine1 = FCS("Armed");
-        lcdLine2 = FCS("Stay");
-        break;
-      case 0x9B:
-        lcdLine1 = FCS("Armed");
-        lcdLine2 = FCS("Away");
-        break;
-      case 0x9C:
-        lcdLine1 = FCS("Armed");
-        lcdLine2 = FCS("No ent del");
-        break;
-        // 0x9E - 0xC2: *1: Access_codes 1-34, 40-42
-        // 0xC3 - 0xC5: *5: Access_codes 40-42
-        // 0xC6 - 0xE5: Access_codes 1-34, 40-42
-        // 0xE6 - 0xE8: *6: Access_codes 40-42
-        // 0xE9 - 0xF0: Keypad restored: Slots 1-8
-        // 0xF1 - 0xF8: Keypad trouble: Slots 1-8
-        // 0xF9 - 0xFE: Zone expander restored: 1-6
-      case 0xFF:
-        lcdLine1 = FCS("Zone exp");
-        lcdLine2 = FCS("trble:1");
-        break;
-      default:
-        decoded = false;
-      }
-      if (decoded)
-        eventstr = std::string(lcdLine1.c_str()) + std::string(" ") + std::string(lcdLine2.c_str());
-
-      char charBuffer[5];
-      if (dsc.panelData[panelByte] >= 0x67 && dsc.panelData[panelByte] <= 0x69)
-      {
-        lcdLine1 = FCS("Cmd O/P");
-        byte zone = dsc.panelData[panelByte] - 0x66;
-        zonestr = getZoneName(zone, false);
-        lcdLine2 = zonestr.c_str();
-        decoded = true;
-        eventstr = lcdLine1.c_str();
-      }
-
-      if (dsc.panelData[panelByte] >= 0x9E && dsc.panelData[panelByte] <= 0xC2)
-      {
-        byte dscCode = dsc.panelData[panelByte] - 0x9D;
-        lcdLine1 = FCS("[*1] by");
-        if (dscCode >= 35)
-          dscCode += 5;
-        userstr = getUserName(dscCode, false, true);
-        lcdLine2 = userstr.c_str();
-        decoded = true;
-        eventstr = lcdLine1.c_str();
-      }
-
-      if (dsc.panelData[panelByte] >= 0xC3 && dsc.panelData[panelByte] <= 0xC5)
-      {
-        byte dscCode = dsc.panelData[panelByte] - 0xA0;
-        lcdLine1 = FCS("[*5] by");
-        if (dscCode >= 35)
-          dscCode += 5;
-        userstr = getUserName(dscCode, false, true);
-        lcdLine2 = userstr.c_str();
-        decoded = true;
-        eventstr = lcdLine1.c_str();
-      }
-
-      if (dsc.panelData[panelByte] >= 0xC6 && dsc.panelData[panelByte] <= 0xE5)
-      {
-        byte dscCode = dsc.panelData[panelByte] - 0xC5;
-        if (dscCode >= 35)
-          dscCode += 5;
-        lcdLine1 = FCS("User");
-        userstr = getUserName(dscCode, false, true);
-        lcdLine2 = userstr.c_str();
-        decoded = true;
-        eventstr = lcdLine1.c_str();
-      }
-
-      if (dsc.panelData[panelByte] >= 0xE6 && dsc.panelData[panelByte] <= 0xE8)
-      {
-        byte dscCode = dsc.panelData[panelByte] - 0xC3;
-        lcdLine1 = FCS("[*6] by");
-        if (dscCode >= 35)
-          dscCode += 5;
-        userstr = getUserName(dscCode, false, true);
-        lcdLine2 = userstr.c_str();
-        decoded = true;
-        eventstr = lcdLine1.c_str();
-      }
-
-      if (dsc.panelData[panelByte] >= 0xE9 && dsc.panelData[panelByte] <= 0xF0)
-      {
-        lcdLine1 = FCS("Keypad slot ok");
-        itoa(dsc.panelData[panelByte] - 232, charBuffer, 10);
-        lcdLine2 = charBuffer;
-        decoded = true;
-        zonestr = charBuffer;
-        eventstr = lcdLine1.c_str();
-      }
-
-      if (dsc.panelData[panelByte] >= 0xF1 && dsc.panelData[panelByte] <= 0xF8)
-      {
-        lcdLine1 = FCS("Keypad slot trbl");
-        itoa(dsc.panelData[panelByte] - 240, charBuffer, 10);
-        lcdLine2 = charBuffer;
-        decoded = true;
-        zonestr = charBuffer;
-        eventstr = lcdLine1.c_str();
-      }
-
-      if (dsc.panelData[panelByte] >= 0xF9 && dsc.panelData[panelByte] <= 0xFE)
-      {
-        lcdLine1 = FCS("Zone exp ok");
-        itoa(dsc.panelData[panelByte] - 248, charBuffer, 10);
-        lcdLine2 = charBuffer;
-        decoded = true;
-        zonestr = charBuffer;
-        eventstr = lcdLine1.c_str();
-      }
-
-      if (!decoded)
-      {
-        lcdLine1 = FCS("Unknown data2");
-        lcdLine2 = " ";
-        eventstr = FCS("unknown data");
-      }
-
-      if (showEvent)
-      {
-#ifdef USE_JSON_EVENT
-        toLower(&eventstr);
-        eventStatusMsg.append(FC("'event':'")).append(eventstr).append(FC("','user':'")).append(userstr).append(FC("','zone':'")).append(zonestr).append("'");
-#else
-    eventStatusMsg.append(eventstr);
-    if (userstr != "")
-      eventStatusMsg.append(" ").append(userstr);
-    if (zonestr != "")
-      eventStatusMsg.append(FC(" for ")).append(zonestr);
-#endif
-      }
-      else
-        publishLine2(lcdLine1 + " " + lcdLine2, activePartition);
-    }
-
-    void DSCkeybushome::printPanelStatus3(byte panelByte, byte partition, bool showEvent)
-    {
-      bool decoded = true;
-      std::string lcdLine1;
-      std::string lcdLine2;
-      std::string eventstr, userstr, zonestr, statusstr, zonenamestr;
-      switch (dsc.panelData[panelByte])
-      {
-      case 0x05:
-        lcdLine1 = FCS("PC/RF5132:");
-        lcdLine2 = FCS("Suprvis. rest");
-        break;
-      case 0x06:
-        lcdLine1 = FCS("PC/RF5132:");
-        lcdLine2 = FCS("Suprvis. trble");
-        break;
-      case 0x09:
-        lcdLine1 = FCS("PC5204:");
-        lcdLine2 = FCS("Suprvis. rest");
-        break;
-      case 0x0A:
-        lcdLine1 = FCS("PC5204:");
-        lcdLine2 = FCS("Suprvis. trble");
-        break;
-      case 0x17:
-        lcdLine1 = FCS("Zone exp 7");
-        lcdLine2 = FCS("rest");
-        break;
-      case 0x18:
-        lcdLine1 = FCS("Zone exp 7");
-        lcdLine2 = FCS("trble");
-        break;
-        // 0x25 - 0x2C: Keypad tamper restored, slots 1-8
-        // 0x2D - 0x34: Keypad tamper, slots 1-8
-        // 0x35 - 0x3A: Module tamper restored, slots 9-14
-        // 0x3B - 0x40: Module tamper, slots 9-14
-      case 0x41:
-        lcdLine1 = FCS("PC/RF5132:");
-        lcdLine2 = FCS("Tamper rest");
-        break;
-      case 0x42:
-        lcdLine1 = FCS("PC/RF5132: Tamper");
-        lcdLine2 = FCS(" ");
-        break;
-      case 0x43:
-        lcdLine1 = FCS("PC5208: Tamper");
-        lcdLine2 = FCS("rest");
-        break;
-      case 0x44:
-        lcdLine1 = FCS("PC5208: Tamper");
-        lcdLine2 = FCS(" ");
-        break;
-      case 0x45:
-        lcdLine1 = FCS("PC5204: Tamper");
-        lcdLine2 = FCS("rest");
-        break;
-      case 0x46:
-        lcdLine1 = FCS("PC5204: Tamper");
-        lcdLine2 = FCS(" ");
-        break;
-      case 0x51:
-        lcdLine1 = FCS("Zone exp 7");
-        lcdLine2 = FCS("tamper rest");
-        break;
-      case 0x52:
-        lcdLine1 = FCS("Zone exp 7");
-        lcdLine2 = FCS("tamper");
-        break;
-      case 0xB3:
-        lcdLine1 = FCS("PC5204:");
-        lcdLine2 = FCS("Bat rest");
-        break;
-      case 0xB4:
-        lcdLine1 = FCS("PC5204:");
-        lcdLine2 = FCS("Bat trble");
-        break;
-      case 0xB5:
-        lcdLine1 = FCS("PC5204: Aux");
-        lcdLine2 = FCS("sup rest");
-        break;
-      case 0xB6:
-        lcdLine1 = FCS("PC5204: Aux");
-        lcdLine2 = FCS("sup trble");
-        break;
-      case 0xB7:
-        lcdLine1 = FCS("PC5204: Out 1");
-        lcdLine2 = FCS("rest");
-        break;
-      case 0xB8:
-        lcdLine1 = FCS("PC5204: Out 1");
-        lcdLine2 = FCS("trble");
-        break;
-      case 0xFF:
-        lcdLine1 = FCS("Ext status");
-        lcdLine2 = FCS(" ");
-        break;
-      default:
-        decoded = false;
-      }
-
-      char charBuffer[5];
-      if (decoded)
-        eventstr = std::string(lcdLine1.c_str()) + std::string(" ") + std::string(lcdLine2.c_str());
-
-      if (dsc.panelData[panelByte] <= 0x04)
-      {
-        lcdLine1 = FCS("Zone exp trouble");
-        itoa(dsc.panelData[panelByte] + 2, charBuffer, 10);
-        lcdLine2 = charBuffer;
-        decoded = true;
-        zonestr = charBuffer;
-        eventstr = lcdLine1.c_str();
-      }
-      if (dsc.panelData[panelByte] >= 0x25 && dsc.panelData[panelByte] <= 0x2C)
-      {
-        lcdLine1 = FCS("keypad tamper off");
-        itoa(dsc.panelData[panelByte] - 0x24, charBuffer, 10);
-        lcdLine2 = charBuffer;
-        decoded = true;
-        zonestr = charBuffer;
-        eventstr = lcdLine1.c_str();
-      }
-      if (dsc.panelData[panelByte] >= 0x2D && dsc.panelData[panelByte] <= 0x34)
-      {
-        lcdLine1 = FCS("keypad tamper on");
-        itoa(dsc.panelData[panelByte] - 0x2c, charBuffer, 10);
-        lcdLine2 = charBuffer;
-        decoded = true;
-        zonestr = dsc.panelData[panelByte] - 0x2c;
-        eventstr = lcdLine1.c_str();
-      }
-
-      if (dsc.panelData[panelByte] >= 0x35 && dsc.panelData[panelByte] <= 0x3A)
-      {
-        lcdLine1 = FCS("Zone exp tamper off");
-        itoa(dsc.panelData[panelByte] - 52, charBuffer, 10);
-        lcdLine2 = charBuffer;
-        decoded = true;
-        zonestr = charBuffer;
-        eventstr = lcdLine1.c_str();
-      }
-
-      if (dsc.panelData[panelByte] >= 0x3B && dsc.panelData[panelByte] <= 0x40)
-      {
-        lcdLine1 = FCS("Zone exp tamper on");
-        itoa(dsc.panelData[panelByte] - 58, charBuffer, 10);
-        lcdLine2 = charBuffer;
-        decoded = true;
-        zonestr = charBuffer;
-        eventstr = lcdLine1.c_str();
-      }
-
-      if (!decoded)
-      {
-        lcdLine1 = FCS("Unknown data3");
-        lcdLine2 = FCS(" ");
-        eventstr = FCS("unknown data");
-      }
-
-      if (showEvent)
-      {
-#ifdef USE_JSON_EVENT
-        toLower(&eventstr);
-        eventStatusMsg.append(FC("'event':'")).append(eventstr).append(FC("','user':'")).append(userstr).append(FC("','zone':'")).append(zonestr).append("'");
-#else
-    eventStatusMsg.append(eventstr);
-    if (userstr != "")
-      eventStatusMsg.append(" ").append(userstr);
-    if (zonestr != "")
-      eventStatusMsg.append(FC(" for ")).append(zonestr);
-#endif
-      }
-      else
-        publishLine2(lcdLine1 + " " + lcdLine2, activePartition);
-    }
-
-    void DSCkeybushome::printPanelStatus4(byte panelByte, byte partition, bool showEvent)
-    {
-      bool decoded = true;
-      std::string lcdLine1;
-      std::string lcdLine2;
-      std::string eventstr, userstr, zonestr, statusstr, zonenamestr;
-      switch (dsc.panelData[panelByte])
-      {
-      case 0x86:
-        lcdLine1 = FCS("Period test");
-        lcdLine2 = FCS("trble");
-        break;
-      case 0x87:
-        lcdLine1 = FCS("Exit fault");
-        lcdLine2 = FCS(" ");
-        break;
-      case 0x89:
-        lcdLine1 = FCS("Alarm cancel");
-        lcdLine2 = FCS(" ");
-        break;
-      default:
-        decoded = false;
-      }
-
-      if (decoded)
-        eventstr = std::string(lcdLine1.c_str()) + std::string(" ") + std::string(lcdLine2.c_str());
-
-      if (dsc.panelData[panelByte] <= 0x1F)
-      {
-        lcdLine1 = FCS("Zone alarm on");
-        byte zone = dsc.panelData[panelByte] + 33;
-        if (zone > 0 && zone < maxZones)
-          getZone(zone-1)->alarm = true;
-        zonestr = getZoneName(zone, false);
-        lcdLine2 = zonestr.c_str();
-        decoded = true;
-        eventstr = lcdLine1.c_str();
-        publishZoneAlarm(zonestr, partition);
-        dsc.statusChanged = true;
-      }
-      else if (dsc.panelData[panelByte] >= 0x20 && dsc.panelData[panelByte] <= 0x3F)
-      {
-        lcdLine1 = FCS("Zone alarm off");
-        byte zone = dsc.panelData[panelByte] + 1;
-        //   if (zone > 0 && zone < maxZones)
-        //    zoneStatus[zone-1].alarm=false;
-        zonestr = getZoneName(zone, false);
-        lcdLine2 = zonestr.c_str();
-        decoded = true;
-        eventstr = lcdLine1.c_str();
-      }
-      else if (dsc.panelData[panelByte] >= 0x40 && dsc.panelData[panelByte] <= 0x5F)
-      {
-        lcdLine1 = FCS("Zone tamper on");
-        byte zone = dsc.panelData[panelByte] - 31;
-        // if (zone > 0 && zone < maxZones)
-        // getZone(zone - 1)->tamper = true;
-        zonestr = getZoneName(zone, false);
-        lcdLine2 = zonestr.c_str();
-        decoded = true;
-        eventstr = lcdLine1.c_str();
-        dsc.statusChanged = true;
-      }
-      else if (dsc.panelData[panelByte] >= 0x60 && dsc.panelData[panelByte] <= 0x7F)
-      {
-        lcdLine1 = FCS("Tamper zone off");
-        byte zone = dsc.panelData[panelByte] - 63;
-        //   if (zone > 0 && zone < maxZones)
-        // getZone(zone - 1)->tamper = false;
-        zonestr = getZoneName(zone, false);
-        lcdLine2 = zonestr.c_str();
-        decoded = true;
-        eventstr = lcdLine1.c_str();
-        dsc.statusChanged = true;
-      }
-
-      if (!decoded)
-      {
-        lcdLine1 = FCS("Unknown data4");
-        lcdLine2 = FCS(" ");
-        eventstr = FCS("unknown data");
-      }
-
-      if (showEvent)
-      {
-#ifdef USE_JSON_EVENT
-        toLower(&eventstr);
-        eventStatusMsg.append(FC("'event':'")).append(eventstr).append(FC("','user':'")).append(userstr).append(FC("','zone':'")).append(zonestr).append("'");
-#else
-    eventStatusMsg.append(eventstr);
-    if (userstr != "")
-      eventStatusMsg.append(" ").append(userstr);
-    if (zonestr != "")
-      eventStatusMsg.append(FC(" for ")).append(zonestr);
-#endif
-      }
-      else
-        publishLine2(lcdLine1 + " " + lcdLine2, activePartition);
-    }
-
-    void DSCkeybushome::printPanelStatus5(byte panelByte, byte partition, bool showEvent)
-    {
-      bool decoded = true;
-      std::string lcdLine1;
-      std::string lcdLine2;
-      std::string eventstr, userstr, zonestr, statusstr, zonenamestr;
-
-      if (dsc.panelData[panelByte] <= 0x39)
-      {
-        byte dscCode = dsc.panelData[panelByte] + 0x23;
-        lcdLine1 = FCS("Armed by");
-        if (dscCode >= 40)
-          dscCode += 3;
-        userstr = getUserName(dscCode, false, true);
-        lcdLine2 = userstr.c_str();
-        decoded = true;
-        eventstr = lcdLine1.c_str();
-        publishUserArmingDisarming(userstr, partition);
-      }
-
-      if (dsc.panelData[panelByte] >= 0x3A && dsc.panelData[panelByte] <= 0x73)
-      {
-        byte dscCode = dsc.panelData[panelByte] - 0x17;
-        lcdLine1 = FCS("Disarmed by");
-        if (dscCode >= 40)
-          dscCode += 3;
-        userstr = getUserName(dscCode, false, true);
-        lcdLine2 = userstr.c_str();
-        decoded = true;
-        eventstr = lcdLine1.c_str();
-        publishUserArmingDisarming(userstr, partition);
-      }
-
-      if (!decoded)
-      {
-        lcdLine1 = FCS("Unknown data5");
-        lcdLine2 = FCS(" ");
-        eventstr = FCS("unknown data");
-      }
-
-      if (showEvent)
-      {
-#ifdef USE_JSON_EVENT
-        toLower(&eventstr);
-        eventStatusMsg.append(FC("'event':'")).append(eventstr).append(FC("','user':'")).append(userstr).append(FC("','zone':'")).append(zonestr).append("'");
-#else
-    eventStatusMsg.append(eventstr);
-    if (userstr != "")
-      eventStatusMsg.append(" ").append(userstr);
-    if (zonestr != "")
-      eventStatusMsg.append(FC(" for ")).append(zonestr);
-#endif
-      }
-      else
-        publishLine2(lcdLine1 + " " + lcdLine2, activePartition);
-    }
-
-    void DSCkeybushome::printPanelStatus14(byte panelByte, byte partition, bool showEvent)
-    {
-      bool decoded = false;
-      std::string lcdLine1;
-      std::string lcdLine2;
-      std::string eventstr, userstr, zonestr, statusstr, zonenamestr;
-
-      switch (dsc.panelData[panelByte])
-      {
-      // 0x40 - 0x5F: Zone fault restored, zones 33-64
-      // 0x60 - 0x7F: Zone fault, zones 33-64
-      // 0x80 - 0x9F: Zone bypassed, zones 33-64
-      case 0xC0:
-        lcdLine1 = FCS("TLink");
-        lcdLine2 = FCS("com fault");
-        decoded = true;
-        break;
-      case 0xC2:
-        lcdLine1 = FCS("Tlink");
-        lcdLine2 = FCS("net fault");
-        decoded = true;
-        break;
-      case 0xC4:
-        lcdLine1 = FCS("TLink rec");
-        lcdLine2 = FCS("trouble");
-        decoded = true;
-        break;
-      case 0xC5:
-        lcdLine1 = FCS("TLink receiver");
-        lcdLine2 = FCS("restored");
-        decoded = true;
-        break;
-      default:
-        break;
-      }
-
-      eventstr = std::string(lcdLine1.c_str()) + std::string(" ") + std::string(lcdLine2.c_str());
-
-      if (dsc.panelData[panelByte] >= 0x40 && dsc.panelData[panelByte] <= 0x5F)
-      {
-        byte zone = dsc.panelData[panelByte] - 31;
-        lcdLine1 = FCS("Zone restored");
-        zonestr = getZoneName(zone, true);
-        lcdLine2 = zonestr.c_str();
-        decoded = true;
-        eventstr = lcdLine1.c_str();
-      }
-      /*
-       *  Zone fault, zones 33-64
-       *
-       *  Command   Partition YYY1YYY2   MMMMDD DDDHHHHH MMMMMM             Status             CRC
-       *  11101011 0 00000000 00100001 00010110 11000000 00100100 00010100 01111111 11111111 10011000 [0xEB] 2021.05.22 00:09 | Zone fault: 64
-       *  11101100 0 00000000 00100001 00010110 11000000 00100100 00010100 01111111 00001011 10100101 [0xEC] Event: 011 | 2021.05.22 00:09 | Zone fault: 64
-       *  Byte 0   1    2        3        4        5        6        7        8        9        10
-       */
-      if (dsc.panelData[panelByte] >= 0x60 && dsc.panelData[panelByte] <= 0x7F)
-      {
-        lcdLine1 = FCS("Zone fault on");
-        byte zone = dsc.panelData[panelByte] - 63;
-        zonestr = getZoneName(zone, true);
-        lcdLine2 = zonestr.c_str();
-        decoded = true;
-        eventstr = lcdLine1.c_str();
-      }
-
-      /*
-       *  Zones bypassed, zones 33-64
-       *
-       *  Command   Partition YYY1YYY2   MMMMDD DDDHHHHH MMMMMM             Status             CRC
-       *  11101011 0 00000001 00100001 00010110 11000000 00011000 00010100 10011111 00000000 10101110 [0xEB] 2021.05.22 00:06 | Partition 1 | Zone bypassed: 64
-       *  11101100 0 00000001 00100001 00010110 11000000 00011000 00010100 10011111 00010011 11000010 [0xEC] Event: 019 | 2021.05.22 00:06 | Partition 1 | Zone bypassed: 64
-       *  Byte 0   1    2        3        4        5        6        7        8        9        10
-       */
-      if (dsc.panelData[panelByte] >= 0x80 && dsc.panelData[panelByte] <= 0x9F)
-      {
-        lcdLine1 = FCS("Zone bypass on");
-        byte zone = dsc.panelData[panelByte] - 95;
-        zonestr = getZoneName(zone, true);
-        lcdLine2 = zonestr.c_str();
-        decoded = true;
-        eventstr = lcdLine1.c_str();
-        ;
-      }
-      if (!decoded)
-      {
-        lcdLine1 = FCS("Unknown data14");
-        lcdLine2 = FCS(" ");
-        eventstr = FCS("unknown data");
-      }
-
-      if (showEvent)
-      {
-#ifdef USE_JSON_EVENT
-        toLower(&eventstr);
-        eventStatusMsg.append(FC("'event':'")).append(eventstr).append(FC("','user':'")).append(userstr).append(FC("','zone':'")).append(zonestr).append("'");
-#else
-    eventStatusMsg.append(eventstr);
-    if (userstr != "")
-      eventStatusMsg.append(" ").append(userstr);
-    if (zonestr != "")
-      eventStatusMsg.append(FC(" for ")).append(zonestr);
-#endif
-      }
-      else
-        publishLine2(lcdLine1 + " " + lcdLine2, activePartition);
-    }
-    long int DSCkeybushome::toInt(std::string s, int base)
-    {
-      if (s.empty() || std::isspace(s[0]))
-        return 0;
-      char *p;
-      long int li = strtol(s.c_str(), &p, base);
-      return li;
-    }
-
-    void DSCkeybushome::printPanelStatus16(byte panelByte, byte partition, bool showEvent)
-    {
-      bool decoded = true;
-      std::string lcdLine1;
-      std::string lcdLine2;
-      std::string eventstr, userstr, zonestr, statusstr, zonenamestr;
-
-      switch (dsc.panelData[panelByte])
-      {
-      case 0x80:
-        lcdLine1 = FCS("Trouble");
-        lcdLine2 = FCS("ack");
-        break;
-      case 0x81:
-        lcdLine1 = FCS("RF delin");
-        lcdLine2 = FCS("trouble");
-
-        break;
-      case 0x82:
-        lcdLine1 = FCS("RF delin");
-        lcdLine2 = FCS("rest");
-
-        break;
-      default:
-        decoded = false;
-        break;
-      }
-      eventstr = std::string(lcdLine1.c_str()) + std::string(" ") + std::string(lcdLine2.c_str());
-
-      if (!decoded)
-      {
-        lcdLine1 = FCS("Unknown data16");
-        lcdLine2 = "";
-        eventstr = FCS("unknown data");
-      }
-
-      if (showEvent)
-      {
-#ifdef USE_JSON_EVENT
-        toLower(&eventstr);
-        eventStatusMsg.append(FC("'event':'")).append(eventstr).append(FC("','user':'")).append(userstr).append(FC("','zone':'")).append(zonestr).append("'");
-#else
-    eventStatusMsg.append(eventstr);
-    if (userstr != "")
-      eventStatusMsg.append(" ").append(userstr);
-    if (zonestr != "")
-      eventStatusMsg.append(FC(" for ")).append(zonestr);
-#endif
-      }
-      else
-        publishLine2(lcdLine1 + " " + lcdLine2, activePartition);
-    }
-
-    void DSCkeybushome::printPanelStatus17(byte panelByte, byte partition, bool showEvent)
-    {
-      bool decoded = true;
-      std::string lcdLine1;
-      std::string lcdLine2;
-      std::string eventstr, userstr, zonestr, statusstr, zonenamestr;
-
-      if (dsc.panelData[panelByte] >= 0x4A && dsc.panelData[panelByte] <= 0x83)
-      {
-        byte dscCode = dsc.panelData[panelByte] - 0x27;
-        lcdLine1 = FCS("[*1] by");
-        if (dscCode >= 40)
-          dscCode += 3;
-        userstr = getUserName(dscCode, false, true);
-        lcdLine2 = userstr.c_str();
-        decoded = true;
-        eventstr = lcdLine1.c_str();
-        eventstr = lcdLine1.c_str();
-      }
-
-      if (dsc.panelData[panelByte] <= 0x24)
-      {
-        byte dscCode = dsc.panelData[panelByte] + 1;
-        lcdLine1 = FCS("[*2] by");
-        if (dscCode >= 40)
-          dscCode += 3;
-        userstr = getUserName(dscCode, false, true);
-        lcdLine2 = userstr.c_str();
-        decoded = true;
-        eventstr = lcdLine1.c_str();
-      }
-
-      if (dsc.panelData[panelByte] >= 0x84 && dsc.panelData[panelByte] <= 0xBD)
-      {
-        byte dscCode = dsc.panelData[panelByte] - 0x61;
-        lcdLine1 = FCS("[*2] by");
-        if (dscCode >= 40)
-          dscCode += 3;
-        userstr = getUserName(dscCode, false, true);
-        lcdLine2 = userstr.c_str();
-        decoded = true;
-        eventstr = lcdLine1.c_str();
-      }
-
-      if (dsc.panelData[panelByte] >= 0x25 && dsc.panelData[panelByte] <= 0x49)
-      {
-        byte dscCode = dsc.panelData[panelByte] - 0x24;
-        lcdLine1 = FCS("[*3] by");
-        if (dscCode >= 40)
-          dscCode += 3;
-        userstr = getUserName(dscCode, false, true);
-        lcdLine2 = userstr.c_str();
-        decoded = true;
-        eventstr = lcdLine1.c_str();
-      }
-
-      if (dsc.panelData[panelByte] >= 0xBE && dsc.panelData[panelByte] <= 0xF7)
-      {
-        byte dscCode = dsc.panelData[panelByte] - 0x9B;
-        lcdLine1 = FCS("[*3] by");
-        if (dscCode >= 40)
-          dscCode += 3;
-        userstr = getUserName(dscCode, false, true);
-        lcdLine2 = userstr.c_str();
-        decoded = true;
-        eventstr = lcdLine1.c_str();
-      }
-
-      if (!decoded)
-      {
-        lcdLine1 = FCS("Unknown data17");
-        lcdLine2 = "";
-        eventstr = FCS("unknown data");
-      }
-
-      if (showEvent)
-      {
-#ifdef USE_JSON_EVENT
-        toLower(&eventstr);
-        eventStatusMsg.append(FC("'event':'")).append(eventstr).append(FC("','user':'")).append(userstr).append(FC("','zone':'")).append(zonestr).append("'");
-#else
-    eventStatusMsg.append(eventstr);
-    if (userstr != "")
-      eventStatusMsg.append(" ").append(userstr);
-    if (zonestr != "")
-      eventStatusMsg.append(FC(" for ")).append(zonestr);
-#endif
-      }
-      else
-        publishLine2(lcdLine1 + " " + lcdLine2, activePartition);
-    }
-
-    void DSCkeybushome::printPanelStatus18(byte panelByte, byte partition, bool showEvent)
-    {
-      bool decoded = true;
-
-      std::string lcdLine1;
-      std::string lcdLine2;
-      std::string eventstr, userstr, zonestr, statusstr, zonenamestr;
-
-      if (dsc.panelData[panelByte] <= 0x39)
-      {
-        byte dscCode = dsc.panelData[panelByte] + 0x23;
-        if (dscCode >= 40)
-          dscCode += 3;
-        lcdLine1 = FCS("User ");
-        userstr = getUserName(dscCode, false, true);
-        lcdLine2 = userstr.c_str();
-        decoded = true;
-        eventstr = lcdLine1.c_str();
-      }
-
-      if (dsc.panelData[panelByte] >= 0x3A && dsc.panelData[panelByte] <= 0x95)
-      {
-        byte dscCode = dsc.panelData[panelByte] - 0x39;
-        lcdLine1 = FCS("[*5] by");
-        if (dscCode >= 40)
-          dscCode += 3;
-        userstr = getUserName(dscCode, false, true);
-        lcdLine2 = userstr.c_str();
-        decoded = true;
-        eventstr = lcdLine1.c_str();
-      }
-
-      if (dsc.panelData[panelByte] >= 0x96 && dsc.panelData[panelByte] <= 0xF1)
-      {
-        byte dscCode = dsc.panelData[panelByte] - 0x95;
-        lcdLine1 = FCS("[*6] by");
-        if (dscCode >= 40)
-          dscCode += 3;
-        userstr = getUserName(dscCode, false, true);
-        lcdLine2 = userstr.c_str();
-        decoded = true;
-        eventstr = lcdLine1.c_str();
-      }
-
-      if (!decoded)
-      {
-        lcdLine1 = FCS("Unknown data18");
-        lcdLine2 = "";
-        eventstr = FCS("unknown data");
-      }
-
-      if (showEvent)
-      {
-#ifdef USE_JSON_EVENT
-        toLower(&eventstr);
-        eventStatusMsg.append(FC("'event':'")).append(eventstr).append(FC("','user':'")).append(userstr).append(FC("','zone':'")).append(zonestr).append("'");
-#else
-    eventStatusMsg.append(eventstr);
-    if (userstr != "")
-      eventStatusMsg.append(" ").append(userstr);
-    if (zonestr != "")
-      eventStatusMsg.append(FC(" for ")).append(zonestr);
-#endif
-      }
-      else
-        publishLine2(lcdLine1 + " " + lcdLine2, activePartition);
-    }
-
-    void DSCkeybushome::printPanelStatus1B(byte panelByte, byte partition, bool showEvent)
-    {
-      bool decoded = true;
-      std::string lcdLine1;
-      std::string lcdLine2;
-      std::string eventstr, userstr, zonestr, statusstr, zonenamestr;
-
-      switch (dsc.panelData[panelByte])
-      {
-      case 0xF1:
-        lcdLine1 = FCS("System reset ");
-        lcdLine2 = FCS("trans");
-        break;
-      default:
-        decoded = false;
-      }
-      eventstr = lcdLine1 + " " + lcdLine2;
-
-      if (!decoded)
-      {
-        lcdLine1 = FCS("Unknown data1b");
-        lcdLine2 = "";
-        eventstr = FCS("unknown data");
-      }
-
-      if (showEvent)
-      {
-#ifdef USE_JSON_EVENT
-        toLower(&eventstr);
-        eventStatusMsg.append(FC("'event':'")).append(eventstr).append(FC("','user':'")).append(userstr).append(FC("','zone':'")).append(zonestr).append("'");
-#else
-    eventStatusMsg.append(eventstr);
-    if (userstr != "")
-      eventStatusMsg.append(" ").append(userstr);
-    if (zonestr != "")
-      eventStatusMsg.append(FC(" for ")).append(zonestr);
-#endif
-      }
-      else
-        publishLine2(lcdLine1 + " " + lcdLine2, activePartition);
-    }
-
-    void DSCkeybushome::toLower(std::string *s)
-    {
-      for (auto &c : *s)
-      {
-        c = tolower(c);
-      }
-    }
-
-    byte DSCkeybushome::maxPartitions()
-    {
-      byte p = 0;
-      for (byte partition = 0; partition < dscPartitions; partition++)
-      {
-        if (!dsc.disabled[partition])
-          p++;
-      }
-      return p;
-    }
-
-#if !defined(ARDUINO_MQTT)
-
-
-void DSCkeybushome::createSensorFromObj(void *obj, uint8_t p,const char *id_type,  bool is_binary)
-    {
-      MatchState ms;
-      char buf[20];
-      char res;
-      int z = 0;
-      if (strcmp(id_type,"" )==0) return;
-
-        ms.Target((char *)id_type);
-        res = ms.Match("^[zZ](%d+)$");
-        if (res == REGEXP_MATCHED && is_binary)
-        {
-          ms.GetCapture(buf, 0);
-          z = toInt(buf, 10);
-        }
-
-          if (z ) {
-            sensorObjType * n = getZone(z);
-            if (n->zone == z) {
-              if (n->sensorPtr==nullptr)
-                n->sensorPtr=obj;
-              if (!n->partition)
-                n->partition=p;
-              return;  //already exists
-            }
-         }
-        sensorObjType s = sensorObjType_INIT;
-        s.zone = z;
-        s.sensorPtr = obj;
-        s.enabled = true;
-        s.partition = p;
-        s.is_binary=is_binary;
-        s.id_type=id_type;
-
-#if ESPHOME_VERSION_CODE < VERSION_CODE(2026, 12, 0)
-        if (is_binary) 
-        {
-          s.hash = reinterpret_cast<binary_sensor::BinarySensor  *>(obj)->get_object_id_hash();
-        } else {
-          s.hash = reinterpret_cast<text_sensor::TextSensor *>(obj)->get_object_id_hash();
-        }
-#else
-        if (is_binary) 
-        {
-          s.hash = reinterpret_cast<binary_sensor::BinarySensor  *>(obj)->get_entity_key();
-        } else {
-          s.hash = reinterpret_cast<text_sensor::TextSensor *>(obj)->get_entity_key();
-        }
-#endif
-
-        zoneStatus.push_back(s);
-       
-        ESP_LOGD(TAG, "CreateSensorFromOjb: added zone %d with id_code: %s", zoneStatus.back().zone,s.id_type);
-
+}
+
+// Sets the time between full refreshes, in seconds. The minimum is 60. 0 turns the trouble fetch off.
+void DSCkeybushome::set_refresh_time(uint32_t rt)
+{
+  constexpr uint32_t maxSeconds = UINT32_MAX / 1000;
+  if (rt == 0)
+    troubleFetch = false;
+  else if (rt < 60)
+    refreshTimeSetting = 60 * 1000;
+  else
+    refreshTimeSetting = (rt < maxSeconds ? rt : maxSeconds) * 1000;
+}
+
+void DSCkeybushome::set_default_partition(int32_t partition)
+{
+  if (partition > 0 && partition <= dscPartitions)
+  {
+    defaultPartition = partition;
+    dsc.currentDefaultPartition = partition;
   }
+}
 
-#endif
+// ---------------------------------------------------------------------------------------------------
+// 4. Zone/sensor records
+//
+// zoneStatus holds one record per configured sensor and one per zone the panel reports as enabled.
+// Records with zone == 0 are sensors that don't belong to a zone.
+// ---------------------------------------------------------------------------------------------------
 
- DSCkeybushome::sensorObjType * DSCkeybushome::createZone(uint16_t z, uint8_t p)
+// Returns the record of a zone. z is 0-based (0 to maxZones-1).
+// An unknown zone is added if create is set. Otherwise the result is a blank scratch record, so callers can
+// always use the pointer. Pointers become invalid when a record is added.
+DSCkeybushome::sensorObjType *DSCkeybushome::getZone(byte z, bool create)
 {
+  auto it = std::find_if(zoneStatus.begin(), zoneStatus.end(), [z](const sensorObjType &f) { return f.zone == z + 1; });
+  if (it != zoneStatus.end())
+    return &(*it);
 
+  sensorObjType_NULL = sensorObjType_INIT;
+  return create ? createZone(z + 1) : &sensorObjType_NULL;
+}
+
+// Returns the record of a sensor by its type id, or nullptr.
+DSCkeybushome::sensorObjType *DSCkeybushome::getSensorObj(const char *id_type)
+{
+  auto it = std::find_if(zoneStatus.begin(), zoneStatus.end(),
+                         [id_type](const sensorObjType &f) { return strcmp(f.id_type, id_type) == 0; });
+  return it != zoneStatus.end() ? &(*it) : nullptr;
+}
+
+// Returns the type id of the sensor with this ESPHome key, or "".
+const char *DSCkeybushome::getIdType(uint32_t hash)
+{
+  if (hash == 0)
+    return "";
+  auto it =
+      std::find_if(zoneStatus.begin(), zoneStatus.end(), [hash](const sensorObjType &f) { return f.hash == hash; });
+  return it != zoneStatus.end() ? it->id_type : "";
+}
+
+// Adds a record for a zone that has no sensor. z is 1-based.
+DSCkeybushome::sensorObjType *DSCkeybushome::createZone(uint16_t z, uint8_t p)
+{
   sensorObjType n = sensorObjType_INIT;
   n.zone = z;
   n.enabled = true;
@@ -5058,196 +343,3029 @@ void DSCkeybushome::createSensorFromObj(void *obj, uint8_t p,const char *id_type
 
   zoneStatus.push_back(n);
   ESP_LOGD(TAG, "createzone: added zone %d", zoneStatus.back().zone);
-  return  &zoneStatus.back();
+  return &zoneStatus.back();
 }
 
+// Registers an ESPHome sensor. obj is a BinarySensor or TextSensor, as told by is_binary. The type id says
+// what to publish to it: "z<number>" is a zone, see the defines in dscAlarm.h for the others.
+void DSCkeybushome::createSensorFromObj(void *obj, uint8_t p, const char *id_type, bool is_binary)
+{
+  if (strcmp(id_type, "") == 0)
+    return;
 
-    const __FlashStringHelper *DSCkeybushome::statusText(uint8_t statusCode)
+  int z = 0;
+  MatchState ms;
+  ms.Target((char *)id_type);
+  if (ms.Match("^[zZ](%d+)$") == REGEXP_MATCHED && is_binary)
+  {
+    char buf[20];
+    ms.GetCapture(buf, 0);
+    z = toInt(buf, 10);
+  }
+
+  sensorObjType s = sensorObjType_INIT;
+  s.zone = z;
+  s.sensorPtr = obj;
+  s.enabled = true;
+  s.partition = p;
+  s.is_binary = is_binary;
+  s.id_type = id_type;
+
+#if ESPHOME_VERSION_CODE < VERSION_CODE(2026, 12, 0)
+  if (is_binary)
+    s.hash = reinterpret_cast<binary_sensor::BinarySensor *>(obj)->get_object_id_hash();
+  else
+    s.hash = reinterpret_cast<text_sensor::TextSensor *>(obj)->get_object_id_hash();
+#else
+  if (is_binary)
+    s.hash = reinterpret_cast<binary_sensor::BinarySensor *>(obj)->get_entity_key();
+  else
+    s.hash = reinterpret_cast<text_sensor::TextSensor *>(obj)->get_entity_key();
+#endif
+
+  if (z)
+  {
+    sensorObjType *n = getZone(z - 1);
+    if (n->zone == z) // the zone has a record already
     {
-      switch (statusCode)
+      if (n->sensorPtr == nullptr)
       {
-      case 0x01:
-        return F("Ready");
-      case 0x02:
-        return F("Stay zones open");
-      case 0x03:
-        return F("Zones open");
-      case 0x04:
-        return F("Armed stay");
-      case 0x05:
-        return F("Armed away");
-      case 0x06:
-        return F("No entry delay");
-      case 0x07:
-        return F("Failed to arm");
-      case 0x08:
-        return F("Exit delay");
-      case 0x09:
-        return F("No entry delay");
-      case 0x0B:
-        return F("Quick exit");
-      case 0x0C:
-        return F("Entry delay");
-      case 0x0D:
-        return F("Alarm memory");
-      case 0x10:
-        return F("Keypad lockout");
-      case 0x11:
-        return F("Alarm");
-      case 0x14:
-        return F("Auto-arm");
-      case 0x15:
-        return F("Arm with bypass");
-      case 0x16:
-        return F("No entry delay");
-      case 0x17:
-        return F("Power failure"); //??? not sure
-      case 0x22:
-        return F("Alarm memory");
-      case 0x33:
-        return F("Busy");
-      case 0x3D:
-        return F("Disarmed");
-      case 0x3E:
-        return F("Disarmed");
-      case 0x40:
-        return F("Keypad blanked");
-      case 0x8A:
-        return F("Activate zones");
-      case 0x8B:
-        return F("Quick exit");
-      case 0x8E:
-        return F("Invalid option");
-      case 0x8F:
-        return F("Invalid code");
-      case 0x9E:
-        return F("Enter * code");
-      case 0x9F:
-        return F("Access_code");
-      case 0xA0:
-        return F("Zone bypass");
-      case 0xA1:
-        return F("Trouble menu");
-      case 0xA2:
-        return F("Alarm memory");
-      case 0xA3:
-        return F("Door chime on");
-      case 0xA4:
-        return F("Door chime off");
-      case 0xA5:
-        return F("Master code");
-      case 0xA6:
-        return F("Access codes");
-      case 0xA7:
-        return F("Enter new code");
-      case 0xA9:
-        return F("User function");
-      case 0xAA:
-        return F("Time and Date");
-      case 0xAB:
-        return F("Auto-arm time");
-      case 0xAC:
-        return F("Auto-arm on");
-      case 0xAD:
-        return F("Auto-arm off");
-      case 0xAF:
-        return F("System test");
-      case 0xB0:
-        return F("Enable DLS");
-      case 0xB2:
-        return F("Command output");
-      case 0xB7:
-        return F("Installer code");
-      case 0xB8:
-        return F("Enter * code");
-      case 0xB9:
-        return F("Zone tamper");
-      case 0xBA:
-        return F("Zones low batt.");
-      case 0xC6:
-        return F("Zone fault menu");
-      case 0xC8:
-        return F("Service required");
-      case 0xD0:
-        return F("Keypads low batt");
-      case 0xD1:
-        return F("Wireless low bat");
-      case 0xE4:
-        return F("Installer menu");
-      case 0xE5:
-        return F("Keypad slot");
-      case 0xE6:
-        return F("Input: 2 digits");
-      case 0xE7:
-        return F("Input: 3 digits");
-      case 0xE8:
-        return F("Input: 4 digits");
-      case 0xEA:
-        return F("Code: 2 digits");
-      case 0xEB:
-        return F("Code: 4 digits");
-      case 0xEC:
-        return F("Input: 6 digits");
-      case 0xED:
-        return F("Input: 32 digits");
-      case 0xEE:
-        return F("Input: option");
-      case 0xF0:
-        return F("Function key 1");
-      case 0xF1:
-        return F("Function key 2");
-      case 0xF2:
-        return F("Function key 3");
-      case 0xF3:
-        return F("Function key 4");
-      case 0xF4:
-        return F("Function key 5");
-      case 0xF8:
-        return F("Keypad program");
-      case 0xFF:
-        return F("Disabled");
-      default:
-        return F("Unknown");
+        n->sensorPtr = s.sensorPtr;
+        n->is_binary = s.is_binary;
+        n->id_type = s.id_type;
+        n->hash = s.hash;
+      }
+      if (!n->partition)
+        n->partition = p;
+      return;
+    }
+  }
+
+  zoneStatus.push_back(s);
+  ESP_LOGD(TAG, "CreateSensorFromOjb: added zone %d with id_code: %s", zoneStatus.back().zone, s.id_type);
+}
+
+// Returns the name of the sensor of a zone (1-based), or "" if there is none.
+// With append, the zone number is added: "Front door (1)".
+std::string DSCkeybushome::getZoneName(int zone, bool append)
+{
+  if (zone < 1 || zone > maxZones)
+    return "";
+
+  auto it =
+      std::find_if(zoneStatus.begin(), zoneStatus.end(), [zone](const sensorObjType &f) { return f.zone == zone; });
+  if (it == zoneStatus.end() || it->sensorPtr == nullptr)
+    return "";
+
+  std::string name;
+#if ESPHOME_VERSION_CODE >= VERSION_CODE(2026, 11, 0)
+  char name_buf[ENTITY_NAME_BUF_SIZE];
+  if (it->is_binary)
+    name = reinterpret_cast<binary_sensor::BinarySensor *>(it->sensorPtr)->get_name_to(name_buf).c_str();
+  else
+    name = reinterpret_cast<text_sensor::TextSensor *>(it->sensorPtr)->get_name_to(name_buf).c_str();
+#else
+  if (it->is_binary)
+    name = reinterpret_cast<binary_sensor::BinarySensor *>(it->sensorPtr)->get_name().c_str();
+  else
+    name = reinterpret_cast<text_sensor::TextSensor *>(it->sensorPtr)->get_name().c_str();
+#endif
+
+  if (append)
+    name.append(" (").append(std::to_string(zone)).append(")");
+  return name;
+}
+
+// Looks up an access code number in userCodes, a list like "1:Bob,2:Alice". Names are cut at 24 characters.
+// With append, the number is added to the name. If there is no name, the result is the number when returncode
+// is set and "" otherwise.
+std::string DSCkeybushome::getUserName(int usercode, bool append, bool returncode)
+{
+  const std::string code = std::to_string(usercode);
+
+  if (userCodes && *userCodes)
+  {
+    std::string remaining = userCodes;
+    remaining.append(",");
+    size_t end;
+    while ((end = remaining.find(',')) != std::string::npos)
+    {
+      const std::string entry = remaining.substr(0, end);
+      const size_t separator = entry.find(':');
+      if (entry.substr(0, separator) == code)
+      {
+        std::string name = entry.substr(separator + 1).substr(0, 24);
+        if (append)
+          name.append(" (").append(code).append(")");
+        return name;
+      }
+      remaining.erase(0, end + 1);
+    }
+  }
+  return returncode ? code : "";
+}
+
+// Clears the alarm flag of the partition's zones. Zones without a partition could belong to any of them, so those
+// are only cleared while no partition is in alarm.
+void DSCkeybushome::clearZoneAlarms(byte partition)
+{
+  const bool anyAlarm = std::any_of(dsc.alarm, dsc.alarm + dscPartitions, [](bool alarm) { return alarm; });
+  for (int zone = 0; zone < maxZones; zone++)
+  {
+    sensorObjType *zt = getZone(zone);
+    if (zt->partition == partition || (zt->partition == 0 && !anyAlarm))
+      zt->alarm = false;
+  }
+  publishZoneAlarm(" ", partition);
+}
+
+// Clears the bypass flag of the partition's zones, and of zones without a partition.
+void DSCkeybushome::clearZoneBypass(byte partition)
+{
+  for (int zone = 0; zone < maxZones; zone++)
+  {
+    sensorObjType *zt = getZone(zone);
+    if (zt->partition == partition || zt->partition == 0)
+      zt->bypassed = false;
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------
+// 5. Setup and Keybus start
+// ---------------------------------------------------------------------------------------------------
+
+void DSCkeybushome::setup()
+{
+  eventStatusMsg.reserve(64);
+  set_update_interval(8); // set looptime to 8ms
+
+#if defined(ESPHOME_MQTT)
+  topic_prefix = mqtt::global_mqtt_client->get_topic_prefix();
+  mqtt::MQTTDiscoveryInfo mqttDiscInfo = mqtt::global_mqtt_client->get_discovery_info();
+  std::string discovery_prefix = mqttDiscInfo.prefix;
+  topic = discovery_prefix + "/alarm_control_panel/" + topic_prefix + "/config";
+  mqtt::global_mqtt_client->subscribe_json(topic_prefix + setalarmcommandtopic, mqtt_callback);
+#endif
+
+#if defined(USE_API)
+#if defined(USE_API_CUSTOM_SERVICES) or defined(USE_API_SERVICES)
+  register_service(&DSCkeybushome::set_alarm_state, "set_alarm_state", {"state", "code", "partition"});
+  register_service(&DSCkeybushome::alarm_disarm, "alarm_disarm", {"code"});
+#if defined(USE_TIME)
+  register_service(&DSCkeybushome::set_panel_time, "set_panel_time", {});
+#endif
+  register_service(&DSCkeybushome::set_panel_time_manual, "set_panel_time_manual",
+                   {"year", "month", "day", "hour", "minute"});
+  register_service(&DSCkeybushome::alarm_arm_home, "alarm_arm_home");
+  register_service(&DSCkeybushome::alarm_arm_night, "alarm_arm_night", {"code"});
+  register_service(&DSCkeybushome::alarm_arm_away, "alarm_arm_away");
+  register_service(&DSCkeybushome::alarm_trigger_panic, "alarm_trigger_panic");
+  register_service(&DSCkeybushome::alarm_trigger_fire, "alarm_trigger_fire");
+  register_service(&DSCkeybushome::alarm_keypress, "alarm_keypress", {"keys"});
+  register_service(&DSCkeybushome::alarm_keypress_partition, "alarm_keypress_partition", {"keys", "partition"});
+  register_service(&DSCkeybushome::set_zone_fault, "set_zone_fault", {"zone", "fault"});
+#else
+#error "Missing 'custom_services: true' line in the api: section"
+#endif
+#endif // USE_API
+
+  publishSystemStatus(FC(STATUS_OFFLINE));
+  forceDisconnect = false;
+
+#ifdef MODULESUPERVISION
+  dsc.enableModuleSupervision = true;
+#endif
+#if not defined(DISABLE_EXPANDER)
+  dsc.addModule(expanderAddr1);
+  dsc.addModule(expanderAddr2);
+#endif
+  dsc.maxZones = maxZones;
+  dsc.resetStatus();
+  dsc.processModuleData = true;
+
+  // Give every sensor a first value. The Keybus itself is started later, see startKeybus().
+  for (int p = 0; p < dscPartitions; p++)
+  {
+    partitionStatus[p] = {};
+    publishBeeps("0", p + 1);
+    publishPartitionMsg("No messages", p + 1);
+    publishPartitionStatus("No messages", p + 1);
+    publishLine1(FC("ESP Module Start"), p + 1);
+    publishLine2(" ", p + 1);
+    publishUserArmingDisarming(" ", p + 1);
+    publishZoneAlarm(" ", p + 1);
+  }
+  for (byte &group : programZones)
+    group = 0;
+
+  system1 = 0;
+  system0 = 0;
+  publishTroubleMsgStatus("No messages");
+  publishEventInfo(FC("ESP module start"));
+  publishZoneMsgStatus("No messages");
+}
+
+// Starts the Keybus interrupts. Called from the main loop once the network is up.
+void DSCkeybushome::startKeybus()
+{
+#ifdef USE_ESP_IDF
+  // The interrupts run on the core that sets them up, so do that from a task on the second core if there is one.
+  esp_chip_info_t info;
+  esp_chip_info(&info);
+  ESP_LOGE(TAG, "Cores: %d", info.cores);
+  ESP_LOGE(TAG, "Running on core %d", xPortGetCoreID());
+  uint8_t core = info.cores > 1 ? 1 : 0;
+  TaskHandle_t setupHandle;
+  xTaskCreatePinnedToCore(this->setupTask, // function
+                          "setupTask",     // name
+                          3000,            // stack size
+                          (void *)this,    // argument
+                          10,              // priority
+                          &setupHandle,    // handle
+                          core);           // core to run on
+#else
+  dsc.begin(dscClockPin, dscReadPin, dscWritePin, invertWrite);
+#endif
+}
+
+#ifdef USE_ESP_IDF
+// Starts the Keybus interrupts on the core this task is pinned to, then stays idle.
+void DSCkeybushome::setupTask(void *args)
+{
+  DSCkeybushome *_this = (DSCkeybushome *)args;
+  dsc.begin(_this->dscClockPin, _this->dscReadPin, _this->dscWritePin, _this->invertWrite);
+  for (;;)
+    vTaskDelay(1000 / portTICK_PERIOD_MS);
+}
+#endif
+
+// ---------------------------------------------------------------------------------------------------
+// 6. Commands from the user (services, MQTT, key presses)
+// ---------------------------------------------------------------------------------------------------
+
+// Sets the panel clock from the ESPHome time source.
+void DSCkeybushome::set_panel_time()
+{
+#if defined(USE_TIME)
+  ESPTime rtc = now();
+  if (!rtc.is_valid())
+    return;
+  ESP_LOGI(TAG, "Setting panel time...");
+  dsc.setDateTime(rtc.year, rtc.month, rtc.day_of_month, rtc.hour, rtc.minute);
+#endif
+}
+
+void DSCkeybushome::set_panel_time_manual(int32_t year, int32_t month, int32_t day, int32_t hour, int32_t minute)
+{
+  ESP_LOGI(TAG, "Setting panel time - manual...");
+  dsc.setDateTime(year, month, day, hour, minute);
+}
+
+// Opens or closes a zone of the emulated zone expander.
+void DSCkeybushome::set_zone_fault(int32_t zone, bool fault)
+{
+#if not defined(DISABLE_EXPANDER)
+  ESP_LOGI(TAG, "Setting Zone Fault: %ld,%d", (long)zone, fault);
+  dsc.setZoneFault(zone, fault);
+#endif
+}
+
+void DSCkeybushome::alarm_disarm(std::string code) { set_alarm_state("D", code, defaultPartition); }
+void DSCkeybushome::alarm_arm_home() { set_alarm_state("S", "", defaultPartition); }
+void DSCkeybushome::alarm_arm_night(std::string code) { set_alarm_state("N", code, defaultPartition); }
+void DSCkeybushome::alarm_arm_away() { set_alarm_state("W", "", defaultPartition); }
+void DSCkeybushome::alarm_trigger_fire() { set_alarm_state("F", "", defaultPartition); }
+void DSCkeybushome::alarm_trigger_panic() { set_alarm_state("P", "", defaultPartition); }
+
+// Tells if a partition (1-based) exists, and logs it if not. Partitions in service calls and MQTT messages can be
+// any number, and they are used as an array index.
+bool DSCkeybushome::isValidPartition(int32_t partition)
+{
+  if (partition >= 1 && partition <= dscPartitions)
+    return true;
+  ESP_LOGI(TAG, "Ignoring command for invalid partition %ld", (long)partition);
+  return false;
+}
+
+// Arms, disarms or triggers a partition. partition 0 is the default partition.
+//   S = arm stay, A or W = arm away, N = arm night, D = disarm (needs code), F = fire, P = panic
+// Arming night needs accessCode to be configured. The code argument is only used to disarm.
+// An invalid partition is logged and ignored.
+void DSCkeybushome::set_alarm_state(std::string state, std::string code, int32_t partition)
+{
+  if (!partition)
+    partition = defaultPartition;
+
+  ESP_LOGI(TAG, "Setting Alarm state: %s to partition %ld", state.c_str(), (long)partition);
+  if (!isValidPartition(partition))
+    return;
+
+  partitionType &ps = partitionStatus[partition - 1];
+  if (ps.locked)
+    return;
+
+  const bool canArm = !dsc.armed[partition - 1] && !dsc.exitDelay[partition - 1];
+
+  if (state == "S" && canArm)
+  {
+    if (debug > 1)
+      ESP_LOGI(TAG, "Arming stay");
+    dsc.write('s', partition);
+  }
+  else if ((state == "A" || state == "W") && canArm)
+  {
+    if (debug > 1)
+      ESP_LOGI(TAG, "Arming away");
+    dsc.write('w', partition);
+  }
+  else if (state == "N" && canArm)
+  {
+    if (debug > 1)
+      ESP_LOGI(TAG, "Arming night");
+    dsc.write('n', partition);
+  }
+  else if (state == "F")
+  {
+    dsc.write('f', partition);
+  }
+  else if (state == "P")
+  {
+    dsc.write('p', partition);
+  }
+  else if (state == "D" && !canArm)
+  {
+    if (isAccessCode(code))
+    {
+      if (debug > 1)
+        ESP_LOGI(TAG, "Disarming ... ");
+      dsc.write(code.c_str(), partition);
+    }
+    else
+      ESP_LOGE(TAG, "Not disarming: the access code must have 4 or 6 digits");
+  }
+  ps.keyPressTime = millis();
+}
+
+void DSCkeybushome::alarm_keypress(std::string keystring) { alarm_keypress_partition(keystring, defaultPartition); }
+
+// Sends keys to a partition. partition 0 is the default partition. A single key also drives the emulated
+// menus, a longer string is sent to the panel as it is. "R" refreshes all sensors instead.
+// An invalid partition is logged and ignored.
+void DSCkeybushome::alarm_keypress_partition(std::string keystring, int32_t partition)
+{
+  if (!partition)
+    partition = defaultPartition;
+  if (keystring == "R")
+  {
+    forceRefresh = true;
+    return;
+  }
+  if (!isValidPartition(partition))
+    return;
+
+  partitionType &ps = partitionStatus[partition - 1];
+  // The keys can hold an access code, so they are only logged at the highest debug level.
+  if (debug > 3)
+    ESP_LOGI(TAG, "Writing keys: %s to partition %ld, partition disabled: %d , partition locked: %d", keystring.c_str(),
+             (long)partition, dsc.disabled[partition - 1], ps.locked);
+  else if (debug > 0)
+    ESP_LOGI(TAG, "Writing keys to partition %ld, partition disabled: %d , partition locked: %d", (long)partition,
+             dsc.disabled[partition - 1], ps.locked);
+
+  ps.keyPressTime = millis();
+  if (keystring.length() == 1)
+  {
+    processMenu(keystring[0], partition);
+  }
+  else
+  {
+    if (!ps.locked)
+      dsc.write(keystring.c_str(), partition);
+    setStatus(partition - 1, true);
+  }
+}
+
+#if defined(ESPHOME_MQTT)
+void DSCkeybushome::on_json_message_callback(const std::string &topic, JsonObject payload)
+{
+  alarmPanelPtr->on_json_message(topic, payload);
+}
+
+// Handles a message on <prefix>/alarm/set. It holds one of these, with an optional "partition":
+//   {"state": "...", "code": "..."}, {"keys": "..."} or {"zone": 5, "fault": true}
+// "fault" can also be the text "ON" or "OFF".
+void DSCkeybushome::on_json_message(const std::string &topic, JsonObject payload)
+{
+  if (topic.find(setalarmcommandtopic) == std::string::npos)
+    return;
+
+  int partition = 0;
+  if (payload["partition"].is<int>())
+    partition = payload["partition"];
+
+  if (payload["state"].is<std::string>())
+  {
+    const char *code = "";
+    if (payload["code"].is<std::string>())
+      code = payload["code"];
+    std::string state = payload["state"];
+    set_alarm_state(state, code, partition);
+  }
+  else if (payload["keys"].is<std::string>())
+  {
+    std::string keys = payload["keys"];
+    alarm_keypress_partition(keys, partition);
+  }
+  else if (payload["zone"].is<int>())
+  {
+    const int zone = payload["zone"];
+    if (payload["fault"].is<bool>())
+    {
+      const bool fault = payload["fault"];
+      set_zone_fault(zone, fault);
+    }
+    else if (payload["fault"].is<std::string>())
+    {
+      std::string fault = payload["fault"];
+      toLower(&fault);
+      if (fault == "on" || fault == "true" || fault == "1")
+        set_zone_fault(zone, true);
+      else if (fault == "off" || fault == "false" || fault == "0")
+        set_zone_fault(zone, false);
+    }
+  }
+}
+#endif
+
+bool DSCkeybushome::isInt(std::string s, int base)
+{
+  if (s.empty() || std::isspace(s[0]))
+    return false;
+  char *end;
+  strtol(s.c_str(), &end, base);
+  return *end == 0;
+}
+
+long int DSCkeybushome::toInt(std::string s, int base)
+{
+  if (s.empty() || std::isspace(s[0]))
+    return 0;
+  return strtol(s.c_str(), nullptr, base);
+}
+
+// ---------------------------------------------------------------------------------------------------
+// 7. Keypad menus: handling of key presses
+//
+// The panel only sends status codes. The menu texts and the selected item are kept here, in
+// partitionStatus[].currentSelection, and '*' sends the number of the selected item to the panel.
+// ---------------------------------------------------------------------------------------------------
+
+// Handles one key press on a partition (1-based, 0 is the default partition).
+void DSCkeybushome::processMenu(byte key, byte partition)
+{
+  if (partition < 1)
+    partition = defaultPartition;
+
+  partitionType &ps = partitionStatus[partition - 1];
+  byte &selection = ps.currentSelection;
+  const byte status = dsc.status[partition - 1];
+
+  if (ps.locked) // another keypad is using the menus
+  {
+    publishLine1(FC("System"), partition);
+    publishLine2(FC("not available"), partition);
+    return;
+  }
+
+  if (ps.digits > 0)
+  {
+    enterProgramData(key, partition);
+    return;
+  }
+
+  if (key == '#') // leave the menus
+  {
+    selection = SELECTION_NONE;
+    ps.selectedZone = 0;
+    ps.eventViewer = false;
+    activePartition = defaultPartition;
+    ps.responseStatus = RESPONSE_SKIP_NEXT;
+    dsc.write(key, partition);
+    return;
+  }
+
+  if (status < KP_FIRST_ARMED)
+  {
+    if (key == '<' || key == '>')
+    {
+      if (dsc.keybusVersion1)
+        return; // older versions don't support top level navigation
+      if (key == '<')
+        getPreviousMainOption(partition);
+      else
+        getNextMainOption(partition);
+    }
+    dsc.write(key, partition);
+    setStatus(partition - 1, true);
+    return;
+  }
+
+  switch (status)
+  {
+  case KP_MAIN_MENU:
+    if (key == '<' || key == '>')
+    {
+      selection = key == '<' ? previousItem(selection, mmsize) : nextItem(selection, mmsize);
+      if (selection == 8) // skip the empty item
+        selection += key == '<' ? -1 : 1;
+      publishLine2(FC(mainMenu[selection]), partition);
+    }
+    else if (key == '*' && selection > 0)
+    {
+      dsc.write(key, partition);
+      const byte item = selection % (mmsize - 1); // the last item is number 0
+      selection = 0;
+      writeNumber("%d", item, partition);
+    }
+    else
+    {
+      dsc.write(key, partition);
+      selection = 0;
+    }
+    return;
+
+  case KP_TROUBLE_MENU: processOptionMenu(key, partition, troubleMenu, tmsize); return;
+
+  case KP_SERVICE_MENU: processOptionMenu(key, partition, serviceMenu, smsize); return;
+
+  case KP_USER_MENU:
+    if (ps.eventViewer)
+      break; // the panel handles the keys while it shows events
+    if (key == '<' || key == '>')
+    {
+      selection = key == '<' ? previousItem(selection, umsize) : nextItem(selection, umsize);
+      publishLine2(FC(userMenu[selection]), partition);
+    }
+    else if (key == '*' && selection == EVENT_VIEWER_ITEM)
+    {
+      ps.eventViewer = true;
+      activePartition = partition;
+      dsc.write('b', partition);
+    }
+    else if (key == '*' && selection > 0)
+    {
+      const byte item = selection % (umsize - 1);
+      selection = 0;
+      writeNumber("%d", item, partition);
+    }
+    else
+    {
+      dsc.write(key, partition);
+      selection = 0;
+    }
+    return;
+
+  case KP_ALARM_MEMORY:
+  case KP_LOW_BATTERY_ZONES:
+  case KP_FAULTED_ZONES:
+    if (key == '>')
+      selection = getNextOption(selection);
+    else if (key == '<')
+      selection = getPreviousOption(selection);
+    else
+      selection = 0;
+    dsc.write(key, partition);
+    setStatus(partition - 1, true);
+    return;
+
+  case KP_ACCESS_CODE_MENU:
+    if (key == '*')
+    {
+      writeNumber("%02d", selection, partition);
+    }
+    else
+    {
+      if (key == '>')
+        selection = getNextUserCode(selection);
+      else if (key == '<')
+        selection = getPreviousUserCode(selection);
+      else
+        selection = 0;
+      dsc.write(key, partition);
+    }
+    setStatus(partition - 1, true);
+    return;
+
+  case KP_ALARM:
+    if (key == '>')
+      selection = getNextAlarmedZone(selection, partition);
+    else if (key == '<')
+      selection = getPreviousAlarmedZone(selection, partition);
+    else
+      selection = 0;
+    dsc.write(key, partition);
+    setStatus(partition - 1, true);
+    return;
+
+  case KP_BYPASS_MENU:
+    if (key == '*')
+    {
+      writeNumber("%02d", selection, partition);
+    }
+    else
+    {
+      if (key == '>')
+        selection = getNextEnabledZone(selection, partition);
+      else if (key == '<')
+        selection = getPreviousEnabledZone(selection, partition);
+      else
+        selection = 0;
+      dsc.write(key, partition);
+    }
+    setStatus(partition - 1, true);
+    return;
+
+  case KP_OUTPUT_MENU:
+    if (key == '<' || key == '>')
+    {
+      selection = key == '<' ? previousItem(selection, omsize) : nextItem(selection, omsize);
+      publishLine2(FC(outputMenu[selection]), partition);
+      dsc.write(key, partition);
+    }
+    else if (key == '*' && selection > 0)
+    {
+      const byte item = selection;
+      selection = 0;
+      writeNumber("%d", item, partition);
+    }
+    else
+    {
+      selection = 0;
+      dsc.write(key, partition);
+    }
+    setStatus(partition - 1, true);
+    return;
+  }
+
+  // No menu of ours: pass the key on
+  dsc.write(key, partition);
+  setStatus(partition - 1, false);
+}
+
+// Handles a key in the trouble and service menus, where the panel tells which items apply.
+void DSCkeybushome::processOptionMenu(byte key, byte partition, const char *const *items, byte count)
+{
+  byte &selection = partitionStatus[partition - 1].currentSelection;
+
+  if (key == '*' && selection > 0)
+  {
+    const byte item = selection;
+    selection = 0;
+    writeNumber("%d", item, partition);
+  }
+  else if (key == '<' || key == '>')
+  {
+    selection = key == '<' ? getPreviousOption(selection) : getNextOption(selection);
+    if (selection < count)
+      publishLine2(FC(items[selection]), partition);
+  }
+  else
+  {
+    selection = 0;
+    dsc.write(key, partition);
+  }
+}
+
+// Handles a key while a multi digit field is shown. The digits are edited in dsc.pgmBuffer and sent when
+// the field is complete:
+//   0-9    enter a digit and move on
+//   < >    move between the digits
+//   *      in hex fields: switch between entry of 0-9 and of A-F, where 1-6 stand for A-F
+//   #      send a hex field, or leave the field
+void DSCkeybushome::enterProgramData(byte key, byte partition)
+{
+  partitionType &ps = partitionStatus[partition - 1];
+  const char *tpl = dataEntryTemplate(dsc.status[partition - 1]);
+
+  if (key == '#')
+  {
+    ps.newData = false;
+    if (ps.hex && ps.digits > 2)
+      dsc.setLCDSend(partition, (ps.digits > 8));
+    else
+      dsc.write(key, partition);
+    return;
+  }
+
+  if (key == '>')
+  {
+    getNextIdx(tpl, partition);
+    if (ps.editIdx == 0 && (!ps.hex || ps.digits < 3)) // moved past the last digit
+    {
+      dsc.setLCDSend(partition);
+      ps.newData = false;
+      return;
+    }
+  }
+  else if (key == '<')
+  {
+    getPrevIdx(tpl, partition);
+  }
+  else if (key == '*')
+  {
+    if (!ps.hex)
+    {
+      dsc.write(key, partition);
+      return;
+    }
+    ps.hexMode = !ps.hexMode;
+  }
+  else
+  {
+    if (ps.decimalInput)
+    {
+      int num = 0;
+      decimalInputBuffer[ps.editIdx] = key;
+      sscanf(decimalInputBuffer, "%d", &num);
+      dsc.pgmBuffer.data[0] = num;
+    }
+    else
+    {
+      char digit = key - '0';
+      if (ps.hexMode) // 1-6 stand for A-F
+      {
+        if (digit < 1 || digit > 6)
+          return;
+        digit += 9;
+      }
+
+      auto &data = dsc.pgmBuffer.data[dataEntryByte(ps.editIdx)];
+      if (ps.editIdx % 2)
+        data = (data & 0xF0) | digit;
+      else
+        data = (data & 0x0F) | (digit << 4);
+    }
+
+    getNextIdx(tpl, partition);
+    if (ps.editIdx == 0 && ps.digits < 32) // that was the last digit
+    {
+      dsc.setLCDSend(partition);
+      ps.newData = false;
+      return;
+    }
+  }
+
+  dsc.write("$", partition); // place holder character
+  setStatus(partition - 1, true);
+}
+
+// Moves to the previous digit of a data entry field, skipping the gaps in the template.
+void DSCkeybushome::getPrevIdx(const char *tpl, byte partition)
+{
+  partitionType &ps = partitionStatus[partition - 1];
+  int count = 0;
+  do
+  {
+    ps.editIdx = ps.editIdx > 0 ? ps.editIdx - 1 : ps.digits - 1;
+    count++;
+  } while (tpl[ps.editIdx] != 'X' && count <= ps.digits);
+}
+
+// Moves to the next digit of a data entry field, skipping the gaps in the template.
+void DSCkeybushome::getNextIdx(const char *tpl, byte partition)
+{
+  partitionType &ps = partitionStatus[partition - 1];
+  int count = 0;
+  do
+  {
+    ps.editIdx = ps.editIdx + 1 < ps.digits ? ps.editIdx + 1 : 0;
+    count++;
+  } while (tpl[ps.editIdx] != 'X' && count <= ps.digits);
+}
+
+// Sends a number as key presses.
+void DSCkeybushome::writeNumber(const char *format, byte number, byte partition)
+{
+  char keys[5];
+  snprintf(keys, sizeof(keys), format, number);
+  dsc.write(keys, partition);
+}
+
+// ---------------------------------------------------------------------------------------------------
+// 8. Keypad menus: finding the next/previous item
+//
+// Zones and options are 1-based here, 0 means "none" or "start from the beginning".
+// ---------------------------------------------------------------------------------------------------
+
+// The options are the bits the panel set in its last menu response (programZones). They stand for zones,
+// troubles or access codes, depending on the menu.
+
+// Tells if an access code is programmed, while the access code menu is shown.
+bool DSCkeybushome::checkUserCode(byte code)
+{
+  for (byte group = 0; group < dscZones; group++)
+  {
+    for (byte bit = 0; bit < 8; bit++)
+    {
+      if (bitRead(programZones[group], bit) && bit + 1 + (group * 8) == code)
+        return true;
+    }
+  }
+  return false;
+}
+
+// Returns the options that are set as text.
+std::string DSCkeybushome::getOptionsString()
+{
+  std::string options = " ";
+  for (byte group = 0; group < dscZones; group++)
+  {
+    for (byte bit = 0; bit < 8; bit++)
+    {
+      if (bitRead(programZones[group], bit))
+        options.append(std::to_string(bit + 1 + (group * 8)));
+    }
+  }
+  return options;
+}
+
+// Next option after start, wrapping around at the end. 0 if there are none.
+byte DSCkeybushome::getNextOption(byte start)
+{
+  const byte after = start >= maxZones ? 0 : start;
+  for (byte group = 0; group < dscZones; group++)
+  {
+    for (byte bit = 0; bit < 8; bit++)
+    {
+      const byte option = bit + 1 + (group * 8);
+      if (bitRead(programZones[group], bit) && option > after)
+        return option;
+    }
+  }
+  return start > 0 ? getNextOption(0) : 0;
+}
+
+// Previous option before start, wrapping around at the beginning. 0 if there are none.
+byte DSCkeybushome::getPreviousOption(byte start)
+{
+  const int before = start > 0 ? start : maxZones + 1;
+  for (int group = dscZones - 1; group >= 0; group--)
+  {
+    for (int bit = 7; bit >= 0; bit--)
+    {
+      const byte option = bit + 1 + (group * 8);
+      if (bitRead(programZones[group], bit) && option < before)
+        return option;
+    }
+  }
+  return start > 0 ? getPreviousOption(0) : 0;
+}
+
+byte DSCkeybushome::getNextUserCode(byte start) { return start < MAX_USER_CODE ? start + 1 : 1; }
+
+byte DSCkeybushome::getPreviousUserCode(byte start) { return start > 1 ? start - 1 : MAX_USER_CODE; }
+
+// Next zone after start that matches, without wrapping around: 0 if there is none.
+template <typename Match> byte DSCkeybushome::findNextZone(byte start, Match match)
+{
+  if (start >= maxZones)
+    start = 0;
+  for (int zone = start; zone < maxZones; zone++)
+  {
+    if (match(*getZone(zone)))
+      return zone + 1;
+  }
+  return 0;
+}
+
+// Previous zone before start that matches, without wrapping around: 0 if there is none.
+// Use maxZones + 1 to start with the last zone.
+template <typename Match> byte DSCkeybushome::findPreviousZone(int start, Match match)
+{
+  for (int zone = start - 2; zone >= 0; zone--)
+  {
+    if (match(*getZone(zone)))
+      return zone + 1;
+  }
+  return 0;
+}
+
+byte DSCkeybushome::getNextOpenZone(byte start, byte partition)
+{
+  return findNextZone(start,
+                      [partition](const sensorObjType &z) { return z.enabled && z.partition == partition && z.open; });
+}
+
+byte DSCkeybushome::getPreviousOpenZone(byte start, byte partition)
+{
+  const int before = start == 0 || start > maxZones ? maxZones + 1 : start;
+  return findPreviousZone(before, [partition](const sensorObjType &z)
+                          { return z.enabled && z.partition == partition && z.open; });
+}
+
+byte DSCkeybushome::getNextEnabledZone(byte start, byte partition)
+{
+  return findNextZone(start, [partition](const sensorObjType &z) { return z.partition == partition && z.enabled; });
+}
+
+// Wraps around at the first zone.
+byte DSCkeybushome::getPreviousEnabledZone(byte start, byte partition)
+{
+  auto match = [partition](const sensorObjType &z) { return z.partition == partition && z.enabled; };
+  const int before = start < 2 || start > maxZones ? maxZones + 1 : start;
+  const byte zone = findPreviousZone(before, match);
+  return zone ? zone : findPreviousZone(maxZones + 1, match);
+}
+
+byte DSCkeybushome::getNextAlarmedZone(byte start, byte partition)
+{
+  return findNextZone(start, [partition](const sensorObjType &z) { return z.partition == partition && z.alarm; });
+}
+
+// Wraps around at the first zone.
+byte DSCkeybushome::getPreviousAlarmedZone(byte start, byte partition)
+{
+  auto match = [partition](const sensorObjType &z) { return z.partition == partition && z.alarm; };
+  const int before = start < 2 || start > maxZones ? maxZones + 1 : start;
+  const byte zone = findPreviousZone(before, match);
+  return zone ? zone : findPreviousZone(maxZones + 1, match);
+}
+
+// Status menu, '>' key. Moves to the next page that has something to show:
+// ready -> troubles -> bypassed zones -> alarms -> open zones (one at a time) -> ready
+void DSCkeybushome::getNextMainOption(byte partition)
+{
+  partitionType &ps = partitionStatus[partition - 1];
+
+  if (ps.currentSelection > PAGE_OPEN_ZONES)
+  {
+    ps.currentSelection = 0;
+    return;
+  }
+  if (ps.currentSelection == PAGE_OPEN_ZONES)
+  {
+    ps.selectedZone = getNextOpenZone(ps.selectedZone, partition);
+    if (ps.selectedZone)
+      return;
+  }
+
+  const byte lights = dsc.lights[partition - 1];
+  byte page = 0;
+  if (ps.currentSelection < PAGE_TROUBLE && (lights & LIGHT_TROUBLE))
+    page = PAGE_TROUBLE;
+  else if (ps.currentSelection < PAGE_BYPASS && (lights & LIGHT_BYPASS))
+    page = PAGE_BYPASS;
+  else if (ps.currentSelection < PAGE_ALARMS && getNextAlarmedZone(0, partition))
+    page = PAGE_ALARMS;
+  else if (ps.currentSelection < PAGE_OPEN_ZONES)
+    page = PAGE_OPEN_ZONES;
+
+  ps.currentSelection = page;
+  ps.selectedZone = 0;
+}
+
+// Status menu, '<' key. Goes through the same pages as getNextMainOption() the other way around.
+void DSCkeybushome::getPreviousMainOption(byte partition)
+{
+  partitionType &ps = partitionStatus[partition - 1];
+
+  if (ps.currentSelection > PAGE_OPEN_ZONES)
+  {
+    ps.currentSelection = 0;
+    ps.selectedZone = 0;
+    return;
+  }
+  if (ps.currentSelection == PAGE_OPEN_ZONES)
+  {
+    ps.selectedZone = getPreviousOpenZone(ps.selectedZone, partition);
+    if (ps.selectedZone)
+      return;
+  }
+
+  const byte lights = dsc.lights[partition - 1];
+  byte page = 0;
+  if (ps.currentSelection < PAGE_TROUBLE) // from the ready page: wrap around to the last page
+    page = PAGE_OPEN_ZONES;
+  else if (ps.currentSelection > PAGE_ALARMS && getNextAlarmedZone(0, partition))
+    page = PAGE_ALARMS;
+  else if (ps.currentSelection > PAGE_BYPASS && (lights & LIGHT_BYPASS))
+    page = PAGE_BYPASS;
+  else if (ps.currentSelection > PAGE_TROUBLE && (lights & LIGHT_TROUBLE))
+    page = PAGE_TROUBLE;
+
+  ps.currentSelection = page;
+  ps.selectedZone = 0;
+}
+
+// ---------------------------------------------------------------------------------------------------
+// 9. Main loop
+// ---------------------------------------------------------------------------------------------------
+
+void DSCkeybushome::update()
+{
+  if (forceDisconnect)
+    return;
+
+#if defined(ESPHOME_MQTT)
+  static bool firstrunmqtt = true;
+  if (firstrunmqtt && mqtt::global_mqtt_client->is_connected())
+  {
+    mqtt::global_mqtt_client->publish(
+        topic, "{\"name\":\"command\", \"cmd_t\":\"" + topic_prefix + setalarmcommandtopic + "\"}", 0, 1);
+    firstrunmqtt = false;
+  }
+#endif
+
+  if (dsc.firstrun && network::is_connected()) // wait until the network is up before starting the interrupts
+    startKeybus();
+
+  resetBeepsAfterTimeout();
+  refreshPeriodically();
+
+  if (dsc.loop() || forceRefresh) // a valid Keybus command has been read, or everything has to be published
+  {
+    if (!processPanelCommand())
+      return;
+    forceRefresh = false;
+  }
+
+  if (!forceDisconnect && dsc.handleModule() && dsc.moduleCmd)
+    processModuleCommand();
+}
+
+void DSCkeybushome::resetBeepsAfterTimeout()
+{
+  if ((beeps == 0 && !buzzerActive) || millis() - beepTime <= BEEP_TIMEOUT)
+    return;
+  beeps = 0;
+  buzzerActive = false;
+  for (byte partition = 1; partition <= dscPartitions; partition++)
+    publishBeeps("0", partition);
+  beepTime = millis();
+}
+
+// Republishes everything, and fetches the troubles, each time refreshTimeSetting has passed.
+void DSCkeybushome::refreshPeriodically()
+{
+  static unsigned long refreshTime;
+  if (!dsc.running || refreshTimeSetting == 0 || millis() - refreshTime <= refreshTimeSetting)
+    return;
+
+  refreshTime = millis();
+  forceRefresh = true;
+  if (dsc.trouble && !dsc.alarm[defaultPartition - 1] && canFetchTroubles())
+  {
+    ESP_LOGD(TAG, "Periodic trouble flag fetch...");
+    fetchTroubles("*2##");
+  }
+}
+
+// Fetching troubles types keys on the default partition, so it must be idle.
+bool DSCkeybushome::canFetchTroubles()
+{
+  const byte p = defaultPartition - 1;
+  return troubleFetch && !dsc.disabled[p] && !dsc.armed[p] && !partitionStatus[p].locked &&
+         !partitionStatus[p].inprogram;
+}
+
+// Opens the trouble menus on the default partition. The panel's responses are picked up by processStatus().
+void DSCkeybushome::fetchTroubles(const char *keys)
+{
+  partitionStatus[defaultPartition - 1].keyPressTime = millis();
+  dsc.write(keys, defaultPartition);
+}
+
+// Processes the panel command that was just read and publishes what changed, or everything if forceRefresh is
+// set. Returns false if there is no valid data yet: forceRefresh then stays set.
+bool DSCkeybushome::processPanelCommand()
+{
+  if (dsc.bufferOverflow)
+  {
+    ESP_LOGE(TAG, "Keybus buffer overflow");
+    dsc.bufferOverflow = false;
+  }
+
+  if (!publishConnectionStatus())
+    return false;
+  if (!dsc.panelData[0])
+    return false; // not valid data
+
+  refreshAfterStart();
+  yieldToSystem();
+  logPanelCommand();
+
+  processStatus();
+  resetMenusAfterTimeout();
+
+  if (!forceDisconnect && (dsc.statusChanged || forceRefresh) && dsc.panelData[0])
+  {
+    dsc.statusChanged = false;
+    publishPowerAndTrouble();
+    for (byte partition = 0; partition < dscPartitions; partition++)
+      publishPartition(partition);
+    publishOpenZones();
+    publishZoneSummary();
+    publishTroubleSummary();
+  }
+  return true;
+}
+
+// Publishes if the panel is connected. Returns false when the connection has just timed out.
+bool DSCkeybushome::publishConnectionStatus()
+{
+  static unsigned long errorTime = millis();
+
+  if (!dsc.keybusChanged && !forceRefresh)
+    return true;
+  dsc.keybusChanged = false;
+
+  if (dsc.keybusConnected)
+  {
+    ESP_LOGD(TAG, "Panel keybus connected...");
+    publishSystemStatus(FC(STATUS_ONLINE));
+    errorTime = millis();
+  }
+  else if (millis() - errorTime > CONNECT_TIMEOUT)
+  {
+    errorTime = millis();
+    ESP_LOGE(TAG, "Panel keybus connect timeout! Is the panel connected?");
+    publishSystemStatus(FC(STATUS_OFFLINE));
+    return false;
+  }
+  return true;
+}
+
+// Some time after the first data: publishes everything once, and later fetches the troubles once.
+void DSCkeybushome::refreshAfterStart()
+{
+  static uint8_t step = 1;
+  static unsigned long startWait = millis();
+
+  if (step == 1 && millis() - startWait > FIRST_REFRESH_DELAY)
+  {
+    forceRefresh = true;
+    step++;
+  }
+  else if (step == 2 && millis() - startWait > FIRST_TROUBLE_FETCH_DELAY && zonesEnabled && canFetchTroubles())
+  {
+    fetchTroubles(fetchCmd);
+    step++;
+  }
+}
+
+// Returns to the default status page some time after the last key press.
+void DSCkeybushome::resetMenusAfterTimeout()
+{
+  for (byte partition = 0; partition < dscPartitions; partition++)
+  {
+    partitionType &ps = partitionStatus[partition];
+    if (millis() - ps.keyPressTime > MENU_TIMEOUT && dsc.status[partition] < KP_FIRST_ARMED &&
+        ps.currentSelection != PAGE_READY)
+    {
+      ps.currentSelection = PAGE_READY;
+      ps.selectedZone = 0;
+      ps.keyPressTime = millis();
+      setStatus(partition, true);
+    }
+  }
+}
+
+void DSCkeybushome::publishPowerAndTrouble()
+{
+  if (dsc.powerChanged || forceRefresh)
+  {
+    dsc.powerChanged = false;
+    publishPanelStatus(FC(ACSTATUS), !dsc.powerTrouble, 0);
+  }
+
+  if (dsc.batteryChanged || forceRefresh)
+  {
+    dsc.batteryChanged = false;
+    publishPanelStatus(FC(BATSTATUS), dsc.batteryTrouble, 0);
+  }
+
+  if (dsc.troubleChanged || forceRefresh)
+  {
+    dsc.troubleChanged = false;
+    publishPanelStatus(FC(TRSTATUS), dsc.trouble, 0);
+
+    if (!forceRefresh && !dsc.alarm[defaultPartition - 1] && canFetchTroubles() &&
+        millis() - lastTroubleLightTime > TROUBLE_FETCH_INTERVAL)
+    {
+      ESP_LOGD(TAG, "Fetching troubles..");
+      fetchTroubles(fetchCmd);
+      lastTroubleLightTime = millis();
+    }
+  }
+}
+
+// Publishes the state of one partition (0-based).
+void DSCkeybushome::publishPartition(byte partition)
+{
+  const byte number = partition + 1;
+  const byte status = dsc.status[partition];
+
+  if (lastStatus[partition] != status)
+  {
+    lastStatus[partition] = status;
+    char msg[50];
+    sprintf(msg, "%02x %s", status, FC(statusText(status)));
+    publishPartitionMsg(msg, number);
+  }
+  setStatus(partition, forceRefresh || status == KP_ZONE_OPTIONS || status == KP_BYPASS_MENU);
+
+  // Trouble light of this partition. publishPowerAndTrouble() publishes the one of the whole system.
+  publishPanelStatus(FC(TRSTATUS), dsc.lights[partition] & LIGHT_TROUBLE, number);
+
+  if (dsc.alarmChanged[partition] || forceRefresh)
+  {
+    dsc.alarmChanged[partition] = false;
+    if (dsc.alarm[partition]) // while triggered, changes of ready and armed don't matter
+    {
+      dsc.readyChanged[partition] = false;
+      dsc.armedChanged[partition] = false;
+    }
+  }
+
+  if (dsc.armedChanged[partition] || forceRefresh)
+  {
+    dsc.armedChanged[partition] = false;
+    if (dsc.armed[partition] && !dsc.alarm[partition])
+    {
+      clearZoneAlarms(number);
+      publishPanelStatus(FC(ARMSTATUS), true, number);
+    }
+    else if (!dsc.exitDelay[partition] && !dsc.alarm[partition])
+    {
+      if (!forceRefresh)
+        clearZoneBypass(number);
+      publishPanelStatus(FC(ARMSTATUS), false, number);
+    }
+  }
+
+  // A refresh must not clear the zones in alarm while the alarm is still on
+  if (dsc.exitDelayChanged[partition] || (forceRefresh && !dsc.alarm[partition]))
+  {
+    clearZoneAlarms(number);
+    dsc.exitDelayChanged[partition] = false;
+  }
+
+  if (dsc.readyChanged[partition] || forceRefresh)
+  {
+    dsc.readyChanged[partition] = false;
+    publishPanelStatus(FC(RDYSTATUS), dsc.ready[partition], number);
+  }
+
+  if (dsc.fireChanged[partition] || forceRefresh)
+  {
+    dsc.fireChanged[partition] = false;
+    publishFireStatus(dsc.fire[partition], number);
+  }
+
+  if (forceRefresh)
+    publishPanelStatus(FC(CHIMESTATUS), partitionStatus[partition].chime, number);
+
+  std::string state;
+  publishPartitionStatus(getPartitionStatus(partition, state), number);
+}
+
+// Publishes the open/closed state of each zone. The library has one bit per zone, starting at bit 0 of byte 0.
+void DSCkeybushome::publishOpenZones()
+{
+  if (!dsc.openZonesStatusChanged && !forceRefresh)
+    return;
+
+  for (byte group = 0; group < dscZones; group++)
+  {
+    for (byte bit = 0; bit < 8; bit++)
+    {
+      if (!bitRead(dsc.openZonesChanged[group], bit) && !forceRefresh)
+        continue;
+      bitWrite(dsc.openZonesChanged[group], bit, 0);
+
+      const byte zone = bit + (group * 8);
+      if (zone >= maxZones)
+        continue;
+      sensorObjType *zt = getZone(zone);
+      zt->open = bitRead(dsc.openZones[group], bit);
+      publishZoneStatus(zt);
+    }
+  }
+}
+
+// Publishes one text with everything that is up with the zones, like "OP:1,BY:1,AL:4":
+// OP = open, AL = alarm, BY = bypassed, TA = tamper, LB = low battery, ZF = zone fault
+void DSCkeybushome::publishZoneSummary()
+{
+  std::string summary;
+  auto add = [&summary](const char *tag, byte zone)
+  {
+    if (!summary.empty())
+      summary.append(",");
+    summary.append(tag).append(std::to_string(zone));
+  };
+
+  for (const auto &z : zoneStatus)
+  {
+    if (!z.enabled)
+      continue;
+    if (z.open)
+      add("OP:", z.zone);
+    if (z.alarm)
+      add("AL:", z.zone);
+    if (z.bypassed)
+      add("BY:", z.zone);
+    if (z.tamper)
+      add("TA:", z.zone);
+    if (z.battery_low)
+      add("LB:", z.zone);
+    if (z.fault)
+      add("ZF:", z.zone);
+  }
+
+  if (summary != previousZoneStatusMsg || forceRefresh)
+    publishZoneMsgStatus(summary);
+  previousZoneStatusMsg = summary;
+}
+
+// Publishes one text with the troubles that were last read from the trouble menu (system0) and from the service
+// menu (system1).
+void DSCkeybushome::publishTroubleSummary()
+{
+  static const char *const system0Labels[8] = {nullptr, "AC ", "TEL ", "COM ", "ZF ", "ZT ", "DBAT ", "TIME "};
+  static const char *const system1Labels[8] = {"BAT ", "BELL ", "SYS ", "TAMP ", "SUP ", "RF ", nullptr, nullptr};
+
+  if (system0Changed || system1Changed || forceRefresh)
+  {
+    if (system1Changed)
+    {
+      previousSystem1 = system1;
+      dsc.batteryTrouble = bitRead(system1, 0);
+      publishPanelStatus(FC(BATSTATUS), dsc.batteryTrouble, 0);
+    }
+    else
+      system1 = previousSystem1;
+
+    if (system0Changed)
+      previousSystem0 = system0;
+    else
+      system0 = previousSystem0;
+
+    std::string summary;
+    for (byte bit = 0; bit < 8; bit++)
+    {
+      if (bitRead(system0, bit) && system0Labels[bit])
+        summary.append(system0Labels[bit]);
+    }
+    for (byte bit = 0; bit < 8; bit++)
+    {
+      if (bitRead(system1, bit) && system1Labels[bit])
+        summary.append(system1Labels[bit]);
+    }
+    publishTroubleMsgStatus(summary);
+  }
+  system0Changed = false;
+  system1Changed = false;
+}
+
+// Processes a message that a module (keypad, expander, wireless receiver) sent to the panel.
+void DSCkeybushome::processModuleCommand()
+{
+  if (dsc.panelData[0] == 0x41) // battery status of wireless zones 1-32: a 0 bit marks a change
+  {
+    for (byte group = 0; group < 4; group++)
+    {
+      for (byte bit = 0; bit < 8; bit++) // the first zone is in the highest bit
+      {
+        const byte zone = bit + (group * 8);
+        if (zone >= maxZones)
+          continue;
+        if (!bitRead(dsc.moduleData[group + 2], 7 - bit))
+          getZone(zone)->battery_low = true;
+        else if (!bitRead(dsc.moduleData[group + 6], 7 - bit))
+          getZone(zone)->battery_low = false;
       }
     }
-
-    /*
-    #if defined(AUTOPOPULATE)
-
-  // z1 = new binary_sensor::BinarySensor();
-  // App.register_binary_sensor(z1);
-  // z1->set_name_and_object_id("Front door (z1)", "front_door__z1_");
-  // z1->set_device_class("door");
-  // z1->set_trigger_on_initial_state(false);
-  // z1->set_object_id("z1");
-  // DSCAlarm->createZoneFromObj(z1, 1);
-  // z1->publish_state(false);
-  // z1->set_trigger_on_initial_state(true);
-
-    void DSCkeybushome::loadZone(int z) {
-        std::string n=std::to_string(z);
-        std::string type_id="z" + n;
-        std::string name="Zone " + n;
-        auto it = std::find_if(bMap.begin(), bMap.end(),  [&type_id](binary_sensor::BinarySensor* f){ return f->get_object_id() == type_id; } );
-        if (it != bMap.end()) return;
-
-        binary_sensor_:BinarySensor * ptr = new binary_sensor_::BinarySensor();
-        App.register_binary_sensor(ptr);
-        ptr->set_name("Zone 19");
-        ptr->set_object_id("z19");
-    //ESP_LOGD(TAG,"get name=%s,get object_id=%s, get typeid=%s,",ptr->get_name().c_str(),ptr->get_object_id().c_str(),ptr->get_type_id().c_str());
-       // bst->ptr->set_device_class("window");
-        ptr->set_trigger_on_initial_state(true)
-    #if defined(ESPHOME_MQTT)
-        mqtt::MQTTBinarySensorComponent * mqptr=new mqtt::MQTTBinarySensorComponent(ptr);
-    #endif
-        gptr=ptr;
-
-    }
-    #endif
-    */
-
-#if !defined(ARDUINO_MQTT)
   }
-} // namespaces
+  yieldToSystem();
+
+  if (debug > 1)
+  {
+    // These commands hold the keys that were pressed, so hide them unless debug is 4 or more
+    const bool hasKeys = dsc.moduleCmd == 0x05 || dsc.moduleCmd == 0x70 || dsc.moduleCmd == 0x0A;
+    printPacket("Module", dsc.moduleCmd, dsc.moduleData, 16, debug < 4 && hasKeys);
+  }
+}
+
+void DSCkeybushome::logPanelCommand()
+{
+  if (debug > 1)
+  {
+    // Command 0x6E holds programming data, so hide it unless debug is 4 or more
+    const bool hide = debug < 4 && dsc.panelData[0] == 0x6E;
+    printPacket(hide ? "Panel" : "Panel ", dsc.panelData[0], dsc.panelData, 16, hide);
+  }
+
+#ifdef SERIALDEBUGCOMMANDS
+  if (debug > 2)
+  {
+    ESP_LOGD(TAG, " ");
+    dsc.printPanelBinary(); // Optionally prints without spaces: printPanelBinary(false);
+    Serial.print(" [");
+    dsc.printPanelCommand(); // Prints the panel command as hex
+    Serial.print("] ");
+    dsc.printPanelMessage(); // Prints the decoded message
+    Serial.println();
+  }
 #endif
+}
+
+// Logs a Keybus packet in hex. With hideData, everything after the first 2 bytes is shown as XX, except FF.
+void DSCkeybushome::printPacket(const char *label, char cmd, volatile byte cbuf[], int len, bool hideData)
+{
+  std::string data;
+  char hex[4];
+  for (int c = 0; c < len; c++)
+  {
+    if (hideData && c >= 2 && cbuf[c] != 0xFF)
+      data.append("XX ");
+    else
+    {
+      sprintf(hex, "%02X ", cbuf[c]);
+      data.append(hex);
+    }
+  }
+
+  char timestamp[25] = "";
+#if defined(USE_TIME)
+  ESPTime rtc = now();
+  sprintf(timestamp, "[%02d-%02d-%02d %02d:%02d]", rtc.year, rtc.month, rtc.day_of_month, rtc.hour, rtc.minute);
+#endif
+  ESP_LOGI(label, "%s %02X: %s(%d)", timestamp, cmd, data.c_str(), dsc.panelBitCount);
+}
+
+// ---------------------------------------------------------------------------------------------------
+// 10. Keypad display
+// ---------------------------------------------------------------------------------------------------
+
+// Works out what an LCD keypad would show on a partition (0-based) and publishes the two lines. Does nothing if
+// the status is the same as last time, unless force is set or the panel is beeping.
+void DSCkeybushome::setStatus(byte partition, bool force)
+{
+  if (partition >= dscPartitions)
+    return;
+
+  partitionType &ps = partitionStatus[partition];
+  const byte status = dsc.status[partition];
+  const bool statusChanged = status != ps.lastStatus;
+  if (!statusChanged && beeps == 0 && !force)
+    return;
+
+  if (debug > 1 && statusChanged)
+    ESP_LOGI(TAG, "status %02X, last status %02X,selection %02X,partition=%d,force=%d", status, ps.lastStatus,
+             ps.currentSelection, partition + 1, force);
+
+  // Default text and the type of data entry field. The steps below replace the text where needed.
+  LcdText lcd;
+  ps.digits = 0;
+  ps.hex = false;
+  ps.decimalInput = false;
+  describeStatus(partition, lcd);
+  if (ps.editIdx >= ps.digits)
+    ps.editIdx = 0; // the panel went from a longer field straight to a shorter one
+
+  if (status != KP_USER_MENU)
+    ps.eventViewer = false;
+  if (ps.digits == 0)
+    ps.newData = false;
+
+  // Only one keypad can use the menus at a time. If a menu opens without a recent key press from us, it was
+  // opened on another keypad: lock ours until the partition is back to a normal status.
+  if (status > KP_QUICK_EXIT)
+  {
+    if (millis() - ps.keyPressTime > KEYPAD_IN_USE_TIME)
+    {
+      if (!ps.inprogram)
+      {
+        ps.locked = true;
+        ps.lastStatus = status;
+        return;
+      }
+      ps.locked = false;
+    }
+    else if (!ps.locked)
+      ps.inprogram = true;
+  }
+  else if (status < KP_QUICK_EXIT)
+  {
+    ps.locked = false;
+    ps.inprogram = false;
+    activePartition = defaultPartition;
+  }
+
+  if (ps.digits)
+    showDataEntry(partition, statusChanged, lcd);
+  if (!showMenuPage(partition, statusChanged, force, lcd))
+    return;
+
+  if (!lcd.line1.empty())
+    publishLine1(lcd.line1, partition + 1);
+  if (!lcd.line2.empty())
+    publishLine2(lcd.line2, partition + 1);
+
+  ps.lastStatus = status;
+}
+
+// Sets the default text of a partition's (0-based) status. Also sets the number of digits and the type of the
+// field if the panel asks for data, and the chime state if it tells that.
+void DSCkeybushome::describeStatus(byte partition, LcdText &lcd)
+{
+  partitionType &ps = partitionStatus[partition];
+
+  switch (dsc.status[partition])
+  {
+  case 0x01: lcd.set(FCS("Partition ready"), FCS(" ")); break;
+  case 0x02: lcd.set(FCS("Stay"), FCS("zones open")); break;
+  case 0x03: lcd.set(FCS("Zones open  <>"), FCS(" ")); break;
+  case 0x04: lcd.set(FCS("Armed"), FCS("Stay")); break;
+  case 0x05: lcd.set(FCS("Armed"), FCS("Away")); break;
+  case 0x06: lcd.set(FCS("Armed Stay"), FCS("No entry delay")); break;
+  case 0x07: lcd.set(FCS("Failed"), FCS("to arm")); break;
+  case 0x08: lcd.set(FCS("Exit delay"), FCS("in progress")); break;
+  case 0x09: lcd.set(FCS("Arming"), FCS("No entry delay")); break;
+  case 0x0B: lcd.set(FCS("Quick exit"), FCS("in progress")); break;
+  case 0x0C: lcd.set(FCS("Entry delay"), FCS("in progress")); break;
+  case 0x0D: lcd.set(FCS("Entry delay"), FCS("after alarm")); break;
+  case 0x0E: lcd.set(FCS("Not"), FCS("available")); break;
+  case 0x10: lcd.set(FCS("Keypad"), FCS("lockout")); break;
+  case 0x11: lcd.set(FCS("Partition in alarm"), FCS("  ")); break;
+  case 0x12: lcd.set(FCS("Battery check"), FCS("in progress")); break;
+  case 0x14: lcd.set(FCS("Auto-arm"), FCS("in progress")); break;
+  case 0x15: lcd.set(FCS("Arming with"), FCS("bypass zones")); break;
+  case 0x16: lcd.set(FCS("Armed away"), FCS("No entry delay")); break;
+  case 0x17: lcd.set(FCS("Keypad blanked"), FCS("Enter access code")); break;
+  case 0x19: lcd.set(FCS("Alarm"), FCS("occurred")); break;
+  case 0x22: lcd.set(FCS("Alarms occurred"), FCS("Press # to exit")); break;
+  case 0x2F: lcd.set(FCS("Keypad LCD"), FCS("test")); break;
+  case 0x33: lcd.set(FCS("Command"), FCS("output active")); break;
+  case 0x3D: lcd.set(FCS("Alarm"), FCS("occurred")); break;
+  case 0x3E: lcd.set(FCS("Disarmed"), FCS(" ")); break;
+  case 0x40: lcd.set(FCS("Keypad blanked"), FCS("Enter access code")); break;
+  case 0x80: lcd.set(FCS("Invalid entry"), FCS(" ")); break;
+  case 0x8A: lcd.set(FCS("Activate"), FCS("stay/away zones ")); break;
+  case 0x8B: lcd.set(FCS("Quick exit"), FCS(" ")); break;
+  case 0x8E: lcd.set(FCS("Invalid"), FCS("option")); break;
+  case 0x8F: lcd.set(FCS("Invalid"), FCS("Access_code")); break;
+  case 0x9E: lcd.set(FCS("Press (*) for <>"), FCS(" ")); break;
+  case 0x9F: lcd.set(FCS("Enter"), FCS("Access_code")); break;
+  case 0xA0: lcd.set(FCS("Zone bypass <>"), FCS(" ")); break;
+  case 0xA1: lcd.set(FCS("Trouble menu <>"), FCS(" ")); break;
+  case 0xA2: lcd.set(FCS("Alarm memory <>"), FCS(" ")); break;
+  case 0xA3:
+    lcd.set(FCS("Door"), FCS("chime enabled"));
+    ps.chime = true;
+    publishPanelStatus(FC(CHIMESTATUS), true, partition + 1);
+    break;
+  case 0xA4:
+    lcd.set(FCS("Door"), FCS("chime disabled  "));
+    ps.chime = false;
+    publishPanelStatus(FC(CHIMESTATUS), false, partition + 1);
+    break;
+  case 0xA5: lcd.set(FCS("Enter"), FCS("Master code")); break;
+  case 0xA6: lcd.set(FCS("*5:  Access code"), FCS("code? (2 digits)")); break;
+  case 0xA7:
+    lcd.set(FCS("*5 Enter new"), FCS("4-digit code"));
+    ps.digits = 4;
+    break;
+  case 0xA9: lcd.set(FCS("*6: User functions"), FCS("function?")); break;
+  case 0xAA:
+    lcd.set(FCS(" HHMM    MMDDYY"), "");
+    ps.digits = 16;
+    break;
+  case 0xAB:
+    lcd.set(FCS(" HHMM"), "");
+    ps.digits = 4;
+    break;
+  case 0xAC: lcd.set(FCS("*6"), FCS("Auto-arm on")); break;
+  case 0xAD: lcd.set(FCS("*6"), FCS("Auto-arm off")); break;
+  case 0xAF: lcd.set(FCS("*6"), FCS("System test")); break;
+  case 0xB0: lcd.set(FCS("*6"), FCS("Enable DLS")); break;
+  case 0xB1: lcd.set(FCS("*6"), FCS("b1 command")); break;
+  case 0xB2:
+  case 0xB3: lcd.set(FCS("*7"), FCS("Command output")); break;
+  case 0xB7: lcd.set(FCS("Enter"), FCS("installer code")); break;
+  case 0xB8: lcd.set(FCS("Enter *"), FCS("function code")); break;
+  case 0xB9: lcd.set(FCS("Zone Tamper <>"), FCS(" ")); break;
+  case 0xBA: lcd.set(FCS("Zones low battery <>"), FCS(" ")); break;
+  case 0xBC:
+    lcd.set(FCS("*5 Enter new"), FCS("6-digit code"));
+    ps.digits = 6;
+    break;
+  case 0xBF: lcd.set(FCS("Select day:"), FCS("Sun=1,Tue=2,Sat=7")); break;
+  case 0xC6: lcd.set(FCS(" Zone faults  <>"), FCS(" ")); break;
+  case 0xC7: lcd.set(FCS("Partition"), FCS("disabled        ")); break;
+  case 0xC8: lcd.set(FCS("Service req. <>"), FCS(" ")); break;
+  case 0xCD: lcd.set(FCS("Downloading in progress"), FCS(" ")); break;
+  case 0xCE: lcd.set(FCS("Active camera"), FCS("monitor select. ")); break;
+  case 0xD0: lcd.set(FCS("*2: Keypads"), FCS("low battery")); break;
+  case 0xD1: lcd.set(FCS("*2: Keyfobs"), FCS("low battery")); break;
+  case 0xD4: lcd.set(FCS("*2: Sensors"), FCS("RF Delinquency")); break;
+  case 0xE4: lcd.set(FCS("Section:"), FCS("(3 digits)")); break;
+  case 0xE5: lcd.set(FCS("Keypad"), FCS("slot assignmen")); break;
+  case 0xE6:
+    lcd.set(FCS("Input:"), FCS("(2 digits)"));
+    ps.digits = 2;
+    break;
+  case 0xE7:
+    lcd.set(FCS("Input:"), FCS("(3 digits)"));
+    ps.digits = 3;
+    ps.decimalInput = true;
+    break;
+  case 0xE8:
+    lcd.set(FCS("Input:"), FCS("(4 digits)"));
+    ps.digits = 4;
+    break;
+  case 0xE9:
+    lcd.set(FCS("Input:"), FCS("(5 digits)"));
+    ps.digits = 5;
+    break;
+  case 0xEA:
+    lcd.set(FCS("Input hex:"), FCS("(2 digits)"));
+    ps.digits = 2;
+    ps.hex = true;
+    break;
+  case 0xEB:
+    lcd.set(FCS("Input hex:"), FCS("(4 digits)"));
+    ps.digits = 4;
+    ps.hex = true;
+    break;
+  case 0xEC:
+    lcd.set(FCS("Input hex:"), FCS("(6 digits)"));
+    ps.digits = 6;
+    ps.hex = true;
+    break;
+  case 0xED:
+    lcd.set(FCS("Input hex:"), FCS("(32 digits)  "));
+    ps.digits = 32;
+    ps.hex = true;
+    break;
+  case 0xEE: lcd.set(FCS("options:"), FCS("option per zone ")); break;
+  case 0xEF: lcd.set(FCS("Module"), FCS("supervision")); break;
+  case 0xF0: lcd.set(FCS("Function"), FCS("key 1")); break;
+  case 0xF1: lcd.set(FCS("Function"), FCS("key 2")); break;
+  case 0xF2: lcd.set(FCS("Function"), FCS("key 3")); break;
+  case 0xF3: lcd.set(FCS("Function"), FCS("key 4")); break;
+  case 0xF4: lcd.set(FCS("Function"), FCS("key 5")); break;
+  case 0xF5: lcd.set(FCS("Wireless mod."), FCS("placement test")); break;
+  case 0xF6: lcd.set(FCS("Activate"), FCS("device for test")); break;
+  case 0xF7: lcd.set(FCS("Sub-section:"), FCS("(2 digits)")); break;
+  case 0xF8: lcd.set(FCS("Keypad"), FCS("programming")); break;
+  case 0xFA:
+    lcd.set(FCS("Input:"), FCS("(6 digits) "));
+    ps.digits = 6;
+    break;
+  default: lcd.line2 = std::to_string(dsc.status[partition]);
+  }
+}
+
+// Shows a data entry field of a partition (0-based) with the edited digit in brackets, like "12[3]4".
+// When the field has just opened, this asks the panel for the current value first and shows nothing.
+void DSCkeybushome::showDataEntry(byte partition, bool statusChanged, LcdText &lcd)
+{
+  partitionType &ps = partitionStatus[partition];
+
+  if (statusChanged && !ps.locked && !ps.newData)
+  {
+    dsc.setLCDReceive(ps.digits, partition + 1);
+    ps.editIdx = 0;
+    ps.hexMode = false;
+    ps.newData = true;
+    lcd.set("", "");
+    return;
+  }
+  if (!ps.newData || !dsc.pgmBuffer.dataPending)
+  {
+    lcd.set("", "");
+    return;
+  }
+
+  const bool twoLines = ps.digits > 16; // 16 digits per line
+  if (twoLines)
+    lcd.line1 = " ";
+  lcd.line2 = " ";
+  if (ps.hexMode)
+    lcd.line1 = ps.digits < 16 ? "Input hex *:" : "*";
+  if (ps.decimalInput)
+    sprintf(decimalInputBuffer, "%03d", dsc.pgmBuffer.data[0]);
+
+  const char *tpl = dataEntryTemplate(dsc.status[partition]);
+  for (int x = 0; x < ps.digits; x++)
+  {
+    char text[8] = " ";
+    if (tpl[x] == 'X')
+    {
+      const byte data = dsc.pgmBuffer.data[dataEntryByte(x)];
+      char digit;
+      if (ps.decimalInput)
+        digit = decimalInputBuffer[x] - '0';
+      else
+        digit = x % 2 ? data & 0x0F : data >> 4;
+      sprintf(text, x == ps.editIdx ? "[%1X]" : "%1X", digit);
+    }
+    (twoLines && x < 16 ? lcd.line1 : lcd.line2) += text;
+  }
+}
+
+// Fills in the selected item if a partition (0-based) shows a menu, and resets the selection if the menu has just
+// opened. Returns false if there is nothing to publish yet, because the panel hasn't sent the menu's items.
+bool DSCkeybushome::showMenuPage(byte partition, bool statusChanged, bool force, LcdText &lcd)
+{
+  partitionType &ps = partitionStatus[partition];
+  byte &selection = ps.currentSelection;
+  const byte status = dsc.status[partition];
+
+  if (status < KP_FIRST_ARMED)
+  {
+    showStatusPage(partition, statusChanged, lcd);
+    return true;
+  }
+
+  switch (status)
+  {
+  case KP_BYPASS_MENU: // "05 Front door B", B = bypassed, O = open
+    if (selection == SELECTION_NONE || ps.responseStatus != KP_BYPASS_MENU)
+      return false;
+    if (selection == 0 || statusChanged)
+      selection = getNextEnabledZone(0, partition + 1);
+    if (selection > 0 && selection <= maxZones)
+    {
+      lcd.line2 = zoneLabel(selection, "%02d %s", "%02d");
+      const sensorObjType *zt = getZone(selection - 1);
+      if (zt->bypassed)
+        lcd.line2 = zoneLabel(selection, "%02d %s B", "%02d B");
+      else if (zt->open)
+        lcd.line2 = zoneLabel(selection, "%02d %s O", "%02d O");
+    }
+    break;
+
+  case KP_ALARM:
+    if (selection == 0 || statusChanged)
+      selection = getNextAlarmedZone(0, partition + 1);
+    if (selection > 0 && selection <= maxZones)
+      lcd.line2 = zoneLabel(selection, "%02d %s", "%02d ");
+    else
+      lcd.line2 = " ";
+    break;
+
+  case KP_ALARM_MEMORY:
+    if (selection == 0 || statusChanged)
+      selection = getNextOption(0);
+    if (selection > 0 && selection <= maxZones)
+      lcd.line2 = zoneLabel(selection, "%02d (%s)", "%02d");
+    else if (!force)
+      lcd.set(FCS("No alarms"), FCS("in memory"));
+    break;
+
+  case KP_LOW_BATTERY_ZONES:
+  case KP_FAULTED_ZONES:
+    if (selection == SELECTION_NONE ||
+        (ps.responseStatus != KP_LOW_BATTERY_ZONES && ps.responseStatus != KP_FAULTED_ZONES))
+      return false;
+    if (selection == 0 || statusChanged)
+      selection = getNextOption(0);
+    if (selection > 0 && selection <= maxZones)
+      lcd.line2 = zoneLabel(selection, "%02d (%s)", "%02d");
+    else if (status == KP_LOW_BATTERY_ZONES)
+      lcd.set(FCS("There are no"), FCS("low battery zones"));
+    else
+      lcd.set(FCS("There are no"), FCS("zone faults"));
+    break;
+
+  case KP_MAIN_MENU:
+    if (selection == 0 || statusChanged)
+      selection = 1;
+    if (selection < mmsize)
+      lcd.line2 = FC(mainMenu[selection]);
+    break;
+
+  case KP_OUTPUT_MENU:
+    if (selection == 0 || statusChanged)
+      selection = 1;
+    if (selection < omsize)
+      lcd.line2 = FC(outputMenu[selection]);
+    break;
+
+  case KP_USER_MENU:
+    if (ps.eventViewer)
+      break;
+    if (selection == 0 || statusChanged)
+      selection = 1;
+    if (selection < umsize)
+      lcd.line2 = FC(userMenu[selection]);
+    break;
+
+  case KP_TROUBLE_MENU:
+    selection = getNextOption(0);
+    if (selection < tmsize)
+      lcd.line2 = FC(troubleMenu[selection]);
+    break;
+
+  case KP_SERVICE_MENU:
+    selection = getNextOption(0);
+    if (selection < smsize)
+      lcd.line2 = FC(serviceMenu[selection]);
+    break;
+
+  case KP_ACCESS_CODE_MENU: // "05 (Bob)   P", P = programmed
+    if (selection == 0)
+      selection = getNextUserCode(0);
+    if (selection <= MAX_USER_CODE)
+    {
+      const char programmed = checkUserCode(selection) ? 'P' : ' ';
+      const std::string name = getUserName(selection);
+      if (!name.empty())
+        lcd.line2 = formatLine("%02d (%s)   %c", selection, name.c_str(), programmed);
+      else
+        lcd.line2 = formatLine("%02d   %c", selection, programmed);
+    }
+    break;
+
+  case KP_ENTER_ACCESS_CODE: // the panel wants the access code to complete arming
+    if (dsc.accessCodePrompt && accessCode != nullptr && isInt(accessCode, 10))
+    {
+      dsc.accessCodePrompt = false;
+      dsc.write(accessCode, partition + 1);
+      if (debug > 0)
+        ESP_LOGI(TAG, "got Access code prompt for partition %d", partition + 1);
+    }
+    break;
+
+  case KP_ZONE_OPTIONS: lcd.line2 = getOptionsString(); break;
+  }
+  return true;
+}
+
+// Shows a page of the status menu, for a partition (0-based) that is ready or has open zones.
+void DSCkeybushome::showStatusPage(byte partition, bool statusChanged, LcdText &lcd)
+{
+  partitionType &ps = partitionStatus[partition];
+  if (statusChanged)
+    ps.currentSelection = 0;
+
+  // These texts hold both lines, separated by a colon
+  std::string text;
+  if (ps.currentSelection > PAGE_READY && ps.currentSelection < amsize)
+    text = FC(statusMenu[ps.currentSelection]);
+  else
+  {
+    text = FC(statusMenuLabels[dsc.ready[partition] ? 0 : 1]);
+    ps.currentSelection = PAGE_READY;
+  }
+  const size_t separator = text.find(':');
+  lcd.line1 = text.substr(0, separator);
+  lcd.line2 = text.substr(separator + 1);
+
+  if (ps.selectedZone && ps.selectedZone <= maxZones) // scrolling through the open zones
+    lcd.line2 = zoneLabel(ps.selectedZone, "%02d %s", "%02d");
+}
+
+// Formats a zone (1-based) for the display: withName takes the number and the name, withoutName is used for zones
+// that have no name.
+std::string DSCkeybushome::zoneLabel(byte zone, const char *withName, const char *withoutName)
+{
+  const std::string name = getZoneName(zone);
+  return name.empty() ? formatLine(withoutName, zone) : formatLine(withName, zone, name.c_str());
+}
+
+// ---------------------------------------------------------------------------------------------------
+// 11. Panel command processing
+// ---------------------------------------------------------------------------------------------------
+
+// Processes status data not natively handled within the library. dsc.panelData[0] is the command.
+void DSCkeybushome::processStatus()
+{
+  switch (dsc.panelData[0])
+  {
+  case 0x0A: // status and menu items, partition 1
+  case 0x0F: // same for partition 2
+    processMenuResponse(dsc.panelData[0] == 0x0A ? 1 : 2, dsc.panelData[3], 4, 0);
+    if (dsc.panelData[3] == KP_TROUBLE_MENU)
+    {
+      system0 = dsc.panelData[4];
+      system0Changed = true;
+    }
+    if (dsc.panelData[3] == KP_SERVICE_MENU)
+    {
+      system1 = dsc.panelData[4];
+      system1Changed = true;
+    }
+    break;
+
+  case 0x5D: // alarm memory zones 1-32, partition 1
+  case 0x63: // same for partition 2
+    if ((dsc.panelData[2] & 0x04) == 0x04)
+      processProgramZones(3, 0);
+    break;
+
+  case 0x64: // beeps, partition 1
+    processBeeps(2, 0);
+    break;
+  case 0x69: // beeps, partition 2
+    processBeeps(2, 1);
+    break;
+
+  case 0x6E: // programming data
+    printPanel_0x6E();
+    break;
+
+  case 0x7F: // buzzer, partition 1
+    processBuzzer(0x01);
+    break;
+  case 0x82: // buzzer, partition 2
+    processBuzzer(0x02);
+    break;
+
+  case 0x87: // relay outputs
+    processRelayCmd();
+    break;
+
+  case 0xA5: // event as it happens
+    processEventBufferAA(true);
+    break;
+  case 0xAA: // event from the event buffer
+    processEventBufferAA();
+    break;
+
+  case 0xB1: // enabled zones 1-32, partitions 1 and 2
+    zonesEnabled = true;
+    setEnabledZones(2, 1, 1, "B1");
+    setEnabledZones(6, 1, 2, "B1");
+    break;
+
+  case 0xE6: // extended commands
+    processExtendedStatus();
+    break;
+
+  case 0xEB: // event as it happens, panels with an extended buffer
+    if (dsc.panelData[7] == 1)
+    {
+      if (dsc.panelData[8] == 0xAE)
+        publishLine2(FC("Walk test end"), activePartition);
+      else if (dsc.panelData[8] == 0xAF)
+        publishLine2(FC("Walk test begin"), activePartition);
+    }
+    processEventBufferEC(true);
+    break;
+  case 0xEC: // event from the extended event buffer
+    processEventBufferEC();
+    break;
+  }
+}
+
+// Processes command 0xE6, for panels with more than 2 partitions or 32 zones. dsc.panelData[2] is the subcommand.
+void DSCkeybushome::processExtendedStatus()
+{
+  const byte subcommand = dsc.panelData[2];
+  switch (subcommand)
+  {
+  case 0x01: // status and menu items, partitions 3-8
+  case 0x02:
+  case 0x03:
+  case 0x04:
+  case 0x05:
+  case 0x06:
+  case 0x20: // same for partitions 1 and 2
+  case 0x21:
+  {
+    const byte partition = subcommand >= 0x20 ? subcommand - 0x1F : subcommand + 2;
+    // The highest bit of byte 9 tells if the items are 33-64 instead of 1-32
+    processMenuResponse(partition, dsc.panelData[4], 5, dsc.panelData[9] & 0x80 ? 4 : 0);
+    break;
+  }
+
+  case 0x18: // alarm memory zones 33-64
+    if ((dsc.panelData[4] & 0x04) == 0x04)
+      processProgramZones(5, 4);
+    break;
+
+  case 0x19: // beeps, partitions in a bit mask
+    processBeeps19(4, 3);
+    break;
+
+  case 0x1F: // buzzer, partitions in a bit mask
+    processBuzzer(dsc.panelData[3]);
+    break;
+
+  case 0x2B: // enabled zones 1-32
+    zonesEnabled = true;
+    setEnabledZones(4, 1, getPartitionE6(3), "E6");
+    break;
+  case 0x2C: // enabled zones 33-64
+    setEnabledZones(4, 33, getPartitionE6(3), "E6");
+    break;
+  }
+}
+
+// Stores the items of a menu that the panel sent for a partition (1-based). status is the menu's status code,
+// startByte the first of the 4 bytes in dsc.panelData and group the first byte to fill in programZones.
+void DSCkeybushome::processMenuResponse(byte partition, byte status, byte startByte, byte group)
+{
+  byte &responseStatus = partitionStatus[partition - 1].responseStatus;
+  if (responseStatus == RESPONSE_SKIP_NEXT)
+    status = 0;
+  responseStatus = status;
+
+  processProgramZones(startByte, group);
+
+  switch (status)
+  {
+  case KP_BYPASS_MENU: forEachMenuZone(partition, [](sensorObjType &z, bool listed) { z.bypassed = listed; }); break;
+  case KP_FAULTED_ZONES: forEachMenuZone(partition, [](sensorObjType &z, bool listed) { z.fault = listed; }); break;
+  case KP_LOW_BATTERY_ZONES:
+    forEachMenuZone(partition, [](sensorObjType &z, bool listed) { z.battery_low = listed; });
+    break;
+  }
+}
+
+// Copies 4 bytes of menu items to programZones. The first half also clears the second half.
+void DSCkeybushome::processProgramZones(byte startByte, byte zoneStart)
+{
+  for (byte i = 0; i < 4; i++)
+    programZones[zoneStart + i] = dsc.panelData[startByte + i];
+
+  if (zoneStart == 0)
+  {
+    for (int x = 4; x < dscZones; x++)
+      programZones[x] = 0;
+  }
+  dsc.statusChanged = true;
+}
+
+// Calls apply(zone record, true if the zone is in programZones) for each zone of a partition (1-based).
+template <typename Apply> void DSCkeybushome::forEachMenuZone(byte partition, Apply apply)
+{
+  for (int zone = 0; zone < maxZones && zone < dscZones * 8; zone++)
+  {
+    sensorObjType *zt = getZone(zone);
+    if (zt->partition == partition)
+      apply(*zt, bitRead(programZones[zone / 8], zone % 8));
+  }
+}
+
+// Returns the first partition (1-based) in a bit mask, or the default partition if there is none.
+byte DSCkeybushome::getPartitionE6(byte partitionByte)
+{
+  for (byte bit = 0; bit <= 7; bit++)
+  {
+    if (bitRead(dsc.panelData[partitionByte], bit))
+      return bit + 1;
+  }
+  return defaultPartition;
+}
+
+// Stores which zones are enabled on a partition (1-based), from the 4 bytes starting at inputByte. startZone is
+// the 1-based zone of the first bit. Zones without a record get one. Bytes that are 0 are ignored.
+void DSCkeybushome::setEnabledZones(byte inputByte, byte startZone, byte partition, const char *source)
+{
+  for (byte group = 0; group < 4; group++)
+  {
+    const byte zones = dsc.panelData[inputByte + group];
+    if (zones == 0)
+      continue;
+
+    for (byte bit = 0; bit < 8; bit++)
+    {
+      const byte zone = startZone - 1 + (group * 8) + bit;
+      if (zone >= maxZones)
+        continue;
+
+      if (bitRead(zones, bit))
+      {
+        sensorObjType *zt = getZone(zone, true);
+        zt->partition = partition;
+        zt->enabled = true;
+        if (debug > 2)
+          ESP_LOGD(TAG, "%s: Enabled zone %d on partition %d", source, zone + 1, partition);
+      }
+      else if (getZone(zone)->partition == partition)
+      {
+        getZone(zone)->enabled = false;
+        if (debug > 2)
+          ESP_LOGD(TAG, "%s: Disabled zone %d on partition %d", source, zone + 1, partition);
+      }
+    }
+  }
+}
+
+// Long beep on the partitions in a bit mask (bit 0 = partition 1). It is published as 6 beeps, and
+// resetBeepsAfterTimeout() sets the sensors back to 0.
+void DSCkeybushome::processBuzzer(byte partitionMask)
+{
+  dsc.pending70 = false;
+  for (byte partition = 0; partition < dscPartitions; partition++)
+  {
+    if (bitRead(partitionMask, partition))
+      publishBeeps("6", partition + 1);
+  }
+  buzzerActive = true;
+  beepTime = millis();
+}
+
+// Beeps on one partition (0-based).
+void DSCkeybushome::processBeeps(byte beepByte, byte partition)
+{
+  dsc.pending70 = false;
+  dsc.statusChanged = true;
+  beeps = dsc.panelData[beepByte] / 2;
+  publishBeepsAndReload(partition);
+  beepTime = millis();
+}
+
+// Beeps on the partitions in a bit mask.
+void DSCkeybushome::processBeeps19(byte beepByte, byte partitionByte)
+{
+  dsc.pending70 = false;
+  dsc.statusChanged = true;
+  beeps = dsc.panelData[beepByte] / 2;
+  for (byte partition = 0; partition <= 7; partition++)
+  {
+    if (bitRead(dsc.panelData[partitionByte], partition))
+      publishBeepsAndReload(partition);
+  }
+  beepTime = millis();
+}
+
+// Publishes the number of beeps on a partition (0-based). Two beeps in a data entry field mean that the field has
+// new data, so ask the panel for it.
+void DSCkeybushome::publishBeepsAndReload(byte partition)
+{
+  publishBeeps(std::to_string(beeps), partition + 1);
+
+  partitionType &ps = partitionStatus[partition];
+  if (beeps == 2 && ps.digits)
+  {
+    dsc.setLCDReceive(ps.digits, partition + 1);
+    ps.editIdx = 0;
+    ps.hexMode = false;
+    ps.newData = true;
+  }
+}
+
+// Updates the display once the data of a data entry field is complete.
+void DSCkeybushome::printPanel_0x6E()
+{
+  if (dsc.pgmBuffer.partition && dsc.pgmBuffer.partition <= dscPartitions && dsc.pgmBuffer.idx == dsc.pgmBuffer.len)
+    setStatus(dsc.pgmBuffer.partition - 1, true);
+}
+
+// Publishes the relay outputs that changed.
+//   byte 2, bits 0-7: outputs 3-10
+//   byte 3, bits 0-1: outputs 1-2, bits 4-7: outputs 11-14, bits 2-3 aren't outputs
+void DSCkeybushome::processRelayCmd()
+{
+  for (byte relayByte = 2; relayByte < 4; relayByte++)
+  {
+    for (byte bit = 0; bit < 8; bit++)
+    {
+      byte channel; // 0-based
+      if (relayByte == 2)
+        channel = bit + 2;
+      else if (bit < 2)
+        channel = bit;
+      else if (bit < 4)
+        continue;
+      else
+        channel = bit + 6;
+
+      relayStatus[channel] = bitRead(dsc.panelData[relayByte], bit);
+      if (previousRelayStatus[channel] != relayStatus[channel])
+        publishRelayStatus(channel + 1, relayStatus[channel]);
+      previousRelayStatus[channel] = relayStatus[channel];
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------
+// 12. Event log decoding
+//
+// The panel sends an event when it happens (showEvent = true, published to the event sensor), and also when
+// the user browses the event buffer (showEvent = false, shown on the two LCD lines).
+//
+// An event is a group number and a code. Each printPanelStatusXX() function decodes the codes of group 0xXX.
+// The panelByte argument is the position of the code in dsc.panelData.
+// ---------------------------------------------------------------------------------------------------
+
+// Formats the 4 bytes with the date and time of an event as "YYYY.MM.DD HH:MM".
+// Bit layout: YYYYYYYY ..MMMMDD DDDHHHHH MMMMMM.. (the year is 2 BCD digits)
+std::string DSCkeybushome::eventTimestamp(byte startByte)
+{
+  const byte yearTens = dsc.panelData[startByte] >> 4;
+  const byte yearOnes = dsc.panelData[startByte] & 0x0F;
+  const byte month = (dsc.panelData[startByte + 1] >> 2) & 0x0F;
+  const byte day = ((dsc.panelData[startByte + 1] & 0x03) << 3) | (dsc.panelData[startByte + 2] >> 5);
+  const byte hour = dsc.panelData[startByte + 2] & 0x1F;
+  const byte minute = dsc.panelData[startByte + 3] >> 2;
+
+  char text[24];
+  snprintf(text, sizeof(text), "%s%d%d.%02d.%02d %02d:%02d", yearTens >= 7 ? "19" : "20", yearTens, yearOnes, month,
+           day, hour, minute);
+  return text;
+}
+
+// Starts an event: sets eventStatusMsg to the timestamp for a live event, or shows the event number, time and
+// partition on line 1 for the event buffer. partitionText is "" if the event has no partition.
+void DSCkeybushome::beginEvent(byte timeByte, int eventNumber, const std::string &partitionText, bool showEvent)
+{
+  const std::string timestamp = eventTimestamp(timeByte);
+  if (showEvent)
+  {
+#ifdef USE_JSON_EVENT
+    eventStatusMsg = "{\"time\":" + jsonString(timestamp);
+#else
+    eventStatusMsg = "[" + timestamp + "] ";
+#endif
+    return;
+  }
+
+  char number[12];
+  snprintf(number, sizeof(number), "E:%03d ", eventNumber);
+  std::string line = number + timestamp;
+  if (!partitionText.empty())
+    line += ", p:" + partitionText;
+  publishLine1(line, activePartition);
+}
+
+// Adds the state of the partition (1-based) to a live event and publishes it.
+void DSCkeybushome::publishEvent(byte partition, bool showEvent)
+{
+  if (!showEvent || eventStatusMsg.empty())
+    return;
+
+  std::string state;
+  getPartitionStatus(partition - 1, state);
+#ifdef USE_JSON_EVENT
+  eventStatusMsg.append(",\"status\":").append(jsonString(state));
+  eventStatusMsg.append(",\"partition\":").append(std::to_string(partition)).append("}");
+#else
+  eventStatusMsg.append(FC(", Partition "));
+  if (maxPartitions() > 1)
+    eventStatusMsg.append(std::to_string(partition)).append(" ");
+  eventStatusMsg.append(FC("status is ")).append(state);
+#endif
+  publishEventInfo(eventStatusMsg);
+}
+
+// Commands 0xA5 (live) and 0xAA (event buffer).
+void DSCkeybushome::processEventBufferAA(bool showEvent)
+{
+#ifndef dscClassicSeries
+  if (extendedBufferFlag)
+    return; // the panel sends the same event as 0xEB/0xEC, which has more data
+
+  eventStatusMsg = "";
+  if (dsc.panelData[6] == 0 && dsc.panelData[7] == 0)
+    return; // only a timestamp
+
+  byte partition = dsc.panelData[3] >> 6;
+  if (!partition)
+    partition = activePartition;
+
+  beginEvent(2, dsc.panelData[7], std::to_string(partition), showEvent);
+  printPanelStatus(dsc.panelData[5] & 0x03, 6, partition, showEvent);
+  publishEvent(partition, showEvent);
+#endif
+}
+
+// Commands 0xEB (live) and 0xEC (event buffer), sent by panels with an extended event buffer.
+void DSCkeybushome::processEventBufferEC(bool showEvent)
+{
+#ifndef dscClassicSeries
+  extendedBufferFlag = true;
+  eventStatusMsg = "";
+
+  byte partition = activePartition;
+  std::string partitionText;
+  if (dsc.panelData[2] != 0)
+  {
+    partition = getPartitionE6(2);
+    partitionText = std::to_string(partition);
+  }
+
+  const int eventNumber = dsc.panelData[9] + ((dsc.panelData[4] >> 6) * 256);
+  beginEvent(3, eventNumber, partitionText, showEvent);
+  printPanelStatus(dsc.panelData[7], 8, partition, showEvent);
+  publishEvent(partition, showEvent);
+#endif
+}
+
+// Decodes an event of any group. Unknown groups are ignored.
+void DSCkeybushome::printPanelStatus(byte group, byte panelByte, byte partition, bool showEvent)
+{
+  switch (group)
+  {
+  case 0x00: printPanelStatus0(panelByte, partition, showEvent); break;
+  case 0x01: printPanelStatus1(panelByte, partition, showEvent); break;
+  case 0x02: printPanelStatus2(panelByte, partition, showEvent); break;
+  case 0x03: printPanelStatus3(panelByte, partition, showEvent); break;
+  case 0x04: printPanelStatus4(panelByte, partition, showEvent); break;
+  case 0x05: printPanelStatus5(panelByte, partition, showEvent); break;
+  case 0x14: printPanelStatus14(panelByte, partition, showEvent); break;
+  case 0x16: printPanelStatus16(panelByte, partition, showEvent); break;
+  case 0x17: printPanelStatus17(panelByte, partition, showEvent); break;
+  case 0x18: printPanelStatus18(panelByte, partition, showEvent); break;
+  case 0x1B: printPanelStatus1B(panelByte, partition, showEvent); break;
+  }
+}
+
+// Describes an event about an access code, by the name of the user or else the number.
+void DSCkeybushome::setUserEvent(EventText &ev, const char *label, byte code)
+{
+  ev.event = ev.line1 = label;
+  ev.user = ev.line2 = getUserName(code, false, true);
+}
+
+// Describes an event about a zone (1-based).
+void DSCkeybushome::setZoneEvent(EventText &ev, const char *label, byte zone, bool appendNumber)
+{
+  ev.event = ev.line1 = label;
+  ev.zone = ev.line2 = getZoneName(zone, appendNumber);
+}
+
+// Describes an event about a numbered device, such as a keypad slot or a zone expander.
+void DSCkeybushome::setDeviceEvent(EventText &ev, const char *label, int number)
+{
+  ev.event = ev.line1 = label;
+  ev.zone = ev.line2 = std::to_string(number);
+}
+
+// Ends the decoding: adds a live event to eventStatusMsg, or shows an event of the event buffer on line 2.
+// unknownText is shown on line 2 if the event wasn't decoded.
+void DSCkeybushome::finishEvent(EventText &ev, bool decoded, const char *unknownText, bool showEvent)
+{
+  if (!showEvent)
+  {
+    publishLine2(decoded ? ev.line1 + " " + ev.line2 : std::string(unknownText), activePartition);
+    return;
+  }
+
+  if (!decoded)
+    ev.event = FCS("unknown data");
+#ifdef USE_JSON_EVENT
+  toLower(&ev.event);
+  eventStatusMsg.append(",\"event\":").append(jsonString(ev.event));
+  eventStatusMsg.append(",\"user\":").append(jsonString(ev.user));
+  eventStatusMsg.append(",\"zone\":").append(jsonString(ev.zone));
+#else
+  eventStatusMsg.append(ev.event);
+  if (!ev.user.empty())
+    eventStatusMsg.append(" ").append(ev.user);
+  if (!ev.zone.empty())
+    eventStatusMsg.append(FC(" for ")).append(ev.zone);
+#endif
+}
+
+// Group 0x00: alarms, tamper, arming and disarming, panel troubles
+void DSCkeybushome::printPanelStatus0(byte panelByte, byte partition, bool showEvent)
+{
+  const byte code = dsc.panelData[panelByte];
+  EventText ev;
+  bool decoded = true;
+
+  switch (code)
+  {
+    // 0x09 - 0x28: Zone alarm, zones 1-32
+    // 0x29 - 0x48: Zone alarm restored, zones 1-32
+  case 0x49: ev.set(FCS("Duress alarm"), FCS(" ")); break;
+  case 0x4A: ev.set(FCS("Disarmed"), FCS("Alarm mem")); break;
+  case 0x4B: ev.set(FCS("Recent"), FCS("closing alarm")); break;
+  case 0x4C: ev.set(FCS("Zone exp"), FCS("suprvis. alarm")); break;
+  case 0x4D: ev.set(FCS("Zone exp"), FCS("suprvis. rest")); break;
+  case 0x4E: ev.set(FCS("Keypad Fire"), FCS("alarm")); break;
+  case 0x4F: ev.set(FCS("Keypad Aux"), FCS("alarm")); break;
+  case 0x50: ev.set(FCS("Keypad Panic"), FCS("alarm")); break;
+  case 0x51: ev.set(FCS("Aux input"), FCS("alarm")); break;
+  case 0x52: ev.set(FCS("Keypad Fire"), FCS("alarm rest")); break;
+  case 0x53: ev.set(FCS("Keypad Aux"), FCS("alarm rest")); break;
+  case 0x54: ev.set(FCS("Keypad Panic"), FCS("alarm rest")); break;
+  case 0x55: ev.set(FCS("Aux input"), FCS("alarm rest")); break;
+  // 0x56 - 0x75: Zone tamper, zones 1-32
+  // 0x76 - 0x95: Zone tamper restored, zones 1-32
+  case 0x98: ev.set(FCS("Keypad"), FCS("lockout")); break;
+  // 0x99 - 0xBD: Armed: Access_codes 1-34, 40-42
+  case 0xBE: ev.set(FCS("Armed"), FCS("Partial")); break;
+  case 0xBF:
+    ev.set(FCS("Armed"), FCS("Special"));
+    publishUserArmingDisarming("<quick arm>", partition);
+    break;
+  // 0xC0 - 0xE4: Disarmed: Access_codes 1-34, 40-42
+  case 0xE5: ev.set(FCS("Auto-arm"), FCS("canc")); break;
+  case 0xE6: ev.set(FCS("Disarmed"), FCS("Special")); break;
+  case 0xE7: ev.set(FCS("Panel bat"), FCS("trble")); break;
+  case 0xE8: ev.set(FCS("Panel AC"), FCS("trble")); break;
+  case 0xE9: ev.set(FCS("Bell trble"), FCS(" ")); break;
+  case 0xEA: ev.set(FCS("Fire zone"), FCS("trble")); break;
+  case 0xEB: ev.set(FCS("Panel aux sup"), FCS("trble")); break;
+  case 0xEC: ev.set(FCS("Tel line"), FCS("trble")); break;
+  case 0xEF: ev.set(FCS("Panel bat"), FCS("rest")); break;
+  case 0xF0: ev.set(FCS("Panel AC"), FCS("rest")); break;
+  case 0xF1: ev.set(FCS("Bell rest"), FCS(" ")); break;
+  case 0xF2: ev.set(FCS("Fire zone"), FCS("trble rest")); break;
+  case 0xF3: ev.set(FCS("Panel aux sup"), FCS("rest")); break;
+  case 0xF4: ev.set(FCS("Tel line"), FCS("rest")); break;
+  case 0xF7: ev.set(FCS("Phone 1 FTC"), FCS(" ")); break;
+  case 0xF8: ev.set(FCS("Phone 2 FTC"), FCS(" ")); break;
+  case 0xF9: ev.set(FCS("Event buffer"), FCS("threshold")); break;
+  case 0xFA: ev.set(FCS("DLS lead-in"), FCS(" ")); break;
+  case 0xFB: ev.set(FCS("DLS lead-out"), FCS(" ")); break;
+  case 0xFE: ev.set(FCS("Periodic test"), FCS("trans")); break;
+  case 0xFF: ev.set(FCS("System test"), FCS(" ")); break;
+  default: decoded = false;
+  }
+
+  if (inRange(code, 0x09, 0x28))
+  {
+    const byte zone = code - 0x08;
+    if (zone <= maxZones)
+      getZone(zone - 1)->alarm = true;
+    setZoneEvent(ev, FCS("Zone alarm on"), zone);
+    publishZoneAlarm(ev.zone, partition);
+    decoded = true;
+    dsc.statusChanged = true;
+  }
+  else if (inRange(code, 0x29, 0x48))
+  {
+    setZoneEvent(ev, FCS("Zone alarm off"), code - 0x28);
+    decoded = true;
+    dsc.statusChanged = true;
+  }
+  else if (inRange(code, 0x56, 0x75))
+  {
+    setZoneEvent(ev, FCS("Zone tamper ON"), code - 0x55);
+    decoded = true;
+    dsc.statusChanged = true;
+  }
+  else if (inRange(code, 0x76, 0x95))
+  {
+    setZoneEvent(ev, FCS("Zone tamper OFF"), code - 0x75);
+    decoded = true;
+    dsc.statusChanged = true;
+  }
+  else if (inRange(code, 0x99, 0xBD))
+  {
+    setUserEvent(ev, FCS("Armed by"), shortListAccessCode(code - 0x98));
+    publishUserArmingDisarming(ev.user, partition);
+    decoded = true;
+  }
+  else if (inRange(code, 0xC0, 0xE4))
+  {
+    setUserEvent(ev, FCS("Disarmed by"), shortListAccessCode(code - 0xBF));
+    publishUserArmingDisarming(ev.user, partition);
+    decoded = true;
+  }
+
+  finishEvent(ev, decoded, FCS("Unknown_data0  "), showEvent);
+}
+
+// Group 0x01: zone batteries, faults and bypasses, installer access, walk test
+void DSCkeybushome::printPanelStatus1(byte panelByte, byte partition, bool showEvent)
+{
+  const byte code = dsc.panelData[panelByte];
+  EventText ev;
+  bool decoded = true;
+
+  switch (code)
+  {
+  case 0x03: ev.set(FCS("Cross zone"), FCS("alarm")); break;
+  case 0x04: ev.set(FCS("Delinquency"), FCS("alarm")); break;
+  case 0x05: ev.set(FCS("Late to close"), FCS(" ")); break;
+  // 0x24 - 0x28: Access codes 33-34, 40-42
+  case 0x29: ev.set(FCS("Download"), FCS("forced ans")); break;
+  case 0x2B: ev.set(FCS("Armed"), FCS("Auto-arm")); break;
+  // 0x2C - 0x4B: Zone battery restored, zones 1-32
+  // 0x4C - 0x6B: Zone battery low, zones 1-32
+  // 0x6C - 0x8B: Zone fault restored, zones 1-32
+  // 0x8C - 0xAB: Zone fault, zones 1-32
+  case 0xAC: ev.set(FCS("Exit inst"), FCS("prog")); break;
+  case 0xAD: ev.set(FCS("Enter inst"), FCS("prog")); break;
+  case 0xAE: ev.set(FCS("Walk test"), FCS("end")); break;
+  case 0xAF: ev.set(FCS("Walk test"), FCS("begin")); break;
+  // 0xB0 - 0xCF: Zones bypassed, zones 1-32
+  case 0xD0: ev.set(FCS("Command"), FCS("output 4")); break;
+  case 0xD1: ev.set(FCS("Exit fault"), FCS("pre-alert")); break;
+  case 0xD2: ev.set(FCS("Armed"), FCS("Entry delay")); break;
+  case 0xD3: ev.set(FCS("Downlook rem"), FCS("trig")); break;
+  default: decoded = false;
+  }
+
+  if (inRange(code, 0x24, 0x28))
+  {
+    setUserEvent(ev, FCS("User "), shortListAccessCode(code - 0x03));
+    decoded = true;
+  }
+  else if (inRange(code, 0x2C, 0x4B))
+  {
+    const byte zone = code - 0x2B;
+    getZone(zone - 1)->battery_low = false;
+    setZoneEvent(ev, FCS("Zone bat OK"), zone);
+    decoded = true;
+    dsc.statusChanged = true;
+  }
+  else if (inRange(code, 0x4C, 0x6B))
+  {
+    const byte zone = code - 0x4B;
+    getZone(zone - 1)->battery_low = true;
+    setZoneEvent(ev, FCS("Zone bat LOW"), zone);
+    decoded = true;
+    dsc.statusChanged = true;
+  }
+  else if (inRange(code, 0x6C, 0x8B))
+  {
+    const byte zone = code - 0x6B;
+    getZone(zone - 1)->fault = false;
+    setZoneEvent(ev, FCS("Zone fault OFF"), zone);
+    decoded = true;
+    dsc.statusChanged = true;
+  }
+  else if (inRange(code, 0x8C, 0xAB))
+  {
+    const byte zone = code - 0x8B;
+    getZone(zone - 1)->fault = true;
+    setZoneEvent(ev, FCS("Zone fault ON"), zone);
+    decoded = true;
+    dsc.statusChanged = true;
+  }
+  else if (inRange(code, 0xB0, 0xCF))
+  {
+    const byte zone = code - 0xAF;
+    getZone(zone - 1)->bypassed = true;
+    setZoneEvent(ev, FCS("Zone bypass ON"), zone);
+    decoded = true;
+    dsc.statusChanged = true;
+  }
+
+  finishEvent(ev, decoded, FCS("Unknown data1  "), showEvent);
+}
+
+// Group 0x02: ways of arming, menu access, command outputs, keypads and zone expanders
+void DSCkeybushome::printPanelStatus2(byte panelByte, byte partition, bool showEvent)
+{
+  const byte code = dsc.panelData[panelByte];
+  EventText ev;
+  bool decoded = true;
+
+  switch (code)
+  {
+    // 0x67 - 0x69: Command outputs 1-3
+  case 0x2A: ev.set(FCS("Quick exit"), FCS(" ")); break;
+  case 0x63: ev.set(FCS("Keybus fault"), FCS("rest")); break;
+  case 0x64: ev.set(FCS("Keybus fault"), FCS(" ")); break;
+  case 0x66: ev.set(FCS("Zone bypass"), FCS("program")); break;
+  case 0x8C: ev.set(FCS("Cold start"), FCS(" ")); break;
+  case 0x8D: ev.set(FCS("Warm start"), FCS(" ")); break;
+  case 0x8E: ev.set(FCS("Panel factory"), FCS("default")); break;
+  case 0x91: ev.set(FCS("Swinger shutdown"), FCS(" ")); break;
+  case 0x93: ev.set(FCS("Disarmed"), FCS("Keyswitch")); break;
+  case 0x96: ev.set(FCS("Armed"), FCS("Keyswitch")); break;
+  case 0x97: ev.set(FCS("Armed"), FCS("Keypad away")); break;
+  case 0x98: ev.set(FCS("Armed"), FCS("Quick-arm")); break;
+  case 0x99: ev.set(FCS("Activate"), FCS("stay/away zones")); break;
+  case 0x9A: ev.set(FCS("Armed"), FCS("Stay")); break;
+  case 0x9B: ev.set(FCS("Armed"), FCS("Away")); break;
+  case 0x9C: ev.set(FCS("Armed"), FCS("No ent del")); break;
+  // 0x9E - 0xC2: *1: Access_codes 1-34, 40-42
+  // 0xC3 - 0xC5: *5: Access_codes 40-42
+  // 0xC6 - 0xE5: Access_codes 1-34, 40-42
+  // 0xE6 - 0xE8: *6: Access_codes 40-42
+  // 0xE9 - 0xF0: Keypad restored: Slots 1-8
+  // 0xF1 - 0xF8: Keypad trouble: Slots 1-8
+  // 0xF9 - 0xFE: Zone expander restored: 1-6
+  case 0xFF: ev.set(FCS("Zone exp"), FCS("trble:1")); break;
+  default: decoded = false;
+  }
+
+  if (inRange(code, 0x67, 0x69))
+  {
+    setDeviceEvent(ev, FCS("Cmd O/P"), code - 0x66);
+    decoded = true;
+  }
+  else if (inRange(code, 0x9E, 0xC2))
+  {
+    setUserEvent(ev, FCS("[*1] by"), shortListAccessCode(code - 0x9D));
+    decoded = true;
+  }
+  else if (inRange(code, 0xC3, 0xC5))
+  {
+    setUserEvent(ev, FCS("[*5] by"), shortListAccessCode(code - 0xA0));
+    decoded = true;
+  }
+  else if (inRange(code, 0xC6, 0xE5))
+  {
+    setUserEvent(ev, FCS("User"), shortListAccessCode(code - 0xC5));
+    decoded = true;
+  }
+  else if (inRange(code, 0xE6, 0xE8))
+  {
+    setUserEvent(ev, FCS("[*6] by"), shortListAccessCode(code - 0xC3));
+    decoded = true;
+  }
+  else if (inRange(code, 0xE9, 0xF0))
+  {
+    setDeviceEvent(ev, FCS("Keypad slot ok"), code - 0xE8);
+    decoded = true;
+  }
+  else if (inRange(code, 0xF1, 0xF8))
+  {
+    setDeviceEvent(ev, FCS("Keypad slot trbl"), code - 0xF0);
+    decoded = true;
+  }
+  else if (inRange(code, 0xF9, 0xFE))
+  {
+    setDeviceEvent(ev, FCS("Zone exp ok"), code - 0xF8);
+    decoded = true;
+  }
+
+  finishEvent(ev, decoded, FCS("Unknown data2  "), showEvent);
+}
+
+// Group 0x03: troubles and tampers of modules and keypads
+void DSCkeybushome::printPanelStatus3(byte panelByte, byte partition, bool showEvent)
+{
+  const byte code = dsc.panelData[panelByte];
+  EventText ev;
+  bool decoded = true;
+
+  switch (code)
+  {
+    // 0x00 - 0x04: Zone expander trouble, expanders 2-6
+  case 0x05: ev.set(FCS("PC/RF5132:"), FCS("Suprvis. rest")); break;
+  case 0x06: ev.set(FCS("PC/RF5132:"), FCS("Suprvis. trble")); break;
+  case 0x09: ev.set(FCS("PC5204:"), FCS("Suprvis. rest")); break;
+  case 0x0A: ev.set(FCS("PC5204:"), FCS("Suprvis. trble")); break;
+  case 0x17: ev.set(FCS("Zone exp 7"), FCS("rest")); break;
+  case 0x18: ev.set(FCS("Zone exp 7"), FCS("trble")); break;
+  // 0x25 - 0x2C: Keypad tamper restored, slots 1-8
+  // 0x2D - 0x34: Keypad tamper, slots 1-8
+  // 0x35 - 0x3A: Module tamper restored, slots 9-14
+  // 0x3B - 0x40: Module tamper, slots 9-14
+  case 0x41: ev.set(FCS("PC/RF5132:"), FCS("Tamper rest")); break;
+  case 0x42: ev.set(FCS("PC/RF5132: Tamper"), FCS(" ")); break;
+  case 0x43: ev.set(FCS("PC5208: Tamper"), FCS("rest")); break;
+  case 0x44: ev.set(FCS("PC5208: Tamper"), FCS(" ")); break;
+  case 0x45: ev.set(FCS("PC5204: Tamper"), FCS("rest")); break;
+  case 0x46: ev.set(FCS("PC5204: Tamper"), FCS(" ")); break;
+  case 0x51: ev.set(FCS("Zone exp 7"), FCS("tamper rest")); break;
+  case 0x52: ev.set(FCS("Zone exp 7"), FCS("tamper")); break;
+  case 0xB3: ev.set(FCS("PC5204:"), FCS("Bat rest")); break;
+  case 0xB4: ev.set(FCS("PC5204:"), FCS("Bat trble")); break;
+  case 0xB5: ev.set(FCS("PC5204: Aux"), FCS("sup rest")); break;
+  case 0xB6: ev.set(FCS("PC5204: Aux"), FCS("sup trble")); break;
+  case 0xB7: ev.set(FCS("PC5204: Out 1"), FCS("rest")); break;
+  case 0xB8: ev.set(FCS("PC5204: Out 1"), FCS("trble")); break;
+  case 0xFF: ev.set(FCS("Ext status"), FCS(" ")); break;
+  default: decoded = false;
+  }
+
+  if (code <= 0x04)
+  {
+    setDeviceEvent(ev, FCS("Zone exp trouble"), code + 2);
+    decoded = true;
+  }
+  else if (inRange(code, 0x25, 0x2C))
+  {
+    setDeviceEvent(ev, FCS("keypad tamper off"), code - 0x24);
+    decoded = true;
+  }
+  else if (inRange(code, 0x2D, 0x34))
+  {
+    setDeviceEvent(ev, FCS("keypad tamper on"), code - 0x2C);
+    decoded = true;
+  }
+  else if (inRange(code, 0x35, 0x3A))
+  {
+    setDeviceEvent(ev, FCS("Zone exp tamper off"), code - 0x34);
+    decoded = true;
+  }
+  else if (inRange(code, 0x3B, 0x40))
+  {
+    setDeviceEvent(ev, FCS("Zone exp tamper on"), code - 0x3A);
+    decoded = true;
+  }
+
+  finishEvent(ev, decoded, FCS("Unknown data3  "), showEvent);
+}
+
+// Group 0x04: alarms and tamper of zones 33-64
+void DSCkeybushome::printPanelStatus4(byte panelByte, byte partition, bool showEvent)
+{
+  const byte code = dsc.panelData[panelByte];
+  EventText ev;
+  bool decoded = true;
+
+  if (code <= 0x1F)
+  {
+    const byte zone = code + 33;
+    if (zone <= maxZones)
+      getZone(zone - 1)->alarm = true;
+    setZoneEvent(ev, FCS("Zone alarm on"), zone);
+    publishZoneAlarm(ev.zone, partition);
+    dsc.statusChanged = true;
+  }
+  else if (inRange(code, 0x20, 0x3F))
+  {
+    setZoneEvent(ev, FCS("Zone alarm off"), code + 1);
+  }
+  else if (inRange(code, 0x40, 0x5F))
+  {
+    setZoneEvent(ev, FCS("Zone tamper on"), code - 31);
+    dsc.statusChanged = true;
+  }
+  else if (inRange(code, 0x60, 0x7F))
+  {
+    setZoneEvent(ev, FCS("Tamper zone off"), code - 63);
+    dsc.statusChanged = true;
+  }
+  else
+  {
+    switch (code)
+    {
+    case 0x86: ev.set(FCS("Period test"), FCS("trble")); break;
+    case 0x87: ev.set(FCS("Exit fault"), FCS(" ")); break;
+    case 0x89: ev.set(FCS("Alarm cancel"), FCS(" ")); break;
+    default: decoded = false;
+    }
+  }
+
+  finishEvent(ev, decoded, FCS("Unknown data4  "), showEvent);
+}
+
+// Group 0x05: arming and disarming with access codes 35-95
+void DSCkeybushome::printPanelStatus5(byte panelByte, byte partition, bool showEvent)
+{
+  const byte code = dsc.panelData[panelByte];
+  EventText ev;
+  bool decoded = true;
+
+  if (code <= 0x39)
+  {
+    setUserEvent(ev, FCS("Armed by"), longListAccessCode(code + 0x23));
+    publishUserArmingDisarming(ev.user, partition);
+  }
+  else if (inRange(code, 0x3A, 0x73))
+  {
+    setUserEvent(ev, FCS("Disarmed by"), longListAccessCode(code - 0x17));
+    publishUserArmingDisarming(ev.user, partition);
+  }
+  else
+    decoded = false;
+
+  finishEvent(ev, decoded, FCS("Unknown data5  "), showEvent);
+}
+
+// Group 0x14: faults and bypasses of zones 33-64, TLink troubles
+//
+// Example: zone fault, zone 64
+//   Command   Partition YYY1YYY2   MMMMDD DDDHHHHH MMMMMM             Status             CRC
+//   11101011 0 00000000 00100001 00010110 11000000 00100100 00010100 01111111 11111111 10011000 [0xEB]
+//   11101100 0 00000000 00100001 00010110 11000000 00100100 00010100 01111111 00001011 10100101 [0xEC] Event: 011
+//   Byte 0   1    2        3        4        5        6        7        8        9        10
+//
+// Example: zone 64 bypassed on partition 1
+//   11101011 0 00000001 00100001 00010110 11000000 00011000 00010100 10011111 00000000 10101110 [0xEB]
+//   11101100 0 00000001 00100001 00010110 11000000 00011000 00010100 10011111 00010011 11000010 [0xEC] Event: 019
+void DSCkeybushome::printPanelStatus14(byte panelByte, byte partition, bool showEvent)
+{
+  const byte code = dsc.panelData[panelByte];
+  EventText ev;
+  bool decoded = true;
+
+  // The zone name includes the zone number in this group
+  if (inRange(code, 0x40, 0x5F))
+  {
+    setZoneEvent(ev, FCS("Zone restored"), code - 31, true);
+  }
+  else if (inRange(code, 0x60, 0x7F))
+  {
+    setZoneEvent(ev, FCS("Zone fault on"), code - 63, true);
+  }
+  else if (inRange(code, 0x80, 0x9F))
+  {
+    setZoneEvent(ev, FCS("Zone bypass on"), code - 95, true);
+  }
+  else
+  {
+    switch (code)
+    {
+    case 0xC0: ev.set(FCS("TLink"), FCS("com fault")); break;
+    case 0xC2: ev.set(FCS("Tlink"), FCS("net fault")); break;
+    case 0xC4: ev.set(FCS("TLink rec"), FCS("trouble")); break;
+    case 0xC5: ev.set(FCS("TLink receiver"), FCS("restored")); break;
+    default: decoded = false;
+    }
+  }
+
+  finishEvent(ev, decoded, FCS("Unknown data14  "), showEvent);
+}
+
+// Group 0x16: trouble acknowledged, wireless delinquency
+void DSCkeybushome::printPanelStatus16(byte panelByte, byte partition, bool showEvent)
+{
+  EventText ev;
+  bool decoded = true;
+
+  switch (dsc.panelData[panelByte])
+  {
+  case 0x80: ev.set(FCS("Trouble"), FCS("ack")); break;
+  case 0x81: ev.set(FCS("RF delin"), FCS("trouble")); break;
+  case 0x82: ev.set(FCS("RF delin"), FCS("rest")); break;
+  default: decoded = false;
+  }
+
+  finishEvent(ev, decoded, FCS("Unknown data16 "), showEvent);
+}
+
+// Group 0x17: access to the *1, *2 and *3 menus
+void DSCkeybushome::printPanelStatus17(byte panelByte, byte partition, bool showEvent)
+{
+  const byte code = dsc.panelData[panelByte];
+  EventText ev;
+  bool decoded = true;
+
+  // The first two ranges cover codes 1-34 and 40-42, the others cover 35-95
+  if (code <= 0x24)
+    setUserEvent(ev, FCS("[*2] by"), shortListAccessCode(code + 1));
+  else if (inRange(code, 0x25, 0x49))
+    setUserEvent(ev, FCS("[*3] by"), shortListAccessCode(code - 0x24));
+  else if (inRange(code, 0x4A, 0x83))
+    setUserEvent(ev, FCS("[*1] by"), longListAccessCode(code - 0x27));
+  else if (inRange(code, 0x84, 0xBD))
+    setUserEvent(ev, FCS("[*2] by"), longListAccessCode(code - 0x61));
+  else if (inRange(code, 0xBE, 0xF7))
+    setUserEvent(ev, FCS("[*3] by"), longListAccessCode(code - 0x9B));
+  else
+    decoded = false;
+
+  finishEvent(ev, decoded, FCS("Unknown data17 "), showEvent);
+}
+
+// Group 0x18: access codes, access to the *5 and *6 menus
+void DSCkeybushome::printPanelStatus18(byte panelByte, byte partition, bool showEvent)
+{
+  const byte code = dsc.panelData[panelByte];
+  EventText ev;
+  bool decoded = true;
+
+  if (code <= 0x39)
+    setUserEvent(ev, FCS("User "), longListAccessCode(code + 0x23));
+  else if (inRange(code, 0x3A, 0x95))
+    setUserEvent(ev, FCS("[*5] by"), longListAccessCode(code - 0x39));
+  else if (inRange(code, 0x96, 0xF1))
+    setUserEvent(ev, FCS("[*6] by"), longListAccessCode(code - 0x95));
+  else
+    decoded = false;
+
+  finishEvent(ev, decoded, FCS("Unknown data18 "), showEvent);
+}
+
+// Group 0x1B: system reset
+void DSCkeybushome::printPanelStatus1B(byte panelByte, byte partition, bool showEvent)
+{
+  EventText ev;
+  const bool decoded = dsc.panelData[panelByte] == 0xF1;
+  if (decoded)
+    ev.set(FCS("System reset "), FCS("trans"));
+
+  finishEvent(ev, decoded, FCS("Unknown data1b "), showEvent);
+}
+
+void DSCkeybushome::toLower(std::string *s)
+{
+  for (auto &c : *s)
+    c = tolower(c);
+}
+
+// Returns the number of partitions that are in use.
+byte DSCkeybushome::maxPartitions()
+{
+  byte count = 0;
+  for (byte partition = 0; partition < dscPartitions; partition++)
+  {
+    if (!dsc.disabled[partition])
+      count++;
+  }
+  return count;
+}
+
+// ---------------------------------------------------------------------------------------------------
+// 13. Status descriptions
+// ---------------------------------------------------------------------------------------------------
+
+// Stores the state of a partition (0-based) in status, in the terms of Home Assistant's alarm panel, and returns it.
+const char *DSCkeybushome::getPartitionStatus(byte partition, std::string &status)
+{
+  if (dsc.status[partition] == KP_DISARMED)
+    status = FC(STATUS_DISARMED);
+  else if (dsc.alarm[partition])
+    status = FC(STATUS_TRIGGERED);
+  else if (dsc.exitDelay[partition])
+    status = FC(STATUS_EXIT);
+  else if (dsc.entryDelay[partition])
+    status = FC(STATUS_ENTRY);
+  else if (dsc.noEntryDelay[partition])
+    status = FC(STATUS_NIGHT);
+  else if (dsc.armedStay[partition])
+    status = FC(STATUS_STAY);
+  else if (dsc.armedAway[partition])
+    status = FC(STATUS_ARM);
+#ifdef DETAILED_PARTITION_STATE
+  else if (dsc.ready[partition])
+    status = FC(STATUS_READY);
+  else if (dsc.status[partition] != KP_ENTER_ACCESS_CODE &&
+           !(dsc.status[partition] > 0x03 && dsc.status[partition] < 0x0e))
+    status = FC(STATUS_NOT_READY);
+#endif
+  else
+    status = FC(STATUS_DISARMED);
+  return status.c_str();
+}
+
+// Short text of a partition status code, for the partition message sensor. The LCD texts are in describeStatus().
+const __FlashStringHelper *DSCkeybushome::statusText(uint8_t statusCode)
+{
+  switch (statusCode)
+  {
+  case 0x01: return F("Ready");
+  case 0x02: return F("Stay zones open");
+  case 0x03: return F("Zones open");
+  case 0x04: return F("Armed stay");
+  case 0x05: return F("Armed away");
+  case 0x06: return F("No entry delay");
+  case 0x07: return F("Failed to arm");
+  case 0x08: return F("Exit delay");
+  case 0x09: return F("No entry delay");
+  case 0x0B: return F("Quick exit");
+  case 0x0C: return F("Entry delay");
+  case 0x0D: return F("Alarm memory");
+  case 0x10: return F("Keypad lockout");
+  case 0x11: return F("Alarm");
+  case 0x14: return F("Auto-arm");
+  case 0x15: return F("Arm with bypass");
+  case 0x16: return F("No entry delay");
+  case 0x17: return F("Power failure"); //??? not sure
+  case 0x22: return F("Alarm memory");
+  case 0x33: return F("Busy");
+  case 0x3D: return F("Disarmed");
+  case 0x3E: return F("Disarmed");
+  case 0x40: return F("Keypad blanked");
+  case 0x8A: return F("Activate zones");
+  case 0x8B: return F("Quick exit");
+  case 0x8E: return F("Invalid option");
+  case 0x8F: return F("Invalid code");
+  case 0x9E: return F("Enter * code");
+  case 0x9F: return F("Access_code");
+  case 0xA0: return F("Zone bypass");
+  case 0xA1: return F("Trouble menu");
+  case 0xA2: return F("Alarm memory");
+  case 0xA3: return F("Door chime on");
+  case 0xA4: return F("Door chime off");
+  case 0xA5: return F("Master code");
+  case 0xA6: return F("Access codes");
+  case 0xA7: return F("Enter new code");
+  case 0xA9: return F("User function");
+  case 0xAA: return F("Time and Date");
+  case 0xAB: return F("Auto-arm time");
+  case 0xAC: return F("Auto-arm on");
+  case 0xAD: return F("Auto-arm off");
+  case 0xAF: return F("System test");
+  case 0xB0: return F("Enable DLS");
+  case 0xB2: return F("Command output");
+  case 0xB7: return F("Installer code");
+  case 0xB8: return F("Enter * code");
+  case 0xB9: return F("Zone tamper");
+  case 0xBA: return F("Zones low batt.");
+  case 0xC6: return F("Zone fault menu");
+  case 0xC8: return F("Service required");
+  case 0xD0: return F("Keypads low batt");
+  case 0xD1: return F("Wireless low bat");
+  case 0xE4: return F("Installer menu");
+  case 0xE5: return F("Keypad slot");
+  case 0xE6: return F("Input: 2 digits");
+  case 0xE7: return F("Input: 3 digits");
+  case 0xE8: return F("Input: 4 digits");
+  case 0xEA: return F("Code: 2 digits");
+  case 0xEB: return F("Code: 4 digits");
+  case 0xEC: return F("Input: 6 digits");
+  case 0xED: return F("Input: 32 digits");
+  case 0xEE: return F("Input: option");
+  case 0xF0: return F("Function key 1");
+  case 0xF1: return F("Function key 2");
+  case 0xF2: return F("Function key 3");
+  case 0xF3: return F("Function key 4");
+  case 0xF4: return F("Function key 5");
+  case 0xF8: return F("Keypad program");
+  case 0xFF: return F("Disabled");
+  default: return F("Unknown");
+  }
+}
+
+} // namespace alarm_panel
+} // namespace esphome

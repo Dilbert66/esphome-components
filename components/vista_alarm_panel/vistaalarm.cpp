@@ -1,3222 +1,2639 @@
-// for documentation see project at https://github.com/Dilbert66/esphome-vistaecp
+// See vistaalarm.h for an overview. For documentation see the project at
+// https://github.com/Dilbert66/esphome-vistaecp
+//
+// This file is organized as follows:
+//   1. Setup and shutdown
+//   2. Sensors and zones
+//   3. Commands to the panel
+//   4. AUI (graphic keypad) requests
+//   5. Main loop
+//   6. Device messages (expanders, relays, RF)
+//   7. Keypad display (F7) messages
+//   8. Zone refresh and extended zone status
+//   9. Long range radio (LRR) messages
+//  10. Logging and conversion helpers
+//  11. Contact ID event descriptions
+
 #include "vistaalarm.h"
+
+#include <algorithm>
 
 #if !defined(ARDUINO_MQTT)
 #include "esphome/components/network/util.h"
 #endif
 
-#if defined(ESP32) 
+#if defined(ESP32)
 #include <esp_chip_info.h>
 #include <esp_task_wdt.h>
 #endif
 
-#define KP_ADDR 17 // only used as a default if not set in the yaml
-#define MAX_ZONES 48
-#define MAX_PARTITIONS 3
-#define DEFAULTPARTITION 1
-
-// default pins to use for serial comms to the panel
-// The pinouts below are only examples. You can choose any other gpio pin that is available and not needed for boot.
-// These have proven to work fine.
-#ifdef ESP32
-// esp32 use gpio pins 4,13,16-39
-#define RX_PIN 22
-#define TX_PIN 21
-#define MONITOR_PIN 18 // pin used to monitor the green TX line (3.3 level dropped from 12 volts
+// Panel activity goes to the serial port in the standalone build and to the ESPHome log otherwise
+#if defined(ARDUINO_MQTT)
+#define PANEL_LOGD(format, ...) Serial.printf(format "\n", ##__VA_ARGS__)
+#define PANEL_LOGI(format, ...) Serial.printf(format "\n", ##__VA_ARGS__)
 #else
-#define RX_PIN 5
-#define TX_PIN 4
-#define MONITOR_PIN 14 // pin used to monitor the green TX line (3.3 level dropped from 12 volts
+#define PANEL_LOGD(format, ...) ESP_LOGD(TAG, format, ##__VA_ARGS__)
+#define PANEL_LOGI(format, ...) ESP_LOGI(TAG, format, ##__VA_ARGS__)
 #endif
 
 #if !defined(ARDUINO_MQTT)
 namespace esphome
 {
-  namespace alarm_panel
-  {
+namespace alarm_panel
+{
 
-    Vista vista;
+Vista vista;
 
-    static const char *const TAG = "vista_alarm";
+static const char *const TAG = "vista_alarm";
 
-    vistaECPHome *alarmPanelPtr;
+vistaECPHome *alarmPanelPtr;
+
 #if defined(ESPHOME_MQTT)
-    std::function<void(const std::string &, JsonObject)> mqtt_callback;
-    const char *setalarmcommandtopic = "/alarm/set";
+std::function<void(const std::string &, JsonObject)> mqtt_callback;
+const char *setalarmcommandtopic = "/alarm/set";
 #endif
+#endif  // !ARDUINO_MQTT
 
-#endif
+// First byte of the messages we handle
+static constexpr uint8_t MSG_LOOP_DEVICE = 0xF0;  // polling loop device
+static constexpr uint8_t MSG_AUI = 0xF2;          // AUI (graphic keypad) message
+static constexpr uint8_t MSG_KEYS = 0xF6;         // keypad sending keys
+static constexpr uint8_t MSG_DISPLAY = 0xF7;      // keypad display update
+static constexpr uint8_t MSG_LRR = 0xF9;          // long range radio (event report)
+static constexpr uint8_t MSG_EXPANDER = 0xFA;     // zone expander or relay module
+static constexpr uint8_t MSG_RF = 0xFB;           // RF receiver
 
-    void vistaECPHome::stop()
-    {
-#if defined(ESP32) 
-       if (xHandle != nullptr)
-         vTaskSuspend(xHandle);
-#endif
-      vista.stop();
-    }
+static constexpr size_t AUI_QUEUE_MAX = 5;
+static constexpr unsigned long AUI_RESPONSE_TIMEOUT = 5000;  // ms
+static constexpr unsigned long REFRESH_INTERVAL = 60000;     // ms between republishing all statuses
+static constexpr uint16_t SYSTEM_ALARM_ZONE = 99;  // recorded when the panel is in alarm but gives no zone
 
-    vistaECPHome::vistaECPHome(char kpaddr, int receivePin, int transmitPin, int monitorTxPin, int maxzones, int maxpartitions, bool invertrx, bool inverttx, bool invertmon, uint8_t inputrx, uint8_t inputmon) : _keypadAddr1(kpaddr),
-                                                                                                                                                                                                                   _rxPin(receivePin),
-                                                                                                                                                                                                                   _txPin(transmitPin),
-                                                                                                                                                                                                                   _monitorPin(monitorTxPin),
-                                                                                                                                                                                                                   _maxZones(maxzones),
-                                                                                                                                                                                                                   _maxPartitions(maxpartitions),
-                                                                                                                                                                                                                   _invertRx(invertrx),
-                                                                                                                                                                                                                   _invertTx(inverttx),
-                                                                                                                                                                                                                   _invertMon(invertmon),
-                                                                                                                                                                                                                   _inputRx(inputrx),
-                                                                                                                                                                                                                   _inputMon(inputmon)
-    {
-      _partitionKeypads = new char[_maxPartitions + 1];
-      _partitions = new uint8_t[_maxPartitions];
-      partitionStates = new partitionStateType[_maxPartitions];
-      fireStatus = new alarmStatusType;
-      panicStatus = new alarmStatusType;
-      alarmStatus = new alarmStatusType;
-      alarmPanelPtr = this;
+// ===================================================================================================
+// 1. Setup and shutdown
+// ===================================================================================================
+
+vistaECPHome::vistaECPHome(char kpaddr, int receivePin, int transmitPin, int monitorTxPin, int maxzones,
+                           int maxpartitions, bool invertrx, bool inverttx, bool invertmon, uint8_t inputrx,
+                           uint8_t inputmon)
+    : _keypadAddr1(kpaddr),
+      _rxPin(receivePin),
+      _txPin(transmitPin),
+      _monitorPin(monitorTxPin),
+      _maxZones(maxzones),
+      _maxPartitions(maxpartitions),
+      _invertRx(invertrx),
+      _invertTx(inverttx),
+      _invertMon(invertmon),
+      _inputRx(inputrx),
+      _inputMon(inputmon)
+{
+  // The () zero initializes the memory
+  _partitionKeypads = new char[_maxPartitions + 1]();
+  _partitions = new uint8_t[_maxPartitions]();
+  partitionStates = new partitionStateType[_maxPartitions]();
+  fireStatus = new alarmStatusType();
+  panicStatus = new alarmStatusType();
+  alarmStatus = new alarmStatusType();
+  alarmPanelPtr = this;
 #if defined(ESPHOME_MQTT)
-      mqtt_callback = on_json_message_callback;
+  mqtt_callback = on_json_message_callback;
 #endif
-    }
-
-vistaECPHome::~vistaECPHome()
-{   
-      delete[] _partitionKeypads;
-      delete[] _partitions;
-      delete[] partitionStates;
-      delete alarmStatus;
-      delete fireStatus;
-      delete panicStatus;
-
 }
 
-    void vistaECPHome::zoneStatusUpdate(sensorObjType *zt)
-    {
-      if (!zt->zone) return;
+vistaECPHome::~vistaECPHome()
+{
+  delete[] _partitionKeypads;
+  delete[] _partitions;
+  delete[] partitionStates;
+  delete alarmStatus;
+  delete fireStatus;
+  delete panicStatus;
+}
 
-      std::string msg, zs1, lb;
-      zs1 = zt->check ? "T" : zt->open ? "O"
-                                       : "C";
-      msg = zt->bypass ? "B" : zt->alarm ? "A"
-                                         : "";
-      lb = zt->lowbat || zt->rflowbat ? "L" : "";
-      msg.append(zs1).append(lb);
-      publishZoneStatus(zt, msg.c_str());
+void vistaECPHome::stop()
+{
+#if defined(ESP32)
+  if (xHandle != nullptr)
+    vTaskSuspend(xHandle);
+#endif
+  vista.stop();
+}
 
-      if (zt->zone <= _maxZones) 
-        publishZoneStatus(zt, zt->open || zt->check);
-      else
-        publishZoneStatus(zt, zt->check || zt->open || zt->alarm || zt->trouble);
-    }
+void vistaECPHome::set_auiaddr(uint8_t addr)
+{
+  switch (addr)
+  {
+    case 1:
+    case 2:
+    case 5:
+    case 6:
+      _auiAddr = addr;
+      _auiAddrMask = 1 << addr;
+      break;
+    default:
+      _auiAddr = 0;
+      _auiAddrMask = 0;
+  }
+}
+
+void vistaECPHome::set_text(uint8_t text_idx, const char *text)
+{
+  switch (text_idx)
+  {
+    case 1:
+      FAULT = text;
+      break;
+    case 2:
+      BYPAS = text;
+      break;
+    case 3:
+      ALARM = text;
+      break;
+    case 4:
+      FIRE = text;
+      break;
+    case 5:
+      CHECK = text;
+      break;
+    case 6:
+      TRBL = text;
+      break;
+    case 7:
+      HITSTAR = text;
+      break;
+    default:
+      break;
+  }
+}
+
+// The driver only uses addresses 16 to 23 as its own keypad address
+void vistaECPHome::setDefaultKpAddr(uint8_t p)
+{
+  if (p > _maxPartitions || p < 1)
+    return;
+  uint8_t addr = _partitionKeypads[p];
+  if (addr > 15 && addr < 24)
+    vista.setKpAddr(addr);
+}
+
+#if defined(ARDUINO_MQTT)
+void vistaECPHome::begin()
+#else
+void vistaECPHome::setup()
+#endif
+{
+#ifdef ESP32
+  ESP_LOGD(TAG, "Start setup: Free heap: %lu", esp_get_free_heap_size());
+#endif
+
+#if !defined(ARDUINO_MQTT)
+  // Change the polling interval from the default 16ms to 8ms, so that we do not miss a response window
+  // on commands.
+  set_update_interval(8);
+#endif
+
+#if defined(ESPHOME_MQTT)
+  _topicPrefix = mqtt::global_mqtt_client->get_topic_prefix();
+  mqtt::MQTTDiscoveryInfo mqttDiscInfo = mqtt::global_mqtt_client->get_discovery_info();
+  _topic = mqttDiscInfo.prefix + "/alarm_control_panel/" + _topicPrefix + "/config";
+  mqtt::global_mqtt_client->subscribe_json(_topicPrefix + setalarmcommandtopic, mqtt_callback);
+#endif
+
+#if defined(USE_API)
+#if defined(USE_API_CUSTOM_SERVICES) or defined(USE_API_SERVICES)
+  register_service(&vistaECPHome::set_panel_time, "set_panel_time", {});
+  register_service(&vistaECPHome::alarm_keypress, "alarm_keypress", {"keys"});
+  register_service(&vistaECPHome::send_cmd_bytes, "send_cmd_bytes", {"addr", "hexdata", "isaui"});
+  register_service(&vistaECPHome::alarm_keypress_partition, "alarm_keypress_partition", {"keys", "partition"});
+  register_service(&vistaECPHome::alarm_disarm, "alarm_disarm", {"code", "partition"});
+  register_service(&vistaECPHome::alarm_arm_home, "alarm_arm_home", {"partition"});
+  register_service(&vistaECPHome::alarm_arm_night, "alarm_arm_night", {"partition"});
+  register_service(&vistaECPHome::alarm_arm_away, "alarm_arm_away", {"partition"});
+  register_service(&vistaECPHome::alarm_trigger_panic, "alarm_trigger_panic", {"code", "partition"});
+  register_service(&vistaECPHome::alarm_trigger_fire, "alarm_trigger_fire", {"code", "partition"});
+  register_service(&vistaECPHome::set_zone_fault, "set_zone_fault", {"zone", "fault"});
+#else
+#error "Missing 'custom_services: true' line in the api: section"
+#endif
+#endif
+
+  // Publish the initial states
+  publishSystemStatus(STATUS_ONLINE, 1);
+  publishStatus(SAC, true, 1);
+
+  vista.lrrSupervisor = _lrrSupervisor;  // if true, we emulate an lrr supervisor. Use when there is no real one
+  setDefaultKpAddr(_defaultPartition);
+
+  for (uint8_t p = 0; p < _maxPartitions; p++)
+  {
+    partitionStates[p] = partitionStates_INIT;
+    _partitions[p] = 0;
+    publishSystemStatus(STATUS_NOT_READY, p + 1);
+    publishBeeps(0, p + 1);
+  }
+  publishLrrMsg("ESP Restart");
+  publishRfMsg(" ");
+
+#if defined(ESP32)
+  // The panel gets its own task, on the second core if there is one. This keeps its interrupts off the
+  // core that runs the network code.
+  esp_chip_info_t info;
+  esp_chip_info(&info);
+  ESP_LOGE(TAG, "Cores: %d", info.cores);
+  ESP_LOGE(TAG, "Running on core %d", xPortGetCoreID());
+  uint8_t core = info.cores > 1 ? ASYNC_CORE : 0;
+  xTaskCreatePinnedToCore(this->cmdQueueTask,  // function to implement the task
+                          "cmdQueueTask",      // name of the task
+                          3200,                // stack size
+                          (void *) this,       // task input parameter
+                          10,                  // priority of the task
+                          &xHandle,            // task handle
+                          core);               // core where the task should run
+  ESP_LOGD(TAG, "Completed setup. Free heap=%lu", esp_get_free_heap_size());
+#else
+  vista.begin(_rxPin, _txPin, _keypadAddr1, _monitorPin, _invertRx, _invertTx, _invertMon, _inputRx, _inputMon);
+#endif
+}
+
+// ===================================================================================================
+// 2. Sensors and zones
+// ===================================================================================================
 
 #if defined(ARDUINO_MQTT)
 
-
-    void vistaECPHome::publishBinaryState(const std::string *idstr, uint8_t num, bool open)
-    {
-      if (binarySensorCallback != NULL)
-        binarySensorCallback(idstr, num, open);
-    }
-
-    void vistaECPHome::publishTextState(const std::string *idstr, uint8_t num, std::string *text)
-    {
-      if (textSensorCallback != NULL)
-        textSensorCallback(idstr, num, text);
-    }
-
-#else
-// void vistaECPHome::publishBinaryState(const std::string &idstr, uint8_t num, bool open)
-// {
-//   std::string id = idstr;
-//   if (num)
-//     id += "_" + std::to_string(num);
-//   auto bMap=App.get_binary_sensors();
-//   auto it = std::find_if(bMap.begin(), bMap.end(), [id](binary_sensor::BinarySensor *bs)
-//                          { return bs->get_object_id() == id; });
-//   if (it != bMap.end() && (*it)->state != open)
-//     (*it)->publish_state(open);
-// }
-
-// void vistaECPHome::publishTextState(const std::string &idstr, uint8_t num, std::string *text)
-// {
-//   std::string id = idstr;
-//   if (num)
-//     id += "_" + std::to_string(num);
-//   auto tMap=App.get_text_sensors();
-
-//   auto it = std::find_if(tMap.begin(), tMap.end(), [id](text_sensor::TextSensor *ts)
-//                          { return ts->get_object_id() == id; });
-//   if (it != tMap.end() && (*it)->state != *text)
-//     (*it)->publish_state(*text);
-      
-// }
-
 void vistaECPHome::publishBinaryState(const std::string &idstr, uint8_t num, bool open)
 {
-  std::string id = idstr;
-  if (num)
-  {
-    id += "_" + std::to_string(num);
-  }
-  auto s=getSensorObj(id.c_str());
-
-
-  if (s != nullptr && s->sensorPtr != nullptr  && s->is_binary) {
-       //printf("num=%d,id=%s,idtype=%s,open=%d\r\n",num,id.c_str(),s->id_type,open);
-    binary_sensor::BinarySensor * bs = reinterpret_cast<binary_sensor::BinarySensor*> (s->sensorPtr);
-    if (bs->state != open)
-       bs->publish_state(open);
-    //printf("after binary sensor\r\n");
-  }
+  if (binarySensorCallback != NULL)
+    binarySensorCallback(idstr, num, open);
 }
 
 void vistaECPHome::publishTextState(const std::string &idstr, uint8_t num, std::string *text)
 {
-  std::string id = idstr;
-  if (num)
-  {
-    id += "_" + std::to_string(num);
-  }
-  auto s=getSensorObj(id.c_str());
-  if (s != nullptr && s->sensorPtr != nullptr && !s->is_binary) {
-    text_sensor::TextSensor * ts = reinterpret_cast<text_sensor::TextSensor*>(s->sensorPtr);
-      ts->publish_state(*text);
-  }
-
+  if (textSensorCallback != NULL)
+    textSensorCallback(idstr, num, text);
 }
 
+void vistaECPHome::publishZoneStatus(sensorObjType *zt, const char *open)
+{
+  if (zt == NULL || !zt->zone)
+    return;
+  std::string text = open;
+  publishTextState(SZONE, zt->zone, &text);
+}
 
+void vistaECPHome::publishZoneStatus(sensorObjType *zt, bool open)
+{
+  if (zt == NULL || !zt->zone)
+    return;
+  publishBinaryState(SZONE, zt->zone, open);
+}
 
+void vistaECPHome::createZone(uint16_t z, uint8_t p)
+{
+  sensorObjType *zt = getZone(z);
+  if (zt->zone == z)
+    return;
 
-    const char * vistaECPHome::getIdType(uint32_t hash)
-    {
+  sensorObjType n = sensorObjType_INIT;
+  n.zone = z;
+  n.active = true;
+  n.partition = p;
+  getRFSerial(&n);
 
-       if (hash==0) return "";
-      auto it = std::find_if(extZones.begin(), extZones.end(), [hash](sensorObjType &f)
-      { return f.hash == hash; });
+  extZones.push_back(n);
+  PANEL_LOGD("added zone %d", extZones.back().zone);
+  publishZoneStatus(&n, "C");
+  publishZoneStatus(&n, false);
+}
 
-      return it != extZones.end()? (*it).id_type:"";
+#else
 
-       
-    }
-    
-#endif
+// Builds the id code of a sensor, e.g. "rdy" and 1 give "rdy_1". No number is added for 0.
+static std::string sensorId(const std::string &idstr, uint8_t num)
+{
+  return num ? idstr + "_" + std::to_string(num) : idstr;
+}
 
-    vistaECPHome::sensorObjType *vistaECPHome::getSensorObj(const char *id_type)
-    {
- 
-      auto it = std::find_if(extZones.begin(), extZones.end(), [id_type](sensorObjType &f)
-                             { return strcmp(f.id_type,id_type) == 0; });
-       
-      return it != extZones.end()? &(*it):nullptr;                       
-    }
-
-
-
-
-#if !defined(ARDUINO_MQTT)
-
-    // int vistaECPHome::getZoneNumber(char *zid)
-    // {
-    //   MatchState ms;
-    //   char buf[20];
-    //   char res;
-    //   ms.Target((char *)zid);
-    //   res = ms.Match("^[zZ](%d+)$");
-    //   if (res == REGEXP_MATCHED)
-    //   {
-    //     ms.GetCapture(buf, 0);
-    //     int z = toInt(buf, 10);
-    //     sensorObjType *zt = getZone(z);
-    //     if (zt->zone != z)
-    //       return z;
-    //   }
-    //   return 0;
-    // }
-
-    // int vistaECPHome::getSensorMatch(char * oid)
-    // {
-    //   MatchState ms;
-    //   char buf[20];
-    //   char res;
-    //   ms.Target((char *)oid);
-    //   res = ms.Match("(%a+)\_*(%d*)$");
-    //   if (res == REGEXP_MATCHED)
-    //   {
-    //     ms.GetCapture(buf,1);
-    //     int p = toInt(buf, 10);
-    //     ms.GetCapture(buf, 0);
-    //     if (strcmp(buf,"ss")==0)
-    //       partitionSensors[p].ss=obj;
-    //     else if (strcmp(buf,"lrr")==0)
-    //       partitionSensors[p].lrr=obj;
-    //     else if (strcmp(buf,"rf")==0)
-    //       partitionSensors[p].rf=obj;
-    //   else if (strcmp(buf,"ln1")==0)
-    //       partitionSensors[p].lrr=obj;
-    //   }
-    //   return 0;
-    // }
-
-    // void vistaECPHome::enableModuleAddr(sensorObjType n){
-    //    if ( n.serial > 0) return; //rf emulation
-    //      uint8_t addr = 0;
-    //      uint8_t zone=n.zone;
-    //       if (zone > 8 && zone < 17)
-    //       {
-    //         addr = 7;
-    //       }
-    //       else if (zone > 16 && zone < 25)
-    //       {
-    //         addr = 8;
-    //       }
-    //       else if (zone > 24 && zone < 33)
-    //       {
-    //         addr = 9;
-    //       }
-    //       else if (zone > 32 && zone < 41)
-    //       {
-    //         addr = 10;
-    //       }
-    //       else if (zone > 40 && zone < 49)
-    //       {
-    //         addr = 11;
-    //       }
-    //       else
-    //         return;
-    //       vista.addModule(addr);
-  
-    // }
-
-    void vistaECPHome::createSensorFromObj(void *obj, uint8_t p, uint32_t serial, uint8_t loop, uint8_t type, bool emulated,const char *id_type, bool is_binary)
-    {
-
-      MatchState ms;
-      char buf[20];
-      char res;
-      int z = 0;
-      if (strcmp(id_type,"")==0 ) return;
-
-        ms.Target((char *)id_type);
-        res = ms.Match("^[zZ](%d+)$");
-        if (res == REGEXP_MATCHED)
-        {
-          ms.GetCapture(buf, 0);
-          z = toInt(buf, 10);
-        }
-
-          if (z ) {
-            sensorObjType * n = getZone(z);
-            if (n->zone == z) {
-              if (n->sensorPtr==nullptr)
-                n->sensorPtr=obj;
-              if (!n->partition)
-                n->partition=p;
-              return;  //already exists
-            }
-         }
-
-      sensorObjType s = sensorObjType_INIT;
-      s.zone = z;
-      s.sensorPtr = obj;
-      s.active = true;
-      s.partition = p;
-      s.type=type;
-      s.emulated=emulated;
-      s.is_binary=is_binary;
-      s.id_type=id_type;
-
-
-
+// The key that identifies an entity. ESPHome renamed the call in 2026.12.
+template<typename T> static uint32_t entityHash(T *entity)
+{
 #if ESPHOME_VERSION_CODE < VERSION_CODE(2026, 12, 0)
-        if (is_binary) 
-        {
-          s.hash = reinterpret_cast<binary_sensor::BinarySensor  *>(obj)->get_object_id_hash();
-        } else {
-          s.hash = reinterpret_cast<text_sensor::TextSensor *>(obj)->get_object_id_hash();
-        }
+  return entity->get_object_id_hash();
 #else
-        if (is_binary) 
-        {
-          s.hash = reinterpret_cast<binary_sensor::BinarySensor  *>(obj)->get_entity_key();
-        } else {
-          s.hash = reinterpret_cast<text_sensor::TextSensor *>(obj)->get_entity_key();
-        }
+  return entity->get_entity_key();
 #endif
-        
-         
-      if (serial == 0 ) 
-        getRFSerial(&s);
-      else
-      {
-        s.serial = serial;
-        s.loopmask=getLoopMask(loop,type);
-      }
-      extZones.push_back(s);
-      if (!is_binary && z){
-        publishZoneStatus(&s, "C");
-      }
-      if (z)
-        ESP_LOGD(TAG, "added  zone %d, serial=%lu", extZones.back().zone,s.serial);
-    }
+}
 
+// The friendly name of an entity. ESPHome replaced get_name() in 2026.11.
+template<typename T> static std::string entityName(T *entity)
+{
+#if ESPHOME_VERSION_CODE >= VERSION_CODE(2026, 11, 0)
+  char name_buf[ENTITY_NAME_BUF_SIZE];
+  return entity->get_name_to(name_buf).c_str();
 #else
-
-    void vistaECPHome::createZone(uint16_t z, uint8_t p)
-    {
-
-      sensorObjType *zt = getZone(z);
-      if (zt->zone == z)
-        return;
-
-      sensorObjType n = sensorObjType_INIT;
-      n.zone = z;
-      n.active = true;
-      n.partition = p;
-      getRFSerial(&n);
-
-      extZones.push_back(n);
-      ESP_LOGD(TAG, "added zone %d", extZones.back().zone);
-      publishZoneStatus(&n, "C");
-      publishZoneStatus(&n, false);
-    }
+  return entity->get_name().c_str();
 #endif
+}
 
+void vistaECPHome::publishBinaryState(const std::string &idstr, uint8_t num, bool open)
+{
+  sensorObjType *s = getSensorObj(sensorId(idstr, num).c_str());
+  if (s == nullptr || s->sensorPtr == nullptr || !s->is_binary)
+    return;
 
-    void vistaECPHome::getZoneName(uint16_t zone, std::string &out,  bool append)
+  auto *bs = reinterpret_cast<binary_sensor::BinarySensor *>(s->sensorPtr);
+  if (bs->state != open)
+    bs->publish_state(open);
+}
+
+void vistaECPHome::publishTextState(const std::string &idstr, uint8_t num, std::string *text)
+{
+  sensorObjType *s = getSensorObj(sensorId(idstr, num).c_str());
+  if (s == nullptr || s->sensorPtr == nullptr || s->is_binary)
+    return;
+
+  reinterpret_cast<text_sensor::TextSensor *>(s->sensorPtr)->publish_state(*text);
+}
+
+void vistaECPHome::publishZoneStatus(sensorObjType *zt, const char *open)
+{
+  if (zt == NULL || !zt->zone || zt->sensorPtr == nullptr || zt->is_binary)
+    return;
+  reinterpret_cast<text_sensor::TextSensor *>(zt->sensorPtr)->publish_state(open);
+}
+
+void vistaECPHome::publishZoneStatus(sensorObjType *zt, bool open)
+{
+  if (zt == NULL || !zt->zone || zt->sensorPtr == nullptr || !zt->is_binary)
+    return;
+  reinterpret_cast<binary_sensor::BinarySensor *>(zt->sensorPtr)->publish_state(open);
+}
+
+const char *vistaECPHome::getIdType(uint32_t hash)
+{
+  if (hash == 0)
+    return "";
+  auto it = std::find_if(extZones.begin(), extZones.end(), [hash](sensorObjType &f) { return f.hash == hash; });
+  return it != extZones.end() ? it->id_type : "";
+}
+
+// Called by the generated code for each binary and text sensor in the yaml. id_type names what the
+// sensor shows, e.g. "z5" for zone 5 or "rdy_1" for the ready light of partition 1.
+void vistaECPHome::createSensorFromObj(void *obj, uint8_t p, uint32_t serial, uint8_t loop, uint8_t type,
+                                       bool emulated, const char *id_type, bool is_binary)
+{
+  if (strcmp(id_type, "") == 0)
+    return;
+
+  // Get the zone number. It stays 0 for sensors that are not zones.
+  int z = 0;
+  MatchState ms;
+  ms.Target((char *) id_type);
+  if (ms.Match("^[zZ](%d+)$") == REGEXP_MATCHED)
+  {
+    char buf[20];
+    ms.GetCapture(buf, 0);
+    z = toInt(buf, 10);
+  }
+
+  // If the zone already exists, only fill in what it does not have yet
+  if (z)
+  {
+    sensorObjType *n = getZone(z);
+    if (n->zone == z)
     {
-     out = std::to_string(zone);
-#if !defined(ARDUINO_MQTT)
-
-      auto it = std::find_if(extZones.begin(), extZones.end(), [zone](sensorObjType &f)
-                             { return f.zone == zone + 1; });
-      if (it != extZones.end()) {
-                sensorObjType s = (*it);
-                if (s.sensorPtr != nullptr) {
-                  const char * name;
-
-
-
-            #if ESPHOME_VERSION_CODE >= VERSION_CODE(2026, 11, 0)  
-                char name_buf[ENTITY_NAME_BUF_SIZE];   
-                if (s.is_binary) {
-                  name = reinterpret_cast<binary_sensor::BinarySensor *>(s.sensorPtr)->get_name_to(name_buf).c_str();
-                } else {
-                  name = reinterpret_cast<text_sensor::TextSensor *>(s.sensorPtr)->get_name_to(name_buf).c_str();
-                }
-            #else                  
-                  if (s.is_binary) {
-                    name = reinterpret_cast<binary_sensor::BinarySensor *>(s.sensorPtr)->get_name().c_str();
-                  } else {
-                    name = reinterpret_cast<text_sensor::TextSensor *>(s.sensorPtr)->get_name().c_str();
-                  }
-            #endif
-                   if (append) {
-                    out= std::string(name).append(" (").append(std::to_string(zone)).append(")");
-                   } else {
-                    out = std::string(name);
-                   }
-                }
-      }
-      
-#endif
-     
-
+      if (n->sensorPtr == nullptr)
+        n->sensorPtr = obj;
+      if (!n->partition)
+        n->partition = p;
+      return;
     }
+  }
 
-    vistaECPHome::sensorObjType *vistaECPHome::getZone(uint16_t z)
-    {
+  sensorObjType s = sensorObjType_INIT;
+  s.zone = z;
+  s.sensorPtr = obj;
+  s.active = true;
+  s.partition = p;
+  s.type = type;
+  s.emulated = emulated;
+  s.is_binary = is_binary;
+  s.id_type = id_type;
+  s.hash = is_binary ? entityHash(reinterpret_cast<binary_sensor::BinarySensor *>(obj))
+                     : entityHash(reinterpret_cast<text_sensor::TextSensor *>(obj));
 
-      auto it = std::find_if(extZones.begin(), extZones.end(), [&z](sensorObjType &f)
-                             { return f.zone == z; });
-      if (it != extZones.end())
-        return &(*it);
+  // The serial number comes from the sensor's own settings, or else from the rfseriallookup list
+  if (serial == 0)
+    getRFSerial(&s);
+  else
+  {
+    s.serial = serial;
+    s.loopmask = getLoopMask(loop, type);
+  }
+
+  extZones.push_back(s);
+  if (!is_binary && z)
+    publishZoneStatus(&s, "C");
+  if (z)
+    ESP_LOGD(TAG, "added  zone %d, serial=%lu", extZones.back().zone, s.serial);
+}
+
+#endif  // !ARDUINO_MQTT
+
+vistaECPHome::sensorObjType *vistaECPHome::getSensorObj(const char *id_type)
+{
+  auto it = std::find_if(extZones.begin(), extZones.end(),
+                         [id_type](sensorObjType &f) { return strcmp(f.id_type, id_type) == 0; });
+  return it != extZones.end() ? &(*it) : nullptr;
+}
+
+vistaECPHome::sensorObjType *vistaECPHome::getZone(uint16_t z)
+{
+  auto it = std::find_if(extZones.begin(), extZones.end(), [z](sensorObjType &f) { return f.zone == z; });
+  if (it != extZones.end())
+    return &(*it);
 #if defined(ARDUINO_MQTT)
-      return createZone(z);
+  return createZone(z);
 #else
   return &sensorObjType_INIT;
 #endif
-    }
-
-    vistaECPHome::sensorObjType *vistaECPHome::getZoneFromSerial(uint32_t serialCode)
-    {
-      auto it = std::find_if(extZones.begin(), extZones.end(), [serialCode](sensorObjType &f)
-                             { return f.serial == serialCode; });
-      if (it != extZones.end())
-      {
-        return &(*it);
-      }
-      return &sensorObjType_INIT;
-    }
-
-    void vistaECPHome::getRFSerial(sensorObjType *zt)
-    {
-
-      if (_rfSerialLookup != NULL && *_rfSerialLookup)
-      {
-        std::string s = _rfSerialLookup;
-
-        size_t pos, pos1, pos2;
-        s.append(",");
-        while ((pos = s.find(',')) != std::string::npos)
-        {
-          std::string token, token1, token2, token3;
-          token = s.substr(0, pos);
-          pos1 = token.find(':');
-          pos2 = token.find(':', pos1 + 1);
-          token1 = token.substr(0, pos1); // serial
-          if (pos2 != std::string::npos)
-          {
-            token2 = token.substr(pos1 + 1, pos2 - pos1 - 1); // loop
-            token3 = token.substr(pos2 + 1);                  // zone
-          }
-          if (token1 != "" && token2 != "" && token3 != "")
-          {
-            uint8_t zone = toInt(token3, 10);
-            uint8_t loop = toInt(token2, 10);
-            uint32_t rfserial = toInt(token1, 10);
-            if (rfserial > 0 && zt->zone == zone)
-            {
-              zt->loopmask=getLoopMask(loop,RF_TYPE);
-              zt->serial = rfserial;
-              zt->type=RF_TYPE;
-              return;
-            }
-          }
-          s.erase(0, pos + 1); /* erase() function store the current positon and move to next token. */
-        }
-      }
-    }
-
-#if defined(ESPHOME_MQTT)
-    void vistaECPHome::on_json_message_callback(const std::string &topic, JsonObject payload)
-    {
-      alarmPanelPtr->on_json_message(topic, payload);
-    }
-
-    void vistaECPHome::on_json_message(const std::string &topic, JsonObject payload)
-    {
-      int p = 0;
-
-      if (topic.find(setalarmcommandtopic) != std::string::npos)
-      {
-       // if (payload.containsKey("partition"))
-       if (payload["partition"].is<int>())
-          p = payload["partition"];
-
-       if (payload["addr"].is<int>())
-        {
-          p = payload["addr"];
-          std::string s = payload["keys"];
-          int NumberChars = s.length();
-          char bytes[NumberChars/2];
-          for (int i = 0; i < NumberChars; i += 2)
-          {
-            bytes[i / 2] = toInt(s.substr(i, 2), 16);
-          }
-          vista.writeDirect(bytes, p, NumberChars / 2);
-          return;
-        }
-        
-        if (payload["state"].is<std::string>())
-        {
-          const char *c = "";
-          if (payload["code"].is<std::string>())
-            c = payload["code"];
-          std::string code = c;
-          std::string s = payload["state"];
-          set_alarm_state(s, code, p);
-        }
-        else if (payload["keys"].is<std::string>())
-        {
-          std::string s = payload["keys"];
-          alarm_keypress_partition(s, p);
-        }
-        else if (payload["fault"].is<bool>() && payload["zone"].is<std::string>())
-        {
-          bool b = false;
-          std::string s1 = payload["fault"];
-          if (s1 == "ON" || s1 == "on" || s1 == "1")
-            b = true;
-          p = payload["zone"];
-          // ESP_LOGE(TAG,"set zone fault %s,%s,%d,%d",s2.c_str(),c,b,p);
-          set_zone_fault(p, b);
-        }
-      }
-    }
-#endif
-
-    void vistaECPHome::processAuiQueue()
-    {
-      if (auiCmd.state != rsidle && (millis() - auiCmd.time) > 5000)
-      { // reset auicmd state if no f2 response after 5 seconds
-        ESP_LOGD("TAG", "Setting auicmd state to idle");
-        auiCmd.state = rsidle;
-        auiCmd.pending = false;
-      }
-      if (auiQueue.size() > 0 && auiCmd.state == rsidle)
-      {
-        auiCmd = auiQueue.front();
-        auiQueue.pop();
-        switch (auiCmd.state)
-        {
-        case rsdate:
-          sendAuiTime();
-          break;
-        case rsopenzones:
-          sendZoneRequest();
-          break;
-        default:
-          break;
-        }
-      }
-    }
-
-    void vistaECPHome::set_panel_time()
-    {
-#if defined(USE_TIME)
-
-      if (_auiAddr)
-      {
-        if (auiCmd.state != rsidle)
-        {
-          auiCmdType c;
-          c.state = rsdate;
-          if (auiQueue.size() < 5)
-            auiQueue.push(c);
-        }
-        else
-          sendAuiTime();
-      }
-      if (vistaCmd == nullptr || vistaCmd->statusFlags.programMode || _auiAddr)
-        return;
-      ESPTime rtc = now();
-      if (!rtc.is_valid())
-        return;
-      int hour = rtc.hour;
-      int year = rtc.year;
-      char ampm = hour < 12 ? 2 : 1;
-      if (hour > 12)
-        hour -= 12;
-      char cmd[30];
-      sprintf(cmd, "%s#63*|%02d%02d%01d%02d%02d%02d*", _accessCode, hour, rtc.minute, ampm, rtc.year % 100, rtc.month, rtc.day_of_month);
-#if not defined(ARDUINO_MQTT)
-      ESP_LOGD(TAG, "Send time string: %s", cmd);
-#endif
-      int addr = _partitionKeypads[_defaultPartition];
-      vista.write(cmd, addr);
-
-#endif
-    }
-    /*
-void vistaECPHome::set_panel_time_manual(int year, int month, int day, int hour, int minute,int seconds, int dow)
-    {
-
-      bool r=sendAuiTime(year, month, day, hour, minute, seconds,dow);
-      if (vistaCmd->statusFlags.programMode || r)
-        return;
-      char ampm = hour < 12 ? 2 : 1;
-      if (hour > 12)
-        hour -= 12;
-      char cmd[30];
-      sprintf(cmd, "%s#63*|%02d%02d%1d%02d%02d%02d*", _accessCode, hour, minute, ampm, year % 100, month, day);
-#if defined(ARDUINO_MQTT)
-      Serial.printf("Setting panel time...\n");
-#else
-  ESP_LOGD(TAG, "Send time string: %s", cmd);
-#endif
-
-      int addr = _partitionKeypads[_defaultPartition];
-      vista.write(cmd, addr);
-    }
-    */
-
-#if defined(ARDUINO_MQTT)
-    void vistaECPHome::begin()
-    {
-#else
-void vistaECPHome::setup()
-{
-#endif
-#ifdef ESP32
-      ESP_LOGD(TAG, "Start setup: Free heap: %lu",  esp_get_free_heap_size());
-#endif
-        // tg_timer_init(TIMER_GROUP_0, TIMER_0);
-      //  use a pollingcomponent and change the default polling interval from 16ms to 8ms to enable
-      //   the system to not miss a response window on commands.
-#if !defined(ARDUINO_MQTT)
-
-      set_update_interval(8); // set looptime to 8ms
-    //  loadZones();
-#endif
-
-#if defined(ESPHOME_MQTT)
-      _topicPrefix = mqtt::global_mqtt_client->get_topic_prefix();
-      mqtt::MQTTDiscoveryInfo mqttDiscInfo = mqtt::global_mqtt_client->get_discovery_info();
-      std::string discovery_prefix = mqttDiscInfo.prefix;
-      _topic = discovery_prefix + "/alarm_control_panel/" + _topicPrefix + "/config";
-      mqtt::global_mqtt_client->subscribe_json(_topicPrefix + setalarmcommandtopic, mqtt_callback);
-
-#endif
-#if defined(USE_API)
- #if defined(USE_API_CUSTOM_SERVICES) or defined(USE_API_SERVICES)
-      register_service(&vistaECPHome::set_panel_time, "set_panel_time", {});
-      register_service(&vistaECPHome::alarm_keypress, "alarm_keypress", {"keys"});
-      register_service(&vistaECPHome::send_cmd_bytes, "send_cmd_bytes", {"addr", "hexdata","isaui"});
-      register_service(&vistaECPHome::alarm_keypress_partition, "alarm_keypress_partition", {"keys", "partition"});
-      register_service(&vistaECPHome::alarm_disarm, "alarm_disarm", {"code", "partition"});
-      register_service(&vistaECPHome::alarm_arm_home, "alarm_arm_home", {"partition"});
-      register_service(&vistaECPHome::alarm_arm_night, "alarm_arm_night", {"partition"});
-      register_service(&vistaECPHome::alarm_arm_away, "alarm_arm_away", {"partition"});
-      register_service(&vistaECPHome::alarm_trigger_panic, "alarm_trigger_panic", {"code", "partition"});
-      register_service(&vistaECPHome::alarm_trigger_fire, "alarm_trigger_fire", {"code", "partition"});
-      register_service(&vistaECPHome::set_zone_fault, "set_zone_fault", {"zone", "fault"});
-      #else
-      #error "Missing "custom_services: true" line in the api: section"
-      #endif
-#endif
-      publishSystemStatus(STATUS_ONLINE, 1);
-      publishStatus(SAC, true, 1);
-
-      vista.lrrSupervisor = _lrrSupervisor; // if we don't have a monitoring lrr supervisor we emulate one if set to true
-
-      setDefaultKpAddr(_defaultPartition);
-
-      for (uint8_t p = 0; p < _maxPartitions; p++)
-      {
-        partitionStates[p]=partitionStates_INIT;
-        _partitions[p] = 0;
-        publishSystemStatus(STATUS_NOT_READY, p + 1);
-        publishBeeps(0, p + 1);
-      }
-      publishLrrMsg("ESP Restart");
-      publishRfMsg(" ");
-#if defined(ESP32) || defined(USE_ESP_IDF)
-      esp_chip_info_t info;
-      esp_chip_info(&info);
-      ESP_LOGE(TAG, "Cores: %d", info.cores);
-      ESP_LOGE(TAG,"Running on core %d",xPortGetCoreID());
-      uint8_t core = info.cores > 1 ? ASYNC_CORE : 0;
-      xTaskCreatePinnedToCore(
-          this->cmdQueueTask, // Function to implement the task
-          "cmdQueueTask",     // Name of the task
-          3200,               // Stack size in words
-          (void *)this,       // Task input parameter
-          10,                 // Priority of the task
-          &xHandle            // Task handle.
-          ,
-          core // Core where the task should run. 
-      );
-
-  //     // use a task on core 1 (if multicore) to setup interrupts.  We avoid running interrupt jobs on same core as network to avoid issues
-  //     TaskHandle_t setupHandle;
-  //           xTaskCreatePinnedToCore(
-  //     this->setupTask, // setup task
-  //     "setupTask",     // Name of the task
-  //       1000,               // Stack size in words
-  //     (void *)this,       // Task input parameter
-  //     10,                 // Priority of the task
-  //     &setupHandle            // Task handle.
-  //     ,
-  //     core // Core where the task should run. 
-  // );
-        ESP_LOGD(TAG, "Completed setup. Free heap=%lu", esp_get_free_heap_size());
-#else
-      vista.begin(_rxPin, _txPin, _keypadAddr1, _monitorPin, _invertRx, _invertTx, _invertMon, _inputRx, _inputMon);
-#endif
-
-
-    }
-
-    void vistaECPHome::alarm_disarm(std::string code, int32_t partition)
-    {
-
-      set_alarm_state("D", code, partition);
-    }
-
-    void vistaECPHome::alarm_arm_home(int32_t partition)
-    {
-
-      set_alarm_state("S", "", partition);
-    }
-
-    void vistaECPHome::alarm_arm_night(int32_t partition)
-    {
-
-      set_alarm_state("N", "", partition);
-    }
-
-    void vistaECPHome::alarm_arm_away(int32_t partition)
-    {
-
-      set_alarm_state("A", "", partition);
-    }
-
-    void vistaECPHome::alarm_trigger_fire(std::string code, int32_t partition)
-    {
-
-      set_alarm_state("F", code, partition);
-    }
-
-    void vistaECPHome::alarm_trigger_panic(std::string code, int32_t partition)
-    {
-
-      set_alarm_state("P", code, partition);
-    }
-
-    void vistaECPHome::set_zone_fault(int32_t zone, bool fault)
-    {
-      sensorObjType *z = getZone(zone);
-       ESP_LOGD(TAG,"Setting fault %d to zone %ld",fault,zone);
-      if (z->zone > 0 &&  z->serial > 0  && z->emulated) {
-        vista.setRFFault(fault?z->loopmask:0,z->serial);
-      } else
-        vista.setExpFault(zone, fault);
-    }
-
-    void vistaECPHome::alarm_keypress(std::string keystring)
-    {
-
-      alarm_keypress_partition(keystring, _defaultPartition);
-    }
-
-    void vistaECPHome::alarm_keypress_partition(std::string keystring, int32_t partition)
-    {
-
-      if (!partition)
-        partition = _defaultPartition;
-        
-
-      if (partition > _maxPartitions || partition < 1)
-        return;
-
-
-      if (_debug > 3) {
-#if defined(ARDUINO_MQTT)
-        Serial.printf("Writing keys: %s to partition %d\n", keystring.c_str(), partition);
-#else
-    ESP_LOGD(TAG, "Writing keys: %s to partition %ld", keystring.c_str(), partition);
-#endif
-      } else if (_debug > 0) {
-#if defined(ARDUINO_MQTT)
-        Serial.printf("Writing keys to partition %d\n",  partition);
-#else
-    ESP_LOGD(TAG, "Writing cmd to partition %ld",  partition);
-#endif
 }
-      
-      if (keystring == "R")
-      {
-        forceRefreshGlobal = true;
-        _forceRefresh = true;
-        return;
-      }
 
+vistaECPHome::sensorObjType *vistaECPHome::getZoneFromSerial(uint32_t serialCode)
+{
+  auto it = std::find_if(extZones.begin(), extZones.end(),
+                         [serialCode](sensorObjType &f) { return f.serial == serialCode; });
+  return it != extZones.end() ? &(*it) : &sensorObjType_INIT;
+}
 
-      if (keystring == "A" || keystring == "W")
-      {
-        set_alarm_state("A", "", partition);
-        return;
-      }
-      if (keystring == "S")
-      {
-        set_alarm_state("S", "", partition);
-        return;
-      }
-      if (keystring == "N")
-      {
-        set_alarm_state("N", "", partition);
-        return;
-      }
-      if (keystring == "I")
-      {
-        set_alarm_state("I", "", partition);
-        return;
-      }
-      if (keystring == "B")
-      {
-        set_alarm_state("B", "", partition);
-        return;
-      }
-      if (keystring == "Y")
-      {
-        set_alarm_state("Y", "", partition);
-        return;
-      }
-      uint8_t addr = _partitionKeypads[partition];
-      if (addr > 0 and addr < 24)
-        vista.write(keystring.c_str(), addr);
-    }
+// Returns the zone's friendly name, or its number if it has none
+std::string vistaECPHome::getZoneName(uint16_t zone)
+{
+#if !defined(ARDUINO_MQTT)
+  auto it = std::find_if(extZones.begin(), extZones.end(),
+                         [zone](sensorObjType &f) { return f.zone == zone; });
+  if (it != extZones.end() && it->sensorPtr != nullptr)
+  {
+    return it->is_binary ? entityName(reinterpret_cast<binary_sensor::BinarySensor *>(it->sensorPtr))
+                         : entityName(reinterpret_cast<text_sensor::TextSensor *>(it->sensorPtr));
+  }
+#endif
+  return std::to_string(zone);
+}
 
-    void vistaECPHome::send_cmd_bytes(int32_t addr, std::string hexbytes, bool isAui)
+// Bit of the RF status byte that is set when the given loop is open
+uint8_t vistaECPHome::getLoopMask(uint8_t loop, uint8_t type)
+{
+  if (type != RF_TYPE)
+    return type;  // temp for LOOP_TYPE
+
+  switch (loop)
+  {
+    case 2:
+      return 0x20;
+    case 3:
+      return 0x10;
+    case 4:
+      return 0x40;
+    case 1:
+    default:
+      return 0x80;
+  }
+}
+
+// Looks up the RF settings of a zone in the rfseriallookup list ("serial:loop:zone,serial:loop:zone,...")
+void vistaECPHome::getRFSerial(sensorObjType *zt)
+{
+  if (_rfSerialLookup == NULL || !*_rfSerialLookup)
+    return;
+
+  std::string s = _rfSerialLookup;
+  s.append(",");
+
+  size_t pos;
+  while ((pos = s.find(',')) != std::string::npos)
+  {
+    std::string entry = s.substr(0, pos);
+    s.erase(0, pos + 1);
+
+    size_t sep1 = entry.find(':');
+    size_t sep2 = entry.find(':', sep1 + 1);
+    if (sep1 == std::string::npos || sep2 == std::string::npos)
+      continue;
+
+    std::string serialText = entry.substr(0, sep1);
+    std::string loopText = entry.substr(sep1 + 1, sep2 - sep1 - 1);
+    std::string zoneText = entry.substr(sep2 + 1);
+    if (serialText == "" || loopText == "" || zoneText == "")
+      continue;
+
+    uint8_t zone = toInt(zoneText, 10);
+    uint8_t loop = toInt(loopText, 10);
+    uint32_t rfserial = toInt(serialText, 10);
+    if (rfserial > 0 && zt->zone == zone)
     {
-      ESP_LOGD(TAG, "Cmd bytes=%s", hexbytes.c_str());
-      std::string::iterator end_pos = std::remove(hexbytes.begin(), hexbytes.end(), ' ');
-      hexbytes.erase(end_pos, hexbytes.end());
-
-      int NumberChars = hexbytes.length();
-      char bytes[NumberChars/2];
-      for (int i = 0; i < NumberChars; i += 2)
-      {
-        bytes[i / 2] = toInt(hexbytes.substr(i, 2), 16);
-      }
-      vista.writeDirect(bytes, addr, NumberChars / 2, isAui);
+      zt->loopmask = getLoopMask(loop, RF_TYPE);
+      zt->serial = rfserial;
+      zt->type = RF_TYPE;
       return;
     }
+  }
+}
 
-    void vistaECPHome::setDefaultKpAddr(uint8_t p)
-    {
-      uint8_t a;
-      if (p > _maxPartitions || p < 1)
-        return;
-      a = _partitionKeypads[p];
-      if (a > 15 && a < 24)
-        vista.setKpAddr(a);
-    }
+// Zone number for a channel (1 to 8) of a zone expander. Module 7 has zones 9-16, 8 has 17-24, up to
+// module 11 with 41-48. Returns 0 for any other address.
+int vistaECPHome::getZoneFromChannel(uint8_t deviceAddress, uint8_t channel)
+{
+  if (deviceAddress < 7 || deviceAddress > 11)
+    return 0;
+  return channel + (deviceAddress - 6) * 8;
+}
 
-    bool vistaECPHome::isInt(std::string s, int base)
-    {
-      if (s.empty() || std::isspace(s[0]))
-        return false;
-      char *p;
-      strtol(s.c_str(), &p, base);
-      return (*p == 0);
-    }
+// Publishes the state of a zone.
+// Text sensors get [B|A](T|O|C)[L]: Bypassed or Alarm, then Trouble, Open or Closed, then Low battery.
+// Binary sensors are on when the zone is open or in trouble.
+void vistaECPHome::zoneStatusUpdate(sensorObjType *zt)
+{
+  if (!zt->zone)
+    return;
 
-    long int vistaECPHome::toInt(std::string s, int base)
-    {
-      if (s.empty() || std::isspace(s[0]))
-        return 0;
-      char *p;
-      long int li = strtol(s.c_str(), &p, base);
-      return li;
-    }
+  std::string msg;
+  if (zt->bypass)
+    msg = "B";
+  else if (zt->alarm)
+    msg = "A";
 
-    bool vistaECPHome::areEqual(char *a1, char *a2, uint8_t len)
-    {
-      for (int x = 0; x < len; x++)
-      {
-        if (a1[x] != a2[x])
-          return false;
-      }
-      return true;
-    }
-
-    void vistaECPHome::updateDisplayLines(uint8_t partition)
-    {
-
-      uint8_t pos = vistaCmd->statusFlags.promptPos;
-      std::string p1 = vistaCmd->statusFlags.prompt1;
-      std::string p2 = vistaCmd->statusFlags.prompt2;
-      if (pos > 0)
-      {
-        char buf[10];
-        std::string sub1, sub2;
-        if (pos > 15)
-        {
-          sub1 = p2.substr(0, pos - 16);
-          if (pos < 31)
-            sub2 = p2.substr(pos - 15);
-          sprintf(buf, "[%c]", p2[pos - 16]);
-          p2 = sub1 + std::string(buf) + sub2;
-        }
-        else
-        {
-          sub1 = p1.substr(0, pos);
-          if (pos < 15)
-            sub2 = p1.substr(pos + 1);
-          sprintf(buf, "[%c]", p2[pos]);
-          p1 = sub1 + std::string(buf) + sub2;
-        }
-      }
-      publishLine1(p1.c_str(), partition);
-      publishLine2(p2.c_str(), partition);
-    }
-
-  //  void vistaECPHome::getNameFromPrompt(char *p1, char *p2,std::string & out)
-  //   {
-  //     if (vistaCmd->cbuf[0] != 0xf7)
-  //     {
-  //       return;
-  //     }
-  //     std::string p = std::string(p1) + std::string(p2);
-
-  //     MatchState ms;
-  //     char buf[5];
-  //     char buf1[20];
-  //     ms.Target((char *)p.c_str());
-  //     char res = ms.Match("[%a]+%s+([%d]+)%s*(.*)");
-  //     if (res == REGEXP_MATCHED)
-  //     {
-  //       ms.GetCapture(buf, 0);
-  //       ms.GetCapture(buf1, 1);
-  //       ESP_LOGD(TAG, "name match=%s,zone=%s", buf1, buf);
-  //       out= std::string(buf1);
-  //     }
-  //   }
-
-    int vistaECPHome::getZoneFromPrompt(char *p1)
-    {
-      if (vistaCmd->cbuf[0] != 0xf7)
-      {
-        return 0;
-      }
-      MatchState ms;
-      char buf[5];
-      ms.Target(p1);
-      char res = ms.Match("[%a]+%s+([%d]+)%s*(.*)");
-      if (res == REGEXP_MATCHED)
-      {
-        ms.GetCapture(buf, 0);
-        int z = toInt(buf, 10);
-        vistaCmd->statusFlags.zone = z;
-        ESP_LOGD(TAG, "zone match=%d", z);
-        return z;
-      }
-      return 0;
-    }
-
-    void vistaECPHome::printF6Packet(const char *label, char cbuf[])
-    {
-      char s1[4];
-
-      std::string s = "";
-      uint8_t len=cbuf[3];
-
-#if !defined(ARDUINO_MQTT)
-      char s2[25];
-      ESPTime rtc = now();
-      sprintf(s2, "[%02d-%02d-%02d %02d:%02d]", rtc.year, rtc.month, rtc.day_of_month, rtc.hour, rtc.minute);
-#endif
-      for (int c = 0; c < 4; c++) //preamble
-      {
-        sprintf(s1, "%02X ", cbuf[c]);
-        s = s.append(s1);
-      }
-      for (int c = 4; c < len + 3; c++) //cmd content
-      {
-        sprintf(s1, "XX ");
-        s = s.append(s1);
-      }
-      sprintf(s1, "%02X ", cbuf[len+3]); //cksum
-      s = s.append(s1);
-#if defined(ARDUINO_MQTT)
-      Serial.printf("%s: %s\n", label, s.c_str());
-#else
-  if (strcmp(label, "CHK") == 0 || (len > 12 && cbuf[12] == 0x77))
-    ESP_LOGE(label, "%s %s", s2, s.c_str());
+  if (zt->check)
+    msg += "T";
   else
-    ESP_LOGI(label, "%s %s", s2, s.c_str());
-#endif
-    }
+    msg += zt->open ? "O" : "C";
 
-    void vistaECPHome::printPacket(const char *label, char cbuf[], int len)
-    {
-      char s1[4];
+  if (zt->lowbat || zt->rflowbat)
+    msg += "L";
 
-      std::string s = "";
+  publishZoneStatus(zt, msg.c_str());
 
-#if !defined(ARDUINO_MQTT)
-      char s2[25];
-      ESPTime rtc = now();
-      sprintf(s2, "[%02d-%02d-%02d %02d:%02d]", rtc.year, rtc.month, rtc.day_of_month, rtc.hour, rtc.minute);
-#endif
-      for (int c = 0; c < len; c++)
-      {
-        sprintf(s1, "%02X ", cbuf[c]);
-        s = s.append(s1);
-      }
-#if defined(ARDUINO_MQTT)
-      Serial.printf("%s: %s\n", label, s.c_str());
-#else
-  if (strcmp(label, "CHK") == 0 || (len > 12 && cbuf[12] == 0x77))
-    ESP_LOGE(label, "%s %s", s2, s.c_str());
+  if (zt->zone <= _maxZones)
+    publishZoneStatus(zt, zt->open || zt->check);
   else
-    ESP_LOGI(label, "%s %s", s2, s.c_str());
-#endif
-    }
+    publishZoneStatus(zt, zt->check || zt->open || zt->alarm || zt->trouble);
+}
 
-    void vistaECPHome::set_alarm_state(std::string const &state, std::string code, int partition)
+// Sets the zone's partition to the first one that the current display message is for
+void vistaECPHome::assignPartitionToZone(sensorObjType *zt)
+{
+  if (!zt->zone)
+    return;
+  for (int p = 1; p <= _maxPartitions; p++)
+  {
+    if (_partitions[p - 1])
     {
-
-      if (code.length() != 4 || !isInt(code, 10))
-        code = _accessCode; // ensure we get a numeric 4 digit code
-
-      uint8_t addr = 0;
-      if (partition > _maxPartitions || partition < 1)
-        return;
-      addr = _partitionKeypads[partition];
-      if (addr < 1 || addr > 23)
-        return;
-
-      // Arm stay
-      if (state.compare("S") == 0 && !partitionStates[partition - 1].previousLightState.armed)
-      {
-        if (_quickArm)
-          vista.write("#3", addr);
-        else if (code.length() == 4)
-        {
-          vista.write(code.c_str(), addr);
-          vista.write("3", addr);
-        }
-      }
-      // Arm away
-      else if ((state.compare("A") == 0 || state.compare("W") == 0) && !partitionStates[partition - 1].previousLightState.armed)
-      {
-
-        if (_quickArm)
-          vista.write("#2", addr);
-        else if (code.length() == 4)
-        {
-          vista.write(code.c_str(), addr);
-          vista.write("2", addr);
-        }
-      }
-      else if (state.compare("I") == 0 && !partitionStates[partition - 1].previousLightState.armed)
-      {
-        if (_quickArm)
-          vista.write("#7", addr);
-        else if (code.length() == 4)
-        {
-          vista.write(code.c_str(), addr);
-          vista.write("7", addr);
-        }
-      }
-      else if (state.compare("N") == 0 && !partitionStates[partition - 1].previousLightState.armed)
-      {
-
-        if (_quickArm)
-          vista.write("#33", addr);
-        else if (code.length() == 4)
-        {
-          vista.write(code.c_str(), addr);
-          vista.write("33", addr);
-        }
-      }
-      // Fire command
-      else if (state.compare("F") == 0)
-      {
-        vista.write("F", addr);
-        // todo
-      }
-      // Panic command
-      else if (state.compare("P") == 0)
-      {
-        vista.write("P", addr);
-      }
-      else if (state.compare("B") == 0)
-      {
-        if (code.length() == 4)
-        {
-          vista.write(code.c_str(), addr);
-          vista.write("6#", addr);
-        }
-      }
-      else if (state.compare("Y") == 0)
-      {
-        if (code.length() == 4)
-        {
-          vista.write(code.c_str(), addr);
-          vista.write("600", addr);
-        }
-      }
-      else if (state.compare("D") == 0)
-      {
-        if (code.length() == 4)
-        { // ensure we get 4 digit code
-          vista.write(code.c_str(), addr);
-          vista.write("1", addr);
-          vista.write(code.c_str(), addr);
-          vista.write("1", addr);
-        }
-      }
-    }
-
-    int vistaECPHome::getZoneFromChannel(uint8_t deviceAddress, uint8_t channel)
-    {
-
-      switch (deviceAddress)
-      {
-      case 7:
-        return channel + 8;
-      case 8:
-        return channel + 16;
-      case 9:
-        return channel + 24;
-      case 10:
-        return channel + 32;
-      case 11:
-        return channel + 40;
-      default:
-        return 0;
-      }
-    }
-
-    void vistaECPHome::assignPartitionToZone(sensorObjType *zt)
-    {
-      if (!zt->zone) return;
-      for (int p = 1; p < 4; p++)
-      {
-        if (_partitions[p - 1])
-        {
-          ESP_LOGD(TAG, "Assigning partition %d, to zone %d", p, zt->zone);
-          zt->partition = p;
-          break;
-        }
-      }
-    }
-
-    void vistaECPHome::getPartitionsFromMask()
-    {
-      _partitionTargets = 0;
-      memset(_partitions, 0, _maxPartitions);
-      for (uint8_t p = 1; p <= _maxPartitions; p++)
-      {
-        for (int8_t i = 3; i >= 0; i--)
-        {
-          int8_t shift = _partitionKeypads[p] - (8 * i);
-          if (shift >= 0 && (vistaCmd->statusFlags.keypad[i] & (0x01 << shift)))
-          {
-          //  ESP_LOGD("test","i=%d,p=%d,shift=%02X,and=%02x,active=%d,mask=%02x",i,p,shift,(vistaCmd->statusFlags.keypad[i] & (0x01 << shift)),partitionStates[p - 1].active,vistaCmd->statusFlags.keypad[i]);
-            _partitionTargets = _partitionTargets + 1;
-            if (!partitionStates[p - 1].active) {
-                forceRefreshGlobal = true;//new partition so we update it's sensors
-                partitionStates[p - 1].active=true;
-            }
-            _partitions[p - 1] = 1;
-            break;
-          }
-        }
-      }
-    }
-
-
-    bool vistaECPHome::sendAuiTime()
-    {
-      ESPTime rtc = now();
-      if (!rtc.is_valid() || vistaCmd->statusFlags.programMode || !_auiAddr || (auiCmd.state != rsidle && auiCmd.state != rsdate))
-        return false;
-      ESP_LOGD(TAG, "Setting AUI time...");
-      char bytes[] = {00, 0x68, 0x05, 0x02, 0x45, 0x43, 0xF5, 0xEC, 0x32, 0x34, 0x31, 0x31, 0x31, 0x35, 0x31, 0x31, 0x34, 0x31, 0x30, 0x35, 0x35, 0};
-      _auiSeq = _auiSeq == 0xf ? 8 : _auiSeq + 1;
-      bytes[1] = 0x60 + _auiSeq;
-      auiCmd.state = rsdate;
-      auiCmd.time = millis();
-      auiCmd.pending = true;
-      // dateReqStatus=0;
-      int len= snprintf(&bytes[8],14, "%02d%02d%02d%02d%02d%02d%1d", rtc.year % 100u, rtc.month, rtc.day_of_month%100u,  rtc.hour%100u, rtc.minute%100u, rtc.second%100u, (rtc.day_of_week -1)%10u);
-      if (len > 13) return false;
-      vista.writeDirect(bytes, _auiAddr, sizeof(bytes) - 1,true);
-      return true;
-    }
-
-    void vistaECPHome::sendZoneRequest()
-    {
-      if (!_auiAddr || !(auiCmd.state == rsopenzones || auiCmd.state == rsbypasszones) || auiCmd.pending)
-        return;
-      _auiSeq = _auiSeq == 0xf ? 8 : _auiSeq + 1;
-      char bytes[] = {00, 0x68, 0x62, 0x31, 0x45, 0x49, 0xF5, 0x31, 0xFB, 0x45, 0x4A, 0xF5, 0x32, 0xFB, 0x45, 0x43, 0xF5, 0x31, 0xFB, 0x43, 0x6C};
-      bytes[1] = 0x60 + _auiSeq;
-      bytes[7] = auiCmd.partition;
-      bytes[12] = auiCmd.state == rsopenzones ? 0x32 : 0x35;
-      auiCmd.pending = true;
-      auiCmd.time = millis();
-      ESP_LOGD(TAG, "Sending zone status request %d, header %02X, _auiAddr %d", auiCmd.state, bytes[1], _auiAddr);
-      vista.writeDirect(bytes, _auiAddr, sizeof(bytes),true);
-    }
-
-#if defined(AUTOPOPULATE)
-
-    // void vistaECPHome::getZoneCount()
-    // {
-    //   if (!_auiAddr || !auiCmd.state == rszonecount)
-    //     return;
-    //   if (!auiCmd.partition || auiCmd.partition > (_maxPartitions + 0x30))
-    //   {
-    //     auiCmd.state = rsidle;
-    //     return;
-    //   }
-    //   auiCmd.pending = true;
-    //   char bytes[] = {0x00, 0x68, 0x62, 0x0C, 0x45, 0x49, 0xF5, 0x31, 0xFB, 0x43, 0x61};
-    //   _auiSeq = _auiSeq == 0xf ? 8 : _auiSeq + 1;
-    //   bytes[1] = 0x60 + _auiSeq;
-    //   bytes[7] = auiCmd.partition;
-    //   ESP_LOGD(TAG, "Sending partition %c zone count request %d", auiCmd.partition, auiCmd.state);
-    //   vista.writeDirect(bytes, _auiAddr, sizeof(bytes));
-    // }
-
-    // void vistaECPHome::getZoneRecord()
-    // {
-    //   if (!_auiAddr || !auiCmd.state == rszoneinfo)
-    //     return;
-    //   if (auiCmd.record > auiCmd.records || auiCmd.records == 0)
-    //   {
-    //     auiCmd.state = rsidle;
-    //     return;
-    //   }
-    //   auiCmd.pending = true;
-    //   char bytes[] = {0x00, 0x68, 0x62, 0x0C, 0x45, 0x49, 0xF5, 0x31, 0xFB, 0x45, 0x43, 0xF5, 0x30, 0x30, 0x31, 0xFB, 0x43, 0x6C, 0};
-    //   _auiSeq = _auiSeq == 0xf ? 8 : _auiSeq + 1;
-    //   bytes[1] = 0x60 + _auiSeq;
-    //   bytes[7] = auiCmd.partition;
-    //   sprintf(&bytes[12], "%03d%c%c%c", auiCmd.record, 0xfb, 0x43, 0x6c);
-    //   ESP_LOGD(TAG, "Sending partition %c zone record %d request %d,Total records: %d", auiCmd.partition, auiCmd.record, auiCmd.state, auiCmd.records);
-    //   vista.writeDirect(bytes, _auiAddr, sizeof(bytes) - 1);
-    // }
-
-    // void vistaECPHome::loadZone(int zone, std::string &&name, uint8_t sensorObjType, uint8_t devicetype)
-    // {
-
-    //   zoneNameType nz;
-    //   nz.name = name;
-    //   nz.zone = zone;
-    //   nz.zone_type = sensorObjType;
-    //   nz.device_type = devicetype;
-    //   autoZones.push_back(nz);
-
-    //   ESP_LOGD(TAG, "got name=%s,zone=%d,zt=%d,dt=%d", name.c_str(), zone, sensorObjType, devicetype);
-    // }
-
-    // // 31 00 31 00 31 00 46 52 4F 4E 54 20 44 4F 4F 52 44
-    // void vistaECPHome::processZoneInfo(char *list)
-    // {
-    //   std::string s = "";
-    //   if (list)
-    //   {
-    //     s = list;
-    //   }
-    //   s.append(",");
-    //   uint8_t x = 1;
-    //   uint8_t z, zt, dt;
-    //   std::string name = "";
-    //   size_t pos;
-    //   while ((pos = s.find(',')) != std::string::npos && x < 5)
-    //   {
-    //     std::string s1 = "";
-    //     if (x == 1)
-    //     {
-    //       s1 = s.substr(0, pos);
-    //       z = std::stoi(s1.c_str());
-    //       x = 2;
-    //     }
-    //     else if (x == 2)
-    //     {
-    //       s1 = s.substr(0, pos);
-    //       zt = std::stoi(s1.c_str());
-    //       x = 3;
-    //     }
-    //     else if (x == 3)
-    //     {
-    //       s1 = s.substr(0, pos);
-    //       dt = std::stoi(s1.c_str());
-    //       x = 4;
-    //     }
-    //     else if (x == 4)
-    //     {
-    //       s1 = s.substr(0, pos);
-    //       name = s1;
-    //       x = 5;
-    //     }
-    //     s.erase(0, pos + 1);
-    //   }
-    //   if (name == "" && z)
-    //     name = "Zone " + std::to_string(z);
-    //   if (z)
-    //     loadZone(z, name.c_str(), zt, dt);
-    // }
-
-#endif
-
-    char *vistaECPHome::parseAUIMessage(char *cmd)
-    {
-
-      cmd[cmd[1] + 1] = 0; // 0 to terminate cmd to use as string
-      char *c = &cmd[8];   // advance to start of fe xx byte
-      char *f = NULL;
-      for (uint8_t x = 0; x < cmd[1] - 7; x++)
-      { // convert 0 to comma
-        c[x] = !c[x] ? ',' : c[x];
-      }
-      if (auiCmd.state == rsopenzones || auiCmd.state == rsbypasszones)
-      {
-        char s[] = {0xfe, 0xfe, 0xfe, 0xfe, 0};
-        f = strstr(c, s);
-        if (f)
-        {
-          f = f + strlen(s);
-          if (*f == 0xec)
-            f++;
-          return f;
-        }
-      }
-      else if (auiCmd.state == rszoneinfo)
-      {
-        char s[] = {0xfe, 0xfe, 0xfe, 0};
-        f = strstr(c, s);
-        if (f)
-        {
-          f = f + strlen(s);
-          if (*f == 0xec)
-            f++;
-          return f;
-        }
-      }
-      else if (auiCmd.state == rszonecount)
-      {
-        char s[] = {0xfe, 0xfe, 0};
-        f = strstr(c, s);
-        if (f)
-          return f + strlen(s);
-      }
-      else if (auiCmd.state == rsidle)
-      {
-        char s[] = {0xf5, 0xec, 0};
-        f = strstr(c, s);
-        if (f)
-          return f + strlen(s);
-      }
-      else if (auiCmd.state == rsdate)
-      {
-        char s[] = {0xfe, 0};
-        f = strstr(c, s);
-        if (f)
-          return f + strlen(s);
-      }
-      else
-      {
-        char s[] = {0xfd, 0}; // error
-        f = strstr(c, s);
-        if (f)
-          return f + strlen(s);
-      }
-      return NULL;
-    }
-
-    void vistaECPHome::updateZoneState(sensorObjType *zt, int p, bool state, unsigned long t)
-    {
-      if (!zt->zone) return;
+      ESP_LOGD(TAG, "Assigning partition %d, to zone %d", p, zt->zone);
       zt->partition = p;
-      zt->time = t;
-      if (auiCmd.state == rsopenzones)
-      {
-        zt->open = state;
-        zoneStatusUpdate(zt);
-        ESP_LOGD(TAG, "Setting open zone %d to %d,  partition %d", zt->zone, state, p);
-      }
-      else if (auiCmd.state == rsbypasszones)
-      {
-        zt->bypass = state;
-        ESP_LOGD(TAG, "Setting bypass zone %d to %d, partition %d", zt->zone, state, p);
-      }
+      break;
     }
+  }
+}
 
-    void vistaECPHome::processZoneList(char *list)
+// ===================================================================================================
+// 3. Commands to the panel
+// ===================================================================================================
+
+void vistaECPHome::alarm_disarm(std::string code, int32_t partition) { set_alarm_state("D", code, partition); }
+
+void vistaECPHome::alarm_arm_home(int32_t partition) { set_alarm_state("S", "", partition); }
+
+void vistaECPHome::alarm_arm_night(int32_t partition) { set_alarm_state("N", "", partition); }
+
+void vistaECPHome::alarm_arm_away(int32_t partition) { set_alarm_state("A", "", partition); }
+
+void vistaECPHome::alarm_trigger_fire(std::string code, int32_t partition) { set_alarm_state("F", code, partition); }
+
+void vistaECPHome::alarm_trigger_panic(std::string code, int32_t partition) { set_alarm_state("P", code, partition); }
+
+// Sends the keys for an action to the panel. Actions that need a code are skipped without a 4 digit code.
+//   S = arm stay, A or W = arm away, I = arm instant, N = arm night (ignored when already armed)
+//   D = disarm, F = fire, P = panic, B = bypass, Y = code + 600
+void vistaECPHome::set_alarm_state(std::string const &state, std::string code, int partition)
+{
+  // Use the configured access code if we did not get a numeric 4 digit code
+  if (code.length() != 4 || !isInt(code, 10))
+    code = _accessCode;
+  const bool hasCode = code.length() == 4;
+
+  if (partition > _maxPartitions || partition < 1)
+    return;
+  uint8_t addr = _partitionKeypads[partition];
+  if (addr < 1 || addr > 23)
+    return;
+
+  // Arming is the code, or # for quick arm, followed by the keys for the arm type
+  const char *armKeys = nullptr;
+  if (state == "S")
+    armKeys = "3";
+  else if (state == "A" || state == "W")
+    armKeys = "2";
+  else if (state == "I")
+    armKeys = "7";
+  else if (state == "N")
+    armKeys = "33";
+
+  if (armKeys != nullptr)
+  {
+    if (partitionStates[partition - 1].previousLightState.armed)
+      return;
+    if (_quickArm)
+      vista.write((std::string("#") + armKeys).c_str(), addr);
+    else if (hasCode)
     {
-      std::string s = "";
-      if (list)
-      {
-        s = list;
-      }
-      s.append(",");
-
-      ESP_LOGD(TAG, "Zones: %s", s.c_str());
-      uint8_t p = auiCmd.partition - 0x30; // set 0x31 - 0x34 to 1 - 4 range
-
-      // Search all occurences of integers or ranges
-      unsigned long t = millis();
-      size_t pos;
-      char buf[5], buf1[5];
-      MatchState ms;
-      while ((pos = s.find(',')) != std::string::npos)
-      {
-        std::string s1 = s.substr(0, pos);
-        ms.Target((char *)s1.c_str());
-        char res = ms.Match("(%d+)-(%d+)");
-        if (res == REGEXP_MATCHED)
-        {
-          ms.GetCapture(buf, 0);
-          ms.GetCapture(buf1, 1);
-          // Yes, range, add all values within to the vector
-          for (int z{std::stoi(buf)}; z <= std::stoi(buf1); ++z)
-          {
-            updateZoneState(getZone(z), p, true, t);
-          }
-        }
-        else
-        {
-          res = ms.Match("(%d+)");
-          if (res == REGEXP_MATCHED)
-          {
-            ms.GetCapture(buf, 0);
-            // No, no range, just a plain integer value. Add it to the vector
-            int z = std::stoi(buf);
-            updateZoneState(getZone(z), p, true, t);
-          }
-        }
-        s.erase(0, pos + 1); /* erase() function store the current positon and move to next token. */
-      }
-
-      // clear  bypass/open zones for partition p that were not set above
-      auto it = std::find_if(extZones.begin(), extZones.end(), [&p, &t](sensorObjType &f)
-                             { return (f.partition == p && f.zone && f.active && f.time != t && (f.open || f.bypass)); });
-
-      while (it != extZones.end())
-      {
-
-        updateZoneState(&(*it), p, false, millis());
-
-        it = std::find_if(++it, extZones.end(), [&p, &t](sensorObjType &f)
-                          { return (f.partition == p && f.active && f.zone && f.time != t && (f.open || f.bypass)); });
-      }
-
-      forceRefreshZones = true;
+      vista.write(code.c_str(), addr);
+      vista.write(armKeys, addr);
     }
-
-#if defined(ESP32) || defined(USE_ESP_IDF)
-
-    // void vistaECPHome::setupTask(void *args)
-    // {
-    //   //ensure we run vista setup on correct core
-    //   vistaECPHome *_this =  reinterpret_cast<vistaECPHome *> (args);
-    //   vista.begin(_this->_rxPin, _this->_txPin, _this->_keypadAddr1, _this->_monitorPin, _this->_invertRx, _this->_invertTx, _this->_invertMon, _this->_inputRx, _this->_inputMon);
-    //   vTaskDelete(NULL); //exit task as we are done
-    // }
-
-    void vistaECPHome::cmdQueueTask(void *args)
+  }
+  else if (state == "F")
+    vista.write("F", addr);
+  else if (state == "P")
+    vista.write("P", addr);
+  else if (state == "B" && hasCode)
+  {
+    vista.write(code.c_str(), addr);
+    vista.write("6#", addr);
+  }
+  else if (state == "Y" && hasCode)
+  {
+    vista.write(code.c_str(), addr);
+    vista.write("600", addr);
+  }
+  else if (state == "D" && hasCode)
+  {
+    // The disarm sequence is sent twice
+    for (int i = 0; i < 2; i++)
     {
-      //ensure we run the vista interrupts on core 1 for multicore esp32 devices
-      
-     vistaECPHome *_this = reinterpret_cast<vistaECPHome *> (args);
-     vista.begin(_this->_rxPin, _this->_txPin, _this->_keypadAddr1, _this->_monitorPin, _this->_invertRx, _this->_invertTx, _this->_invertMon, _this->_inputRx, _this->_inputMon);
-     
-      unsigned long checkTime = millis();
-      unsigned long dataTime = millis();
-      bool dataTimeout = false;
+      vista.write(code.c_str(), addr);
+      vista.write("1", addr);
+    }
+  }
+}
 
-      for (;;)
-      {
+void vistaECPHome::alarm_keypress(std::string keystring) { alarm_keypress_partition(keystring, _defaultPartition); }
 
-        if (!vista.handle())
-        {
-          vTaskDelay(4 / portTICK_PERIOD_MS);
-          if (millis() - checkTime > 60000)
-          {
-            checkTime = millis();
+// Sends keys to the panel. A single letter R, A, W, S, N, I, B or Y is a command and not a key.
+void vistaECPHome::alarm_keypress_partition(std::string keystring, int32_t partition)
+{
+  if (!partition)
+    partition = _defaultPartition;
+  if (partition > _maxPartitions || partition < 1)
+    return;
+
+  // The keys can contain the access code, so only show them at the highest debug level
+  if (_debug > 3)
+  {
+    PANEL_LOGD("Writing keys: %s to partition %ld", keystring.c_str(), partition);
+  }
+  else if (_debug > 0)
+  {
+    PANEL_LOGD("Writing cmd to partition %ld", partition);
+  }
+
+  // Refresh all statuses
+  if (keystring == "R")
+  {
+    forceRefreshGlobal = true;
+    return;
+  }
+
+  // Commands, see set_alarm_state()
+  if (keystring.length() == 1 && std::string("AWSNIBY").find(keystring) != std::string::npos)
+  {
+    set_alarm_state(keystring, "", partition);
+    return;
+  }
+
+  uint8_t addr = _partitionKeypads[partition];
+  if (addr > 0 and addr < 24)
+    vista.write(keystring.c_str(), addr);
+}
+
+void vistaECPHome::send_cmd_bytes(int32_t addr, std::string hexbytes, bool isAui)
+{
+  ESP_LOGD(TAG, "Cmd bytes=%s", hexbytes.c_str());
+  hexbytes.erase(std::remove(hexbytes.begin(), hexbytes.end(), ' '), hexbytes.end());
+  writeHexBytes(hexbytes, addr, isAui);
+}
+
+// Converts pairs of hex digits to bytes and sends them. An odd last digit is ignored.
+void vistaECPHome::writeHexBytes(const std::string &hex, uint8_t addr, bool isAui)
+{
+  std::vector<char> bytes(hex.length() / 2);
+  for (size_t i = 0; i < bytes.size(); i++)
+    bytes[i] = toInt(hex.substr(i * 2, 2), 16);
+  vista.writeDirect(bytes.data(), addr, bytes.size(), isAui);
+}
+
+// Opens or closes a zone that we emulate, either as an RF device or as a zone expander
+void vistaECPHome::set_zone_fault(int32_t zone, bool fault)
+{
+  sensorObjType *z = getZone(zone);
+  ESP_LOGD(TAG, "Setting fault %d to zone %ld", fault, zone);
+  if (z->zone > 0 && z->serial > 0 && z->emulated)
+    vista.setRFFault(fault ? z->loopmask : 0, z->serial);
+  else
+    vista.setExpFault(zone, fault);
+}
+
+// Sets the panel clock from the ESPHome time, with an AUI message if we have an AUI address or else by
+// typing the #63* program command on the default partition's keypad.
+void vistaECPHome::set_panel_time()
+{
+#if defined(USE_TIME)
+  if (_auiAddr)
+  {
+    if (auiCmd.state == rsidle)
+      sendAuiTime();
+    else if (auiQueue.size() < AUI_QUEUE_MAX)
+    {
+      auiCmdType c;
+      c.state = rsdate;
+      auiQueue.push(c);
+    }
+    return;
+  }
+
+  if (vistaCmd == nullptr || vistaCmd->statusFlags.programMode)
+    return;
+  if (_defaultPartition < 1 || _defaultPartition > _maxPartitions)
+    return;
+  ESPTime rtc = now();
+  if (!rtc.is_valid())
+    return;
+
+  int hour = rtc.hour;
+  char ampm = hour < 12 ? 2 : 1;  // 1 = PM, 2 = AM
+  if (hour > 12)
+    hour -= 12;
+
+  char cmd[30];
+  sprintf(cmd, "%s#63*|%02d%02d%01d%02d%02d%02d*", _accessCode, hour, rtc.minute, ampm, rtc.year % 100, rtc.month,
+          rtc.day_of_month);
 #if not defined(ARDUINO_MQTT)
-            UBaseType_t uxHighWaterMark = uxTaskGetStackHighWaterMark(NULL);
-            ESP_LOGD(TAG, "High water stack level: %5d", (uint16_t)uxHighWaterMark);
+  ESP_LOGD(TAG, "Send time string: %s", cmd);
 #endif
-          }
-          if (millis() - dataTime > 60000)
-          {
-            dataTime = millis();
-            ESP_LOGE(TAG, "Data timeout. Is the panel connected?");
-            vista.connected = false;
-          }
-        }
-        else
-        {
-          dataTime = millis();
-          vista.connected = true;
-        }
+  vista.write(cmd, _partitionKeypads[_defaultPartition]);
+#endif
+}
 
-      }
-      vTaskDelete(NULL);
+#if defined(ESPHOME_MQTT)
+void vistaECPHome::on_json_message_callback(const std::string &topic, JsonObject payload)
+{
+  alarmPanelPtr->on_json_message(topic, payload);
+}
+
+// Handles a command received on the <prefix>/alarm/set topic. Supported messages:
+//   {"addr": 17, "keys": "<hex bytes>"}                   send raw bytes to a keypad address
+//   {"state": "<letter>", "code": "...", "partition": 1}  see set_alarm_state()
+//   {"keys": "<keys>", "partition": 1}                    see alarm_keypress_partition()
+//   {"zone": 5, "fault": true}                            see set_zone_fault(). Fault can also be "ON" or
+//                                                         "OFF", and the zone number can be in quotes.
+void vistaECPHome::on_json_message(const std::string &topic, JsonObject payload)
+{
+  if (topic.find(setalarmcommandtopic) == std::string::npos)
+    return;
+
+  int partition = 0;
+  if (payload["partition"].is<int>())
+    partition = payload["partition"];
+
+  if (payload["addr"].is<int>())
+  {
+    int addr = payload["addr"];
+    std::string hex = payload["keys"];
+    writeHexBytes(hex, addr);
+  }
+  else if (payload["state"].is<std::string>())
+  {
+    std::string code;
+    if (payload["code"].is<std::string>())
+      code = payload["code"].as<const char *>();
+    std::string state = payload["state"];
+    set_alarm_state(state, code, partition);
+  }
+  else if (payload["keys"].is<std::string>())
+  {
+    std::string keys = payload["keys"];
+    alarm_keypress_partition(keys, partition);
+  }
+  else if ((payload["fault"].is<bool>() || payload["fault"].is<std::string>()) &&
+           (payload["zone"].is<int>() || payload["zone"].is<std::string>()))
+  {
+    // A json true converts to the text "true"
+    std::string value = payload["fault"];
+    bool fault = value == "true" || value == "ON" || value == "on" || value == "1";
+    int zone = payload["zone"];
+    set_zone_fault(zone, fault);
+  }
+}
+#endif  // ESPHOME_MQTT
+
+// ===================================================================================================
+// 4. AUI (graphic keypad) requests
+//
+// With an AUI address we act as a graphic keypad, which lets us request the open and bypassed zones and
+// set the clock. When the panel announces a change in a partition, we request its open zones and then
+// its bypassed zones. auiCmd is the request in progress. New ones wait in auiQueue until it is done.
+// ===================================================================================================
+
+void vistaECPHome::processAuiQueue()
+{
+  // Give up on the current request if there is no F2 response in time
+  if (auiCmd.state != rsidle && (millis() - auiCmd.time) > AUI_RESPONSE_TIMEOUT)
+  {
+    ESP_LOGD(TAG, "Setting auicmd state to idle");
+    auiCmd.state = rsidle;
+    auiCmd.pending = false;
+  }
+
+  if (auiQueue.empty() || auiCmd.state != rsidle)
+    return;
+
+  auiCmd = auiQueue.front();
+  auiQueue.pop();
+  switch (auiCmd.state)
+  {
+    case rsdate:
+      sendAuiTime();
+      break;
+    case rsopenzones:
+      sendZoneRequest();
+      break;
+    default:
+      break;
+  }
+}
+
+// Advances the sequence number (8 to 15) and returns the header byte for the next AUI message
+uint8_t vistaECPHome::nextAuiHeader()
+{
+  _auiSeq = _auiSeq == 0xf ? 8 : _auiSeq + 1;
+  return 0x60 + _auiSeq;
+}
+
+// Requests the open or bypassed zones of a partition, depending on auiCmd.state
+void vistaECPHome::sendZoneRequest()
+{
+  if (!_auiAddr || !(auiCmd.state == rsopenzones || auiCmd.state == rsbypasszones) || auiCmd.pending)
+    return;
+
+  char bytes[] = {0x00, 0x68, 0x62, 0x31, 0x45, 0x49, 0xF5, 0x31, 0xFB, 0x45, 0x4A,
+                  0xF5, 0x32, 0xFB, 0x45, 0x43, 0xF5, 0x31, 0xFB, 0x43, 0x6C};
+  bytes[1] = nextAuiHeader();
+  bytes[7] = auiCmd.partition;
+  bytes[12] = auiCmd.state == rsopenzones ? 0x32 : 0x35;
+
+  auiCmd.pending = true;
+  auiCmd.time = millis();
+  ESP_LOGD(TAG, "Sending zone status request %d, header %02X, _auiAddr %d", auiCmd.state, bytes[1], _auiAddr);
+  vista.writeDirect(bytes, _auiAddr, sizeof(bytes), true);
+}
+
+// Sends the current time. Returns false if it could not be sent.
+bool vistaECPHome::sendAuiTime()
+{
+  // Wait for the first panel message, we can't tell before that if the panel is in program mode
+  if (vistaCmd == nullptr)
+    return false;
+  ESPTime rtc = now();
+  if (!rtc.is_valid() || vistaCmd->statusFlags.programMode || !_auiAddr ||
+      (auiCmd.state != rsidle && auiCmd.state != rsdate))
+    return false;
+  ESP_LOGD(TAG, "Setting AUI time...");
+
+  // The time starts at byte 8 as 13 ascii digits: YYMMDDhhmmss and the day of the week (0 = Sunday).
+  // The last byte is only there for the terminating 0 and is not sent.
+  char bytes[] = {0x00, 0x68, 0x05, 0x02, 0x45, 0x43, 0xF5, 0xEC, 0x32, 0x34, 0x31,
+                  0x31, 0x31, 0x35, 0x31, 0x31, 0x34, 0x31, 0x30, 0x35, 0x35, 0};
+  bytes[1] = nextAuiHeader();
+
+  auiCmd.state = rsdate;
+  auiCmd.time = millis();
+  auiCmd.pending = true;
+  int len = snprintf(&bytes[8], 14, "%02d%02d%02d%02d%02d%02d%1d", rtc.year % 100u, rtc.month,
+                     rtc.day_of_month % 100u, rtc.hour % 100u, rtc.minute % 100u, rtc.second % 100u,
+                     (rtc.day_of_week - 1) % 10u);
+  if (len > 13)
+    return false;
+  vista.writeDirect(bytes, _auiAddr, sizeof(bytes) - 1, true);
+  return true;
+}
+
+// Finds the data in an AUI message. The marker before it depends on the request in progress.
+// Returns nullptr if there is no marker. This changes the message: zeros in the data become commas.
+char *vistaECPHome::parseAUIMessage(char *cmd)
+{
+  cmd[cmd[1] + 1] = 0;  // terminate the message to use it as a string
+  char *data = &cmd[8];  // start of the fe xx bytes
+  for (uint8_t x = 0; x < cmd[1] - 7; x++)
+  {
+    if (!data[x])
+      data[x] = ',';
+  }
+
+  const char *marker;
+  bool skipEC = false;  // the marker can be followed by an EC byte that is not part of the data
+  switch (auiCmd.state)
+  {
+    case rsopenzones:
+    case rsbypasszones:
+      marker = "\xfe\xfe\xfe\xfe";
+      skipEC = true;
+      break;
+    case rszoneinfo:
+      marker = "\xfe\xfe\xfe";
+      skipEC = true;
+      break;
+    case rszonecount:
+      marker = "\xfe\xfe";
+      break;
+    case rsidle:
+      marker = "\xf5\xec";
+      break;
+    case rsdate:
+      marker = "\xfe";
+      break;
+    default:
+      marker = "\xfd";  // error
+      break;
+  }
+
+  char *found = strstr(data, marker);
+  if (found == nullptr)
+    return nullptr;
+  found += strlen(marker);
+  if (skipEC && *found == 0xec)
+    found++;
+  return found;
+}
+
+// Handles an F2 message: either an announcement of a partition change or the response to our request
+void vistaECPHome::processAuiMessage()
+{
+  char *cbuf = vistaCmd->cbuf;
+
+  if (auiCmd.state != rsidle)
+    ESP_LOGD(TAG, "AUI cmd state: %d, pending: %d", auiCmd.state, auiCmd.pending);
+
+  if (!(cbuf[2] & _auiAddrMask))
+    return;  // not for us
+
+  const uint8_t type = cbuf[7] & 0xf0;
+  const bool isPartitionUpdate = type == 0x60 && cbuf[8] == 0x63 && cbuf[9] == 0x02;
+  const bool isSuccess = type == 0x50 && cbuf[8] == 0xfe && cbuf[10] != 0xfd;
+  const bool isFailure = type == 0x50 && (cbuf[8] == 0xfd || cbuf[10] == 0xfd);
+  if (!isPartitionUpdate && !isSuccess && !isFailure)
+    return;
+
+  char *data = parseAUIMessage(cbuf);
+  if (data == nullptr)
+    return;
+
+  if (isPartitionUpdate)
+  {
+    // Get the zones of this partition, now or when the current request is done.
+    // (If data[0] is 2 and there are more than 4 data bytes, data[5] is the exit delay. Not used yet.)
+    if (auiCmd.state == rsidle)
+    {
+      auiCmd.state = rsopenzones;
+      auiCmd.partition = cbuf[13];
+      auiCmd.pending = false;
+      sendZoneRequest();
     }
-#endif
+    else if (auiCmd.state != rsopenzones && auiCmd.state != rsbypasszones && auiQueue.size() < AUI_QUEUE_MAX)
+    {
+      auiCmdType c;
+      c.state = rsopenzones;
+      c.partition = cbuf[13];
+      auiQueue.push(c);
+    }
+    return;
+  }
 
-#if defined(AUTOPOPULATE)
-    // void vistaECPHome::fetchPanelZones()
-    // {
-      
-    // //test code to auto load zones from panel - future
-    //       static uint8_t currentAUIPartition=0x30;
-    //       if (currentAUIPartition <= (_maxPartitions+0x30)) {
-    //         if (auiCmd.state==rsidle) {
-    //           auiCmd.state=szonecount;
-    //           auiCmd.pending=false;
-    //         }
-    //         if (auiCmd.state==szonecount && !auiCmd.pending) {
-    //           currentAUIPartition++;
-    //           auiCmd.partition=currentAUIPartition;
-    //           auiCmd.records=0;
-    //           auiCmd.record=0;
-    //           auiCmd.pending=false;
-    //           getZoneCount();
-    //        } else if (auiCmd.state==rszoneinfo && !auiCmd.pending) {
-    //           getZoneRecord();
-    //         }
-    //       }
-    //       }
-          
+  auiCmd.time = millis();
+  auiCmd.pending = false;
+
+  if (isSuccess)
+  {
+    ESP_LOGD(TAG, "success message from %d", auiCmd.state);
+    switch (auiCmd.state)
+    {
+      case rsopenzones:
+        // Continue with the bypassed zones
+        processZoneList(data);
+        auiCmd.state = rsbypasszones;
+        sendZoneRequest();
+        break;
+      case rsbypasszones:
+        processZoneList(data);
+        auiCmd.state = rsidle;
+        break;
+      case rsdate:
+        auiCmd.state = rsidle;
+        break;
+      default:
+        break;
+    }
+    return;
+  }
+
+  ESP_LOGD(TAG, "failure message from %d", auiCmd.state);
+  if (auiCmd.state == rszoneinfo)
+  {
+    // Skip this record and continue with the next one, if any
+    auiCmd.record++;
+    if (auiCmd.record > auiCmd.records)
+      auiCmd.state = rsidle;
+  }
+  else
+    auiCmd.state = rsidle;
+}
+
+// Updates zones from a list of zone numbers and ranges, e.g. "1,4-6,12". The zones in the list are open
+// or bypassed (depending on auiCmd.state), the partition's other zones are not.
+void vistaECPHome::processZoneList(char *list)
+{
+  std::string s = list ? list : "";
+  s.append(",");
+  ESP_LOGD(TAG, "Zones: %s", s.c_str());
+
+  uint8_t p = auiCmd.partition - 0x30;  // ascii digit to number
+  unsigned long t = millis();
+
+  size_t pos;
+  while ((pos = s.find(',')) != std::string::npos)
+  {
+    std::string entry = s.substr(0, pos);
+    s.erase(0, pos + 1);
+
+    MatchState ms;
+    char first[5], last[5];
+    ms.Target((char *) entry.c_str());
+    if (ms.Match("(%d+)-(%d+)") == REGEXP_MATCHED)
+    {
+      ms.GetCapture(first, 0);
+      ms.GetCapture(last, 1);
+      for (int z = std::stoi(first); z <= std::stoi(last); z++)
+        updateZoneState(getZone(z), p, true, t);
+    }
+    else if (ms.Match("(%d+)") == REGEXP_MATCHED)
+    {
+      ms.GetCapture(first, 0);
+      updateZoneState(getZone(std::stoi(first)), p, true, t);
+    }
+  }
+
+  // Clear the zones of this partition that were not in the list
+  for (auto &f : extZones)
+  {
+    if (f.partition == p && f.zone && f.active && f.time != t && (f.open || f.bypass))
+      updateZoneState(&f, p, false, millis());
+  }
+
+  forceRefreshZones = true;
+}
+
+// Sets the open or bypass state of a zone, depending on which list was requested
+void vistaECPHome::updateZoneState(sensorObjType *zt, int p, bool state, unsigned long t)
+{
+  if (!zt->zone)
+    return;
+  zt->partition = p;
+  zt->time = t;
+  if (auiCmd.state == rsopenzones)
+  {
+    zt->open = state;
+    zoneStatusUpdate(zt);
+    ESP_LOGD(TAG, "Setting open zone %d to %d,  partition %d", zt->zone, state, p);
+  }
+  else if (auiCmd.state == rsbypasszones)
+  {
+    zt->bypass = state;
+    ESP_LOGD(TAG, "Setting bypass zone %d to %d, partition %d", zt->zone, state, p);
+  }
+}
+
+// ===================================================================================================
+// 5. Main loop
+//
+// Data from the panel must be handled quickly, or we miss the window to respond. On the ESP32 a separate
+// task does this (cmdQueueTask). The other chips do it from the main loop (servicePanel).
+// In both cases the driver queues complete messages, and update() processes them one at a time.
+// ===================================================================================================
+
+#if defined(ESP32)
+
+void vistaECPHome::cmdQueueTask(void *args)
+{
+  vistaECPHome *_this = reinterpret_cast<vistaECPHome *>(args);
+
+  // Start the driver from this task, so that its interrupts run on the task's core
+  vista.begin(_this->_rxPin, _this->_txPin, _this->_keypadAddr1, _this->_monitorPin, _this->_invertRx,
+              _this->_invertTx, _this->_invertMon, _this->_inputRx, _this->_inputMon);
+
+  unsigned long checkTime = millis();
+  unsigned long dataTime = millis();
+
+  for (;;)
+  {
+    if (vista.handle())
+    {
+      dataTime = millis();
+      vista.connected = true;
+      continue;
+    }
+
+    vTaskDelay(4 / portTICK_PERIOD_MS);
+
+    if (millis() - checkTime > 60000)
+    {
+      checkTime = millis();
+#if not defined(ARDUINO_MQTT)
+      UBaseType_t uxHighWaterMark = uxTaskGetStackHighWaterMark(NULL);
+      ESP_LOGD(TAG, "High water stack level: %5d", (uint16_t) uxHighWaterMark);
 #endif
+    }
+
+    if (millis() - dataTime > 60000)
+    {
+      dataTime = millis();
+      ESP_LOGE(TAG, "Data timeout. Is the panel connected?");
+      vista.connected = false;
+    }
+  }
+}
+
+#else
+
+// Lets the driver process incoming data. Returns true if there was any.
+bool vistaECPHome::handlePanelData()
+{
+  if (!vista.handle())
+    return false;
+  _lastDataTime = millis();
+  vista.connected = true;
+  return true;
+}
+
+void vistaECPHome::servicePanel()
+{
+  if (!_lastDataTime)
+    _lastDataTime = millis();  // first call
+
+  if (!handlePanelData() && millis() - _lastDataTime > 15000)
+  {
+    _lastDataTime = millis();
+    ESP_LOGE(TAG, "Data timeout. Is the panel connected?");
+    vista.connected = false;
+  }
+
+  // If there is data to be sent, make sure we process it quickly to avoid delays with the F6 cmd,
+  // for at most 10ms.
+  unsigned long sendWaitTime = millis();
+  while (!_firstRun && vista.connected && vista.sendPending() && vista.cmdAvail())
+  {
+    handlePanelData();
+    if (millis() - sendWaitTime > 10)
+      break;
+  }
+}
+
+#endif  // ESP32
 
 #if defined(ARDUINO_MQTT)
-      void vistaECPHome::loop()
-      {
+void vistaECPHome::loop()
 #else
 void vistaECPHome::update()
-{
 #endif
+{
   arch_feed_wdt();
 
-        static bool firstRun=false;
-        static bool lastConnectState=false;
-        bool is_connected=network::is_connected();
-        if (is_connected && is_connected != lastConnectState) firstRun=true;
-        lastConnectState=is_connected;
-        
-        processAuiQueue();
+  // Publish everything again each time the network comes up
+  static bool lastConnectState = false;
+  bool is_connected = network::is_connected();
+  if (is_connected && !lastConnectState)
+    _firstRun = true;
+  lastConnectState = is_connected;
+
+  processAuiQueue();
+
 #ifdef ESP32
-      static unsigned long checkTime = millis();
-      if (millis() - checkTime > 10000)
-      {
-        checkTime = millis();
-        UBaseType_t uxHighWaterMark = uxTaskGetStackHighWaterMark(NULL);
-        ESP_LOGD(TAG, "Stack high water mark: %5d", (uint16_t)uxHighWaterMark);
-      }
+  static unsigned long checkTime = millis();
+  if (millis() - checkTime > 10000)
+  {
+    checkTime = millis();
+    UBaseType_t uxHighWaterMark = uxTaskGetStackHighWaterMark(NULL);
+    ESP_LOGD(TAG, "Stack high water mark: %5d", (uint16_t) uxHighWaterMark);
+  }
 #endif
 
 #if defined(ESPHOME_MQTT)
-        static bool firstRunMqtt=true;
-        if (firstRunMqtt && mqtt::global_mqtt_client->is_connected())
-        {
-          mqtt::global_mqtt_client->publish(_topic, "{\"name\":\"command\", \"cmd_t\":\"" + _topicPrefix + setalarmcommandtopic + "\"}", 0, 1);
-          firstRunMqtt=false;
-        }
+  // Announce the command topic once
+  static bool firstRunMqtt = true;
+  if (firstRunMqtt && mqtt::global_mqtt_client->is_connected())
+  {
+    mqtt::global_mqtt_client->publish(
+        _topic, "{\"name\":\"command\", \"cmd_t\":\"" + _topicPrefix + setalarmcommandtopic + "\"}", 0, 1);
+    firstRunMqtt = false;
+  }
 #endif
 
-        // if data to be sent, we ensure we process it quickly to avoid delays with the F6 cmd
-
-#if !defined(ESP32)  
-        static unsigned long dataTime = millis();
-        if (vista.handle())
-        {
-          dataTime = millis();
-          vista.connected = true;
-        } else
-
-        if (millis() - dataTime > 15000)
-        {
-          dataTime = millis();
-          ESP_LOGE(TAG, "Data timeout. Is the panel connected?");
-          vista.connected = false;
-        }
-
-        static unsigned long sendWaitTime = millis();
-        while (!firstRun && vista.connected && vista.sendPending() && vista.cmdAvail())
-        {
-          if (vista.handle())
-          {
-            dataTime = millis();
-            vista.connected = true;
-          }
-          if (millis() - sendWaitTime > 10)
-            break;
-        }
+#if !defined(ESP32)
+  servicePanel();
 #endif
 
-        if (vista.cmdAvail())
-        {
+  if (vista.cmdAvail() && !processPanelMessage())
+    return;
 
-          vistaCmd = vista.getNextCmd();
-          if (vistaCmd==NULL) return;  //should not happen but exit if it does
-          static unsigned long refreshTime = millis();
-
-          if (firstRun  || millis() - refreshTime > 60000)
-          {
-            forceRefreshZones = true;
-            forceRefreshGlobal = true;
-            refreshTime = millis();
-          }
-
-          // rf testing code
-
-          // static unsigned long testtime = millis();
-          // static char t1 = 0;
-          // if (!vistaCmd->newExtCmd && millis() - testtime > 15000)
-          // {
-          //   // FB 04 09 9A C4 80 00 00 00 00 00 00 00
-          //   // 0629444,80 (loop 1)
-          //   vistaCmd->newExtCmd = true;
-          //   vistaCmd->cbuf[0] = 0xfb;
-          //   vistaCmd->cbuf[1] = 4;
-          //   vistaCmd->cbuf[2] = 9;
-          //   vistaCmd->cbuf[3] = 0x9a;
-          //   vistaCmd->cbuf[4] = 0xc4;
-          //   vistaCmd->cbuf[5] = 0x02;
-
-          //   if (t1 == 1)
-          //   {
-          //     t1 = 2;
-          //     vistaCmd->cbuf[5] = 0x80;
-          //   }
-          //   else if (t1 == 2)
-          //   {
-          //     t1 = 1;
-          //     vistaCmd->cbuf[5] = 0x2;
-          //   }
-          //   else if (t1 == 0)
-          //     t1 = 1;
-
-          //   testtime = millis();
-          // }
-
-          if (!vistaCmd->newExtCmd && !vistaCmd->newCmd && _debug > 0)
-          {
-            // if (vistaCmd->cbuf[0] == 0xF7)
-            //   printPacket("CHK", vistaCmd->cbuf, vistaCmd->size);
-            // else
-            //   printPacket("CHK", vistaCmd->cbuf, 13);
-            // return;
-            if (vistaCmd->cbuf[0]==0x78 && vistaCmd->size == 2 )
-              printPacket("ACK", &vistaCmd->cbuf[1], 1);
-            else
-              printPacket("CHK", vistaCmd->cbuf, vistaCmd->size);
-          }
-
-          static unsigned long refreshLrrTime, refreshRfTime;
-          // process ext messages for zones
-          if (vistaCmd->newExtCmd)
-          {
-            if (_debug > 0)
-            {
-              // if (vistaCmd->cbuf[0] == 0xF6) {
-              //   printPacket("EXT", vistaCmd->cbuf, vistaCmd->cbuf[3] + 4);
-              //   if (_debug > 2)
-              //      printPacket("RAW",vistaCmd->extbuf,vistaCmd->cbuf[3] + 2);
-              // } else {
-              //   printPacket("EXT", vistaCmd->cbuf, 13);
-              //   if (_debug > 2)
-              //     printPacket("RAW",vistaCmd->extbuf,13);
-              // }
-              if (_debug < 4 && vistaCmd->cbuf[0] == 0xF6) { //print xx f6
-                  printF6Packet("EXT", vistaCmd->cbuf);
-                  //no raw or show sent bytes unless debug level > 3
-              } else {
-                printPacket("EXT", vistaCmd->cbuf, vistaCmd->size);
-                if (_debug > 2 )
-                  printPacket("RAW", vistaCmd->extbuf, vistaCmd->rawsize);
-              }
-              // format: [0xFA] [deviceid] [subcommand] [channel/zone] [on/off] [relaydata]
-            }
-            if (vistaCmd->cbuf[0] == 0xFA)
-            {
-              int z = vistaCmd->cbuf[3];
-              if (vistaCmd->cbuf[2] == 0xf1 && z > 0 && z <= _maxZones)
-              { // we have a zone status (zone expander address range)
-                if (_debug > 2)
-                  ESP_LOGD(TAG, "FA status update to zone %d",z);
-                sensorObjType *zt = getZone(z);
-
-                if (zt->active)
-                {
-                  zt->time = millis();
-                  zt->open = vistaCmd->cbuf[4];
-                  zt->external = zt->open;
-                  zoneStatusUpdate(zt);
-                }
-              }
-              else if (vistaCmd->cbuf[2] == 0x00)
-              { // relay update z = 1 to 4
-                if (z > 0)
-                {
-                  publishRelayStatus(vistaCmd->cbuf[1], z, vistaCmd->cbuf[4] ? true : false);
-                  if (_debug > 0)
-#if defined(ARDUINO_MQTT)
-                    Serial.printf("Got relay address %d channel %d = %d\n", vistaCmd->cbuf[1], z, vistaCmd->cbuf[4]);
-#else
-              ESP_LOGD(TAG, "Got relay address %d channel %d = %d", vistaCmd->cbuf[1], z, vistaCmd->cbuf[4]);
+#if !defined(ESP32)
+  handlePanelData();
 #endif
-                }
-              }
-              else if (vistaCmd->cbuf[2] == 0x0d)
-              { // relay update z = 1 to 4 - 1sec on / 1 sec off
-                if (z > 0)
-                {
-                  // relaypublishStatus(vistaCmd->cbuf[1],z,vistaCmd->cbuf[4]?true:false);
-                  if (_debug > 0)
-#if defined(ARDUINO_MQTT)
-                    Serial.printf("Got relay address %d channel %d = %d. Cmd 0D. Pulsing 1sec on/ 1sec off\n", vistaCmd->cbuf[1], z, vistaCmd->cbuf[4]);
-#else
-              ESP_LOGD(TAG, "Got relay address %d channel %d = %d. Cmd 0D. Pulsing 1sec on/ 1sec off", vistaCmd->cbuf[1], z, vistaCmd->cbuf[4]);
-#endif
-                }
-              }
-              else if (vistaCmd->cbuf[2] == 0xf7)
-              { // 30 second zone expander module status update
-                uint8_t faults = vistaCmd->cbuf[4];
-                for (int x = 8; x > 0; x--)
-                {
-                  z = getZoneFromChannel(vistaCmd->cbuf[1], x); // device id=extcmd[1]
-                  if (!z)
-                    continue;
-                  bool zs = faults & 1 ? true : false; // check first bit . lower bit = channel 8. High bit= channel 1
-                  faults = faults >> 1;                // get next zone status bit from field
-                  sensorObjType *zt = getZone(z);
-                  if (zt->open != zs && zt->active)
-                  {
-                    zt->open = zs;
-                    zoneStatusUpdate(zt);
-                  }
-                  zt->time = millis();
-                }
-              }
-            }
-            else if (vistaCmd->cbuf[0] == 0xFB && vistaCmd->cbuf[1] == 4)
-            {
+}
 
-              // char rf_serial_char[14];
-              char rf_serial_char_out[20];
-              // FB 04 06 18 98 B0 00 00 00 00 00 00
-              // FB 04 09 9A C4 80 00 00 00 00 00 00 00
-              uint32_t device_serial = (vistaCmd->cbuf[2] << 16) + (vistaCmd->cbuf[3] << 8) + vistaCmd->cbuf[4];
-              // vistaCmd->cbuf[5] is loop and battery is bit 1
+// Processes the next message in the driver's queue.
+// Returns true for a display (F7) message that was fully processed, which is what completes a refresh.
+bool vistaECPHome::processPanelMessage()
+{
+  vistaCmd = vista.getNextCmd();
+  if (vistaCmd == NULL)
+    return false;  // should not happen but exit if it does
 
-              // snprintf(rf_serial_char, 14, "%03d%04d", device_serial / 10000, device_serial % 10000);
-              sensorObjType *zt = getZoneFromSerial(device_serial);
-              if (_debug)
-              {
-#if defined(ARDUINO_MQTT)
-                Serial.printf("RFX: %d,%02x\n", device_serial, vistaCmd->cbuf[5]);
-#else
-          ESP_LOGI(TAG, "RFX: %lu,%02x, mask=%02x", device_serial, vistaCmd->cbuf[5], zt->loopmask);
-#endif
-              }
-              if (zt->active && !(vistaCmd->cbuf[5] & 4) && !(vistaCmd->cbuf[5] & 1))
-              {
-                zt->time = millis();
-                zt->open = vistaCmd->cbuf[5] & zt->loopmask ? true : false;
-                zt->external = zt->open; //if zone is open we flag it as external so we dont reset it later
-                zt->rflowbat = vistaCmd->cbuf[5] & 2 ? true : false; // low bat
-                // ESP_LOGD(TAG, "set rf low bat to %d", zt->rflowbat);
-                zoneStatusUpdate(zt);
-              }
+  static unsigned long refreshTime = millis();
+  if (_firstRun || millis() - refreshTime > REFRESH_INTERVAL)
+  {
+    forceRefreshZones = true;
+    forceRefreshGlobal = true;
+    refreshTime = millis();
+  }
 
-              sprintf(rf_serial_char_out, "%lu,%02x", device_serial, vistaCmd->cbuf[5]);
-              publishRfMsg(rf_serial_char_out);
-              refreshRfTime = millis();
-            }
-            /* rf_serial_char
+  const char *cbuf = vistaCmd->cbuf;
 
-                1 - ? (loop flag?)
-                2 - Low battery
-                3 -	Supervision required /heartbeat
-                4 - ?
-                5 -	Loop 3
-                6 -	Loop 2
-                7 -	Loop 4
-                8 -	Loop 1
+  logPanelMessage();
+  if (vistaCmd->newExtCmd)
+    processDeviceMessage();
 
-            */
-           else if (vistaCmd->cbuf[0] == 0xF0 && vistaCmd->cbuf[1] > 0)
-            {
-               //f0 xx C8 87 00 xx xx xx 00 00 A9
-              uint32_t device_serial = (vistaCmd->cbuf[5] << 16) + (vistaCmd->cbuf[6] << 8) + vistaCmd->cbuf[7];
-              sensorObjType *zt = getZoneFromSerial(device_serial);
-              {
-#if defined(ARDUINO_MQTT)
-                Serial.printf("LOOP: %d,%02x\n", device_serial, vistaCmd->cbuf[5]);
-#else
-          ESP_LOGI(TAG, "LOOP: %lu,%02x, mask=%02x", device_serial, vistaCmd->cbuf[3], zt->loopmask);
-#endif
-              }
-              if (zt->active && !(vistaCmd->cbuf[5] & 4) && !(vistaCmd->cbuf[5] & 1))
-              {
+  if (vistaCmd->newCmd && _auiAddr && cbuf[0] == MSG_AUI)
+  {
+    processAuiMessage();
+    return false;
+  }
 
-               // zt->time = millis();
-                //zt->open = vistaCmd->cbuf[5] & zt->loopmask ? true : false;
-               // zt->external = zt->open; //if zone is open we flag it as external so we dont reset it later
-                //zoneStatusUpdate(zt);
-              }
+  const bool isDisplay = vistaCmd->newCmd && cbuf[0] == MSG_DISPLAY;
+  if (isDisplay)
+    processDisplayMessage();
 
-             // sprintf(rf_serial_char_out, "%d,%02x", device_serial, vistaCmd->cbuf[5]);
-             // publishRfMsg(rf_serial_char_out);
-             // refreshRfTime = millis();
-            }
-          }
-          else
+  // LRR messages of type 58 are the event reports
+  if ((vistaCmd->newCmd && cbuf[0] == MSG_LRR && cbuf[3] == 0x58) || _firstRun)
+    publishLrrStatus();
 
-              if (_debug > 0 && vistaCmd->newCmd)
-          {
-            // if (vistaCmd->cbuf[0] == 0xF2)
-            //   printPacket("CMD", vistaCmd->cbuf, vistaCmd->cbuf[1] + 2);
-            // else
-            //   printPacket("CMD", vistaCmd->cbuf, 13);
+  // Only display messages carry the status flags that are used from here on
+  if (!isDisplay || cbuf[12] == 0x77)
+    return false;
 
-            printPacket("CMD", vistaCmd->cbuf, vistaCmd->size);
-          }
+  // Several flags can change the overall state, so publish it when any of these is set
+  const statusFlagType &flags = vistaCmd->statusFlags;
+  const bool statusChanged = flags.ready || flags.armedAway || flags.armedStay || flags.check;
 
-          if (vistaCmd->newCmd && _auiAddr && vistaCmd->cbuf[0] == 0xF2)
-          {
-            if (auiCmd.state != rsidle)
-              ESP_LOGD(TAG, "AUI cmd state: %d, pending: %d", auiCmd.state, auiCmd.pending);
-            // if ((vistaCmd->cbuf[2] >> 1) & _auiAddr)
-            //  activeAuiAddr=true;
-            if (((vistaCmd->cbuf[2]) & _auiAddrMask) && (vistaCmd->cbuf[7] & 0xf0) == 0x60 && vistaCmd->cbuf[8] == 0x63 && vistaCmd->cbuf[9] == 0x02)
-            { // partition update broadcast
-              char *m = parseAUIMessage(vistaCmd->cbuf);
-              if (m == NULL)
-                return;
+  updateLightStates();
+  publishSystemStates(statusChanged);
+  publishLightStates(statusChanged);
 
-              size_t l = &vistaCmd->cbuf[1] + vistaCmd->cbuf[1] - m;
-              // ESP_LOGD(TAG, "m length = %d,byte=%02X", l, m[0]);
-              // if (m[0] & 1)
-              // {
-              if (auiCmd.state == rsidle)
-              {
-                auiCmd.state = rsopenzones;
-                auiCmd.partition = vistaCmd->cbuf[13];
-                auiCmd.pending = false;
-                sendZoneRequest();
-              }
-              else if (auiCmd.state != rsopenzones && auiCmd.state != rsbypasszones)
-              {
-                auiCmdType c;
-                c.state = rsopenzones;
-                c.partition = vistaCmd->cbuf[13];
-                if (auiQueue.size() < 5)
-                  auiQueue.push(c);
-              }
-              //   }
-              // else
-              if (l > 4 && m[0] == 2)
-              {
-                // we have an exit delay
-                // exitDelay=m[5] for partition partitionRequest
-              }
-            }
-            else if (((vistaCmd->cbuf[2] ) & _auiAddrMask) && (vistaCmd->cbuf[7] & 0xf0) == 0x50 && vistaCmd->cbuf[8] == 0xfe && vistaCmd->cbuf[10] != 0xfd)
-            { // response data from request
-              char *m = parseAUIMessage(vistaCmd->cbuf);
-              if (m == NULL)
-                return;
-              auiCmd.time = millis();
-              ESP_LOGD(TAG, "success message from %d", auiCmd.state);
-              auiCmd.pending = false;
-              if (auiCmd.state == rsopenzones || auiCmd.state == rsbypasszones)
-              {
-                processZoneList(m);
-
-                if (auiCmd.state == rsopenzones)
-                {
-                  auiCmd.state = rsbypasszones;
-                  sendZoneRequest();
-                }
-                else
-                  auiCmd.state = rsidle;
-              }
-              else if (auiCmd.state == rsdate)
-              {
-                auiCmd.state = rsidle;
-              }
-#if defined(AUTOPOPULATE)
-              
-                //  else if (auiCmd.state == rszonecount) {
-                //     if (m!= NULL)
-                //      auiCmd.records=std::stoi(m);
-                //      if (auiCmd.records > 0) {
-                //        auiCmd.state=rszoneinfo;
-                //        auiCmd.record=1;
-                //      } else
-                //        auiCmd.state=rsidle;
-                //  } else if (auiCmd.state == rszoneinfo) {
-                //    if (m!= NULL) {
-                //     processZoneInfo(m);
-                //     auiCmd.record++;
-                //     if (auiCmd.record > auiCmd.records)
-                //      auiCmd.state=rsidle;
-                //    }
-                //  }
-     
-#endif
-            }
-            else if (((vistaCmd->cbuf[2] ) & _auiAddrMask) && (vistaCmd->cbuf[7] & 0xf0) == 0x50 && (vistaCmd->cbuf[8] == 0xfd || vistaCmd->cbuf[10] == 0xfd))
-            {
-              char *m = parseAUIMessage(vistaCmd->cbuf);
-              if (m == NULL)
-                return;
-              auiCmd.time = millis();
-              auiCmd.pending = false;
-              ESP_LOGD(TAG, "failure message from %d", auiCmd.state);
-              if (auiCmd.state == rszoneinfo)
-              {
-                auiCmd.record++;
-                if (auiCmd.record > auiCmd.records)
-                  auiCmd.state = rsidle;
-              }
-              else if (auiCmd.state == rsdate)
-              {
-                // dateReqStatus=-1;
-                auiCmd.state = rsidle;
-              }
-              else
-                auiCmd.state = rsidle;
-            }
-            return;
-          }
-          else if (vistaCmd->newCmd && vistaCmd->cbuf[0] == 0xf7)
-          {
-
-            getPartitionsFromMask();
-
-            for (uint8_t partition = 1; partition <= _maxPartitions; partition++)
-            {
-              if (_partitions[partition - 1])
-              {
-#if defined(ARDUINO_MQTT)
-                Serial.printf("Partition: %02X\n", partition);
-#else
-          ESP_LOGI(TAG, "Partition: %02X", partition);
-#endif
-                updateDisplayLines(partition);
-                publishBeeps(vistaCmd->statusFlags.beeps, partition);
-                if (vistaCmd->statusFlags.systemFlag && strstr(vistaCmd->statusFlags.prompt2, HITSTAR))
-                  alarm_keypress_partition("*", partition);
-              }
-            }
-#if defined(ARDUINO_MQTT)
-            Serial.printf("Prompt: %s\n", vistaCmd->statusFlags.prompt1);
-            Serial.printf("Prompt: %s\n", vistaCmd->statusFlags.prompt2);
-            Serial.printf("Beeps: %d\n", vistaCmd->statusFlags.beeps);
-#else
-            ESP_LOGI(TAG, "Prompt: %s", vistaCmd->statusFlags.prompt1);
-            ESP_LOGI(TAG, "Prompt: %s", vistaCmd->statusFlags.prompt2);
-            ESP_LOGI(TAG, "Beeps: %d", vistaCmd->statusFlags.beeps);
-#endif
-          
-          }
-
-          // publishes lrr status messages
-          if ((vistaCmd->newCmd && vistaCmd->cbuf[0] == 0xf9 && vistaCmd->cbuf[3] == 0x58) || firstRun)
-          { // we show all lrr messages with type 58
-
-            int c = vistaCmd->statusFlags.lrr.code;
-            int q = vistaCmd->statusFlags.lrr.qual;
-            int z = vistaCmd->statusFlags.lrr.data; // can be zone or user
-            int p = vistaCmd->statusFlags.lrr.partition;
-
-            std::string qual;
-            char msg[100];
-            if (c < 400)
-              qual = (q == 3) ? " is Cleared" : " ";
-            else if (c == 570)
-              qual = (q == 1) ? " is Active" : " is Cleared";
-            else
-              qual = (q == 1) ? " is Restored" : " ";
-            if (c)
-            {
-              std::string lrrString = FC(statusText(c));
-              std::string zn = std::to_string(z);
-              std::string uf = "by user";
-              if (lrrString[0] == 'Z')
-              {
-                uf = "on zone";
-                getZoneName(z,zn);
-              }
-
-              snprintf(msg, 100, "CID_%d%03d: %s %s %s%s, Partition %d", q, c, &lrrString[1], uf.c_str(), zn.c_str(), qual.c_str(), p);
-
-              publishLrrMsg(msg);
-              refreshLrrTime = millis();
-            }
-          }
-
-          // done other cmd processing.  Process f7 now
-          if (!vistaCmd->newCmd || vistaCmd->cbuf[0] != 0xf7 || vistaCmd->cbuf[12] == 0x77)
-            return;
-
-
-          currentLightState.stay = false;
-          currentLightState.away = false;
-          currentLightState.night = false;
-          currentLightState.instant = false;
-          currentLightState.ready = false;
-          currentLightState.alarm = false;
-          currentLightState.armed = false;
-          currentLightState.ac = true;
-          currentLightState.fire = false;
-          currentLightState.check = false;
-          currentLightState.trouble = false;
-          currentLightState.bypass = false;
-          currentLightState.chime = false;
-
-          bool updateSystemState = false;
-          _currentSystemState = sunavailable;
-
-
-          // Publishes ready status
-
-          if (vistaCmd->statusFlags.ready)
-          {
-            _currentSystemState = sdisarmed;
-            currentLightState.ready = true;
-            updateSystemState = true;
-          }
-          // armed status lights
-          if (vistaCmd->statusFlags.armedAway || vistaCmd->statusFlags.armedStay)
-          {
-            updateSystemState = true;
-            if (vistaCmd->statusFlags.night)
-            {
-              _currentSystemState = sarmednight;
-              currentLightState.night = true;
-              currentLightState.stay = true;
-            }
-            else if (vistaCmd->statusFlags.armedAway)
-            {
-              _currentSystemState = sarmedaway;
-              currentLightState.away = true;
-            }
-            else
-            {
-              _currentSystemState = sarmedstay;
-              currentLightState.stay = true;
-            }
-            currentLightState.armed = true;
-          }
-          // zone fire status
-          // int tz;
-          if (!vistaCmd->statusFlags.systemFlag && !vistaCmd->statusFlags.check && vistaCmd->statusFlags.fireZone)
-          {
-            if (vistaCmd->cbuf[5] > 0x90)
-              getZoneFromPrompt(vistaCmd->statusFlags.prompt1);
-            // if (promptContains(p1,FIRE,tz) && !vistaCmd->statusFlags.systemFlag) {
-            fireStatus->zone = vistaCmd->statusFlags.zone;
-            fireStatus->time = millis();
-            fireStatus->state = true;
-            getZone(vistaCmd->statusFlags.zone)->fire = true;
-            // ESP_LOGD("test","fire found for zone %d,status=%d",vistaCmd->statusFlags.zone,fireStatus->state);
-          }
-          // zone alarm status
-          if (!vistaCmd->statusFlags.systemFlag && !vistaCmd->statusFlags.check && vistaCmd->statusFlags.alarm)
-          {
-            if (vistaCmd->cbuf[5] > 0x90)
-              getZoneFromPrompt(vistaCmd->statusFlags.prompt1);
-            // if (promptContains(p1,ALARM,tz) && !vistaCmd->statusFlags.systemFlag) {
-            sensorObjType *zt = getZone(vistaCmd->statusFlags.zone);
-            if (!zt->alarm && zt->active && zt->zone)
-            {
-              zt->alarm = true;
-              zoneStatusUpdate(zt);
-            }
-            if (!zt->partition && zt->active && zt->zone)
-              assignPartitionToZone(zt);
-            zt->time = millis();
-            alarmStatus->zone = vistaCmd->statusFlags.zone;
-            alarmStatus->time = zt->time;
-            alarmStatus->state = true;
-            // ESP_LOGD("test","alarm found for zone %d,status=%d",vistaCmd->statusFlags.zone,zt->alarm );
-          }
-          // device check status
-          if (vistaCmd->statusFlags.check)
-          {
-            updateSystemState = true; // we also get system flags when a device has a check flag
-            if (vistaCmd->cbuf[5] > 0x90)
-              getZoneFromPrompt(vistaCmd->statusFlags.prompt1);
-            sensorObjType *zt = getZone(vistaCmd->statusFlags.zone);
-            // ESP_LOGD("test", "check found for zone %d,status=%d", vistaCmd->statusFlags.zone, zt->check);
-            if (!zt->check && zt->active && zt->zone)
-            {
-              zt->check = true;
-              zt->open = false;
-              zt->alarm = false;
-              currentLightState.trouble = true;
-              zoneStatusUpdate(zt);
-              // ESP_LOGD("test", "updating check zone %d,status=%d", vistaCmd->statusFlags.zone, zt->check);
-            }
-            if (!zt->partition && zt->active && zt->zone)
-              assignPartitionToZone(zt);
-            zt->time = millis();
-          }
-          // zone fault status
-          // ESP_LOGD("test","armed status/system,stay,away flag is: %d , %d, %d , %d",vistaCmd->statusFlags.armed,vistaCmd->statusFlags.systemFlag,vistaCmd->statusFlags.armedStay,vistaCmd->statusFlags.armedAway);
-          // if (!(vistaCmd->cbuf[7] > 0 || vistaCmd->statusFlags.beeps == 1 || vistaCmd->statusFlags.beeps == 4) && !(vistaCmd->statusFlags.instant || vistaCmd->statusFlags.armedAway || vistaCmd->statusFlags.armedStay || vistaCmd->statusFlags.night))
-          if (!vistaCmd->statusFlags.systemFlag && !vistaCmd->statusFlags.check && !vistaCmd->statusFlags.bypass && !vistaCmd->statusFlags.alarm && !(vistaCmd->statusFlags.instant || vistaCmd->statusFlags.armedAway || vistaCmd->statusFlags.armedStay || vistaCmd->statusFlags.night))
-          {
-            if (vistaCmd->cbuf[5] > 0x90)
-              getZoneFromPrompt(vistaCmd->statusFlags.prompt1);
-
-            sensorObjType *zt = getZone(vistaCmd->statusFlags.zone);
-            if (vistaCmd->statusFlags.lowBattery)
-            {
-              zt->lowbat = vistaCmd->statusFlags.lowBattery;
-            }
-            else if (!zt->open && zt->active && zt->zone)
-            {
-              zt->open = true;
-              zt->check = false;
-              zt->bypass = false;
-              zoneStatusUpdate(zt);
-            }
-            zt->external=false;
-            if (!zt->partition && zt->active && zt->zone)
-              assignPartitionToZone(zt);
-
-            // ESP_LOGD("test","fault found for zone %d,status=%d",vistaCmd->statusFlags.zone,zt->open);
-            zt->time = millis();
-          }
-          // zone bypass status
-          // if (vistaCmd->cbuf[0] == 0xf7 && !(vistaCmd->statusFlags.systemFlag || vistaCmd->statusFlags.armedAway || vistaCmd->statusFlags.armedStay || vistaCmd->statusFlags.fire || vistaCmd->statusFlags.check || vistaCmd->statusFlags.alarm || vistaCmd->statusFlags.night || vistaCmd->statusFlags.instant) && vistaCmd->statusFlags.bypass && vistaCmd->statusFlags.beeps == 1)
-          if (!vistaCmd->statusFlags.systemFlag && !vistaCmd->statusFlags.check && vistaCmd->statusFlags.bypass && !vistaCmd->statusFlags.alarm && !(vistaCmd->statusFlags.instant || vistaCmd->statusFlags.armedAway || vistaCmd->statusFlags.armedStay || vistaCmd->statusFlags.night))
-          {
-            if (vistaCmd->cbuf[5] > 0x90)
-              getZoneFromPrompt(vistaCmd->statusFlags.prompt1);
-            // if (promptContains(p1,BYPAS,tz) && !vistaCmd->statusFlags.systemFlag) {
-
-            sensorObjType *zt = getZone(vistaCmd->statusFlags.zone);
-
-            if (!zt->bypass && zt->active && zt->zone)
-            {
-              zt->bypass = true;
-              zoneStatusUpdate(zt);
-            }
-            if (!zt->partition && zt->active && zt->zone)
-              assignPartitionToZone(zt);
-            zt->time = millis();
-
-            // ESP_LOGD("test","bypass found for zone %d,status=%d",vistaCmd->statusFlags.zone,zt->bypass);
-          }
- 
-          // trouble lights
-          if (!vistaCmd->statusFlags.acPower)
-          {
-            currentLightState.ac = false;
-          }
-
-          if (vistaCmd->statusFlags.lowBattery && (vistaCmd->statusFlags.systemFlag || vistaCmd->statusFlags.check))
-          {
-            currentLightState.bat = true;
-            _lowBatteryTime = millis();
-          }
-          // ESP_LOGE(TAG,"ac=%d,batt status = %d,systemflag=%d,lightbat status=%d,trouble=%d", currentLightState.ac,vistaCmd->statusFlags.lowBattery,vistaCmd->statusFlags.systemFlag,currentLightState.bat,currentLightState.trouble);
-
-          if (vistaCmd->statusFlags.fire)
-          {
-            currentLightState.fire = true;
-            _currentSystemState = striggered;
-          }
-
-          if (vistaCmd->statusFlags.inAlarm)
-          {
-            _currentSystemState = striggered;
-            alarmStatus->zone = 99;
-            alarmStatus->time = millis();
-            alarmStatus->state = true;
-          }
-
-          if (vistaCmd->statusFlags.chime)
-          {
-            currentLightState.chime = true;
-          }
-
-          if (vistaCmd->statusFlags.bypass)
-          {
-            currentLightState.bypass = true;
-          }
-
-          if (vistaCmd->statusFlags.check)
-          {
-            currentLightState.check = true;
-          }
-          if (vistaCmd->statusFlags.instant)
-          {
-            currentLightState.instant = true;
-          }
-
-          // if ( vistaCmd->statusFlags.cancel ) {
-          //    currentLightState.canceled=true;
-          //	}    else  currentLightState.canceled=false;
-          unsigned long chkTime = millis();
-          // clear alarm statuses  when timer expires
-          if ((chkTime - fireStatus->time) > TTL)
-          {
-            fireStatus->state = false;
-            if (fireStatus->zone > 0 && fireStatus->zone <= _maxZones)
-              getZone(fireStatus->zone)->fire = false;
-          }
-          if ((chkTime - alarmStatus->time) > TTL)
-          {
-            alarmStatus->state = false;
-            if (alarmStatus->zone > 0 && alarmStatus->zone <= _maxZones)
-              getZone(alarmStatus->zone)->alarm = false;
-          }
-          if ((chkTime - panicStatus->time) > TTL)
-          {
-            panicStatus->state = false;
-            if (panicStatus->zone > 0 && panicStatus->zone <= _maxZones)
-              getZone(panicStatus->zone)->panic = false;
-          }
-          //  if ((millis() - systemPrompt.time) > TTL) systemPrompt.state = false;
-          if ((chkTime - _lowBatteryTime) > TTL)
-            currentLightState.bat = false;
-
-          if (!currentLightState.ac || currentLightState.bat || vistaCmd->statusFlags.check) 
-            currentLightState.trouble = true;
-
-          currentLightState.alarm = alarmStatus->state;
-
-          if (currentLightState.bat != previousLightState.bat || forceRefreshGlobal)
-            publishStatus(SBAT, currentLightState.bat);
-          if (currentLightState.ac != previousLightState.ac || forceRefreshGlobal)
-            publishStatus(SAC, currentLightState.ac);
-
-          for (uint8_t partition = 1; partition <= _maxPartitions; partition++)
-          {
-            if ((_partitions[partition - 1] && _partitionTargets == 1) && (vistaCmd->statusFlags.systemFlag || updateSystemState))
-            {
-              // system status message
-              _forceRefresh = partitionStates[partition - 1].refreshStatus || forceRefreshGlobal;
-
-              if (_currentSystemState != partitionStates[partition - 1].previousSystemState || _forceRefresh || updateSystemState)
-                switch (_currentSystemState)
-                {
-                case striggered:
-                  publishSystemStatus(STATUS_TRIGGERED, partition);
-                  break;
-                case sarmedaway:
-                  publishSystemStatus(STATUS_ARMED, partition);
-                  break;
-                case sarmednight:
-                  publishSystemStatus(STATUS_NIGHT, partition);
-                  break;
-                case sarmedstay:
-                  publishSystemStatus(STATUS_STAY, partition);
-                  break;
-                case sunavailable:
-                  publishSystemStatus(STATUS_NOT_READY, partition);
-                  break;
-                case sdisarmed:
-                  publishSystemStatus(STATUS_OFF, partition);
-                  break;
-                default:
-                  publishSystemStatus(STATUS_NOT_READY, partition);
-                }
-              partitionStates[partition - 1].previousSystemState = _currentSystemState;
-              partitionStates[partition - 1].refreshStatus = false;
-            }
-          }
-
-          for (uint8_t partition = 1; partition <= _maxPartitions; partition++)
-          {
-            if ((_partitions[partition - 1] && _partitionTargets == 1))
-            {
-              // publish status on change only - keeps api traffic down
-              previousLightState = partitionStates[partition - 1].previousLightState;
-
-              _forceRefresh = partitionStates[partition - 1].refreshLights || forceRefreshGlobal;
-
-              // ESP_LOGD("test","refreshing partition statuse _partitions: %d,force refresh=%d",partition,_forceRefresh);
-
-              if (currentLightState.fire != previousLightState.fire || _forceRefresh || updateSystemState)
-                publishStatus(SFIRE, currentLightState.fire, partition);
-              if (currentLightState.alarm != previousLightState.alarm || _forceRefresh || updateSystemState)
-                publishStatus(SALARM, currentLightState.alarm, partition);
-              if ((currentLightState.trouble != previousLightState.trouble || _forceRefresh || updateSystemState))
-                publishStatus(STROUBLE, currentLightState.trouble, partition);
-              if (currentLightState.chime != previousLightState.chime || _forceRefresh || updateSystemState)
-                publishStatus(SCHIME, currentLightState.chime, partition);
-              // if (currentLightState.check != previousLightState.check || _forceRefresh)
-              //   publishStatus(scheck, currentLightState.check, partition);
-
-              if (vistaCmd->statusFlags.systemFlag || updateSystemState)
-              {
-                if (currentLightState.away != previousLightState.away || _forceRefresh)
-                  publishStatus(SARMEDAWAY, currentLightState.away, partition);
-                if (currentLightState.stay != previousLightState.stay || _forceRefresh)
-                  publishStatus(SARMEDSTAY, currentLightState.stay, partition);
-                if (currentLightState.night != previousLightState.night || _forceRefresh)
-                  publishStatus(SARMEDNIGHT, currentLightState.night, partition);
-                if (currentLightState.instant != previousLightState.instant || _forceRefresh)
-                  publishStatus(SINSTANT, currentLightState.instant, partition);
-                if (currentLightState.armed != previousLightState.armed || _forceRefresh)
-                  publishStatus(SARMED, currentLightState.armed, partition);
-              }
-
-              if (currentLightState.bypass != previousLightState.bypass || _forceRefresh || updateSystemState)
-                publishStatus(SBYPASS, currentLightState.bypass, partition);
- 
-              if (currentLightState.ready != previousLightState.ready || _forceRefresh || updateSystemState) {
-               // ESP_LOGD("debug","partition=%d,refresh=%d,update=%d,ready=%d,systemflag=%d",partition,_forceRefresh,updateSystemState,currentLightState.ready,vistaCmd->statusFlags.systemFlag);
-               publishStatus(SREADY, currentLightState.ready, partition);
-              }
-
-              //  if (currentLightState.canceled != previousLightState.canceled)
-              //   publishStatus(scanceled,currentLightState.canceled,partition);
-
-              partitionStates[partition - 1].previousLightState = currentLightState;
-              partitionStates[partition - 1].refreshLights = false;
-            }
-          }
-#if !defined(ESP32) 
-          if (vista.handle())
-          {
-            dataTime = millis();
-            vista.connected = true;
-          }
+#if !defined(ESP32)
+  handlePanelData();
 #endif
 
-          std::string zoneStatusMsg = "";
-          char s1[16];
-          // clears restored zones after timeout
-          for (auto &x : extZones)
-          {
+  refreshZones();
 
-            if (!x.active || !x.partition || !x.zone)
-              continue;
+  _firstRun = false;
+  forceRefreshZones = false;
+  forceRefreshGlobal = false;
+  return true;
+}
 
-            if (!x.bypass && x.open && partitionStates[x.partition - 1].previousLightState.ready && !x.external)
-            {
+// ===================================================================================================
+// 6. Device messages (expanders, relays, RF)
+// ===================================================================================================
 
-              x.open = false;
-              x.check = false;
-              x.alarm = false;
-              zoneStatusUpdate(&x);
-            }
+void vistaECPHome::processDeviceMessage()
+{
+  const char *cbuf = vistaCmd->cbuf;
+  if (cbuf[0] == MSG_EXPANDER)
+    processExpanderMessage();
+  else if (cbuf[0] == MSG_RF && cbuf[1] == 4)
+    processRfMessage();
+  else if (cbuf[0] == MSG_LOOP_DEVICE && cbuf[1] > 0)
+    processLoopMessage();
+}
 
-            if (x.bypass && !partitionStates[x.partition - 1].previousLightState.bypass)
-            {
-              x.bypass = false;
-            }
+// Format: [0xFA] [deviceid] [subcommand] [channel/zone] [on/off] [relaydata]
+void vistaECPHome::processExpanderMessage()
+{
+  const char *cbuf = vistaCmd->cbuf;
+  const uint8_t device = cbuf[1];
+  const uint8_t subcommand = cbuf[2];
+  const int channel = cbuf[3];
 
-            if (x.alarm && !partitionStates[x.partition - 1].previousLightState.alarm)
-            {
-              x.alarm = false;
-            }
-
-            if (!x.bypass && x.lowbat && (millis() - x.time) > TTL)
-            {
-              x.lowbat = false;
-            }
-
-            if (!x.bypass && x.open && (millis() - x.time) > TTL && !x.external)
-            {
-              x.open = false;
-              zoneStatusUpdate(&x);
-            }
-            if (!x.bypass && x.check && (millis() - x.time) > TTL)
-            {
-              x.check = false;
-              zoneStatusUpdate(&x);
-            }
-
-            if (forceRefreshZones || forceRefreshGlobal)
-            {
-              zoneStatusUpdate(&x);
-            }
-
-            if (x.open)
-            {
-              if (zoneStatusMsg != "")
-                sprintf(s1, ",OP:%d", x.zone);
-              else
-                sprintf(s1, "OP:%d", x.zone);
-              zoneStatusMsg.append(s1);
-            }
-            if (x.alarm)
-            {
-              if (zoneStatusMsg != "")
-                sprintf(s1, ",AL:%d", x.zone);
-              else
-                sprintf(s1, "AL:%d", x.zone);
-              zoneStatusMsg.append(s1);
-            }
-            if (x.bypass)
-            {
-              if (zoneStatusMsg != "")
-                sprintf(s1, ",BY:%d", x.zone);
-              else
-                sprintf(s1, "BY:%d", x.zone);
-              zoneStatusMsg.append(s1);
-            }
-            if (x.check)
-            {
-              if (zoneStatusMsg != "")
-                sprintf(s1, ",CK:%d", x.zone);
-              else
-                sprintf(s1, "CK:%d", x.zone);
-              zoneStatusMsg.append(s1);
-            }
-            if (x.lowbat || x.rflowbat)
-            { // low rf battery
-              if (zoneStatusMsg != "")
-                sprintf(s1, ",LB:%d", x.zone);
-              else
-                sprintf(s1, "LB:%d", x.zone);
-              zoneStatusMsg.append(s1);
-            }
-          }
-
-          if ((zoneStatusMsg != _previousZoneStatusMsg || forceRefreshZones || forceRefreshGlobal))
-            publishZoneExtendedStatus(zoneStatusMsg);
-
-          _previousZoneStatusMsg = zoneStatusMsg;
-
-          //    chkTime = millis();
-          /*
-                  if (chkTime - refreshLrrTime > 30000)
-                  {
-                    if (firstRun)
-                      lrrMsgChangeCallback("ESP Restart");
-                  else
-                    lrrMsgChangeCallback("");
-                  refreshLrrTime = chkTime;
-                  }
-          */
-          /*
-                  if (chkTime - refreshRfTime > 30000)
-                  {
-                    rfMsgChangeCallback("");
-                    refreshRfTime = chkTime;
-                  }
-          */
-          firstRun = false;
-          forceRefreshZones = false;
-          forceRefreshGlobal = false;
-        }
-
-#if !defined(ESP32) 
-        if (vista.handle())
-        {
-          dataTime = millis();
-          vista.connected = true;
-        }
-#endif
-      }
-
-      const __FlashStringHelper *vistaECPHome::statusText(int statusCode)
+  if (subcommand == 0xf1 && channel > 0 && channel <= _maxZones)
+  {
+    // Status of a single zone (zone expander address range)
+    if (_debug > 2)
+      ESP_LOGD(TAG, "FA status update to zone %d", channel);
+    sensorObjType *zt = getZone(channel);
+    if (zt->active)
+    {
+      zt->time = millis();
+      zt->open = cbuf[4];
+      zt->external = zt->open;
+      zoneStatusUpdate(zt);
+    }
+  }
+  else if (subcommand == 0x00 && channel > 0)
+  {
+    // Relay on or off, channel 1 to 4
+    publishRelayStatus(device, channel, cbuf[4] ? true : false);
+    if (_debug > 0)
+      PANEL_LOGD("Got relay address %d channel %d = %d", device, channel, cbuf[4]);
+  }
+  else if (subcommand == 0x0d && channel > 0)
+  {
+    // Relay pulsing, channel 1 to 4. This is only logged.
+    if (_debug > 0)
+      PANEL_LOGD("Got relay address %d channel %d = %d. Cmd 0D. Pulsing 1sec on/ 1sec off", device, channel, cbuf[4]);
+  }
+  else if (subcommand == 0xf7)
+  {
+    // Status of all 8 zones of an expander module, sent every 30 seconds.
+    // The low bit is channel 8 and the high bit is channel 1.
+    uint8_t faults = cbuf[4];
+    for (int x = 8; x > 0; x--)
+    {
+      int z = getZoneFromChannel(device, x);
+      if (!z)
+        continue;
+      bool open = faults & 1;
+      faults = faults >> 1;
+      sensorObjType *zt = getZone(z);
+      if (zt->open != open && zt->active)
       {
-        switch (statusCode)
-        {
-
-        case 100:
-          return F("ZMedical");
-        case 101:
-          return F("ZPersonal Emergency");
-        case 102:
-          return F("ZFail to report in");
-        case 110:
-          return F("ZFire");
-        case 111:
-          return F("ZSmoke");
-        case 112:
-          return F("ZCombustion");
-        case 113:
-          return F("ZWater Flow");
-        case 114:
-          return F("ZHeat");
-        case 115:
-          return F("ZPull Station");
-        case 116:
-          return F("ZDuct");
-        case 117:
-          return F("ZFlame");
-        case 118:
-          return F("ZNear Alarm");
-        case 120:
-          return F("ZPanic");
-        case 121:
-          return F("UDuress");
-        case 122:
-          return F("ZSilent");
-        case 123:
-          return F("ZAudible");
-        case 124:
-          return F("ZDuress – Access granted");
-        case 125:
-          return F("ZDuress – Egress granted");
-        case 126:
-          return F("UHoldup suspicion print");
-        case 127:
-          return F("URemote Silent Panic");
-        case 129:
-          return F("ZPanic Verifier");
-        case 130:
-          return F("ZBurglary");
-        case 131:
-          return F("ZPerimeter");
-        case 132:
-          return F("ZInterior");
-        case 133:
-          return F("Z24 Hour (Safe)");
-        case 134:
-          return F("ZEntry/Exit");
-        case 135:
-          return F("ZDay/Night");
-        case 136:
-          return F("ZOutdoor");
-        case 137:
-          return F("ZTamper");
-        case 138:
-          return F("ZNear alarm");
-        case 139:
-          return F("ZIntrusion Verifier");
-        case 140:
-          return F("ZGeneral Alarm");
-        case 141:
-          return F("ZPolling loop open");
-        case 142:
-          return F("ZPolling loop short");
-        case 143:
-          return F("ZExpansion module failure");
-        case 144:
-          return F("ZSensor tamper");
-        case 145:
-          return F("ZExpansion module tamper");
-        case 146:
-          return F("ZSilent Burglary");
-        case 147:
-          return F("ZSensor Supervision Failure");
-        case 150:
-          return F("Z24 Hour NonBurglary");
-        case 151:
-          return F("ZGas detected");
-        case 152:
-          return F("ZRefrigeration");
-        case 153:
-          return F("ZLoss of heat");
-        case 154:
-          return F("ZWater Leakage");
-
-        case 155:
-          return F("ZFoil Break");
-        case 156:
-          return F("ZDay Trouble");
-        case 157:
-          return F("ZLow bottled gas level");
-        case 158:
-          return F("ZHigh temp");
-        case 159:
-          return F("ZLow temp");
-        case 160:
-          return F("ZAwareness Zone Response");
-        case 161:
-          return F("ZLoss of air flow");
-        case 162:
-          return F("ZCarbon Monoxide detected");
-        case 163:
-          return F("ZTank level");
-        case 168:
-          return F("ZHigh Humidity");
-        case 169:
-          return F("ZLow Humidity");
-        case 200:
-          return F("ZFire Supervisory");
-        case 201:
-          return F("ZLow water pressure");
-        case 202:
-          return F("ZLow CO2");
-        case 203:
-          return F("ZGate valve sensor");
-        case 204:
-          return F("ZLow water level");
-        case 205:
-          return F("ZPump activated");
-        case 206:
-          return F("ZPump failure");
-        case 300:
-          return F("ZSystem Trouble");
-        case 301:
-          return F("ZAC Loss");
-        case 302:
-          return F("ZLow system battery");
-        case 303:
-          return F("ZRAM Checksum bad");
-        case 304:
-          return F("ZROM checksum bad");
-        case 305:
-          return F("ZSystem reset");
-        case 306:
-          return F("ZPanel programming changed");
-        case 307:
-          return F("ZSelftest failure");
-        case 308:
-          return F("ZSystem shutdown");
-        case 309:
-          return F("ZBattery test failure");
-        case 310:
-          return F("ZGround fault");
-        case 311:
-          return F("ZBattery Missing/Dead");
-        case 312:
-          return F("ZPower Supply Overcurrent");
-        case 313:
-          return F("UEngineer Reset");
-        case 314:
-          return F("ZPrimary Power Supply Failure");
-
-        case 315:
-          return F("ZSystem Trouble");
-        case 316:
-          return F("ZSystem Tamper");
-
-        case 317:
-          return F("ZControl Panel System Tamper");
-        case 320:
-          return F("ZSounder/Relay");
-        case 321:
-          return F("ZBell 1");
-        case 322:
-          return F("ZBell 2");
-        case 323:
-          return F("ZAlarm relay");
-        case 324:
-          return F("ZTrouble relay");
-        case 325:
-          return F("ZReversing relay");
-        case 326:
-          return F("ZNotification Appliance Ckt. # 3");
-        case 327:
-          return F("ZNotification Appliance Ckt. #4");
-        case 330:
-          return F("ZSystem Peripheral trouble");
-        case 331:
-          return F("ZPolling loop open");
-        case 332:
-          return F("ZPolling loop short");
-        case 333:
-          return F("ZExpansion module failure");
-        case 334:
-          return F("ZRepeater failure");
-        case 335:
-          return F("ZLocal printer out of paper");
-        case 336:
-          return F("ZLocal printer failure");
-        case 337:
-          return F("ZExp. Module DC Loss");
-        case 338:
-          return F("ZExp. Module Low Batt.");
-        case 339:
-          return F("ZExp. Module Reset");
-        case 341:
-          return F("ZExp. Module Tamper");
-        case 342:
-          return F("ZExp. Module AC Loss");
-        case 343:
-          return F("ZExp. Module selftest fail");
-        case 344:
-          return F("ZRF Receiver Jam Detect");
-
-        case 345:
-          return F("ZAES Encryption disabled/ enabled");
-        case 350:
-          return F("ZCommunication  trouble");
-        case 351:
-          return F("ZTelco 1 fault");
-        case 352:
-          return F("ZTelco 2 fault");
-        case 353:
-          return F("ZLong Range Radio xmitter fault");
-        case 354:
-          return F("ZFailure to communicate event");
-        case 355:
-          return F("ZLoss of Radio supervision");
-        case 356:
-          return F("ZLoss of central polling");
-        case 357:
-          return F("ZLong Range Radio VSWR problem");
-        case 358:
-          return F("ZPeriodic Comm Test Fail /Restore");
-
-        case 359:
-          return F("Z");
-
-        case 360:
-          return F("ZNew Registration");
-        case 361:
-          return F("ZAuthorized  Substitution Registration");
-        case 362:
-          return F("ZUnauthorized  Substitution Registration");
-        case 365:
-          return F("ZModule Firmware Update Start/Finish");
-        case 366:
-          return F("ZModule Firmware Update Failed");
-
-        case 370:
-          return F("ZProtection loop");
-        case 371:
-          return F("ZProtection loop open");
-        case 372:
-          return F("ZProtection loop short");
-        case 373:
-          return F("ZFire trouble");
-        case 374:
-          return F("ZExit error alarm (zone)");
-        case 375:
-          return F("ZPanic zone trouble");
-        case 376:
-          return F("ZHoldup zone trouble");
-        case 377:
-          return F("ZSwinger Trouble");
-        case 378:
-          return F("ZCrosszone Trouble");
-
-        case 380:
-          return F("ZSensor trouble");
-        case 381:
-          return F("ZLoss of supervision  RF");
-        case 382:
-          return F("ZLoss of supervision  RPM");
-        case 383:
-          return F("ZSensor tamper");
-        case 384:
-          return F("ZRF low battery");
-        case 385:
-          return F("ZSmoke detector Hi sensitivity");
-        case 386:
-          return F("ZSmoke detector Low sensitivity");
-        case 387:
-          return F("ZIntrusion detector Hi sensitivity");
-        case 388:
-          return F("ZIntrusion detector Low sensitivity");
-        case 389:
-          return F("ZSensor selftest failure");
-        case 391:
-          return F("ZSensor Watch trouble");
-        case 392:
-          return F("ZDrift Compensation Error");
-        case 393:
-          return F("ZMaintenance Alert");
-        case 394:
-          return F("ZCO Detector needs replacement");
-        case 400:
-          return F("UOpen/Close");
-        case 401:
-          return F("UArmed AWAY");
-        case 402:
-          return F("UGroup O/C");
-        case 403:
-          return F("UAutomatic O/C");
-        case 404:
-          return F("ULate to O/C (Note: use 453 or 454 instead )");
-        case 405:
-          return F("UDeferred O/C (Obsolete do not use )");
-        case 406:
-          return F("UCancel");
-        case 407:
-          return F("URemote arm/disarm");
-        case 408:
-          return F("UQuick arm");
-        case 409:
-          return F("UKeyswitch O/C");
-        case 411:
-          return F("UCallback request made");
-        case 412:
-          return F("USuccessful  download/access");
-        case 413:
-          return F("UUnsuccessful access");
-        case 414:
-          return F("USystem shutdown command received");
-        case 415:
-          return F("UDialer shutdown command received");
-
-        case 416:
-          return F("ZSuccessful Upload");
-        case 418:
-          return F("URemote Cancel");
-        case 419:
-          return F("URemote Verify");
-        case 421:
-          return F("UAccess denied");
-        case 422:
-          return F("UAccess report by user");
-        case 423:
-          return F("ZForced Access");
-        case 424:
-          return F("UEgress Denied");
-        case 425:
-          return F("UEgress Granted");
-        case 426:
-          return F("ZAccess Door propped open");
-        case 427:
-          return F("ZAccess point Door Status Monitor trouble");
-        case 428:
-          return F("ZAccess point Request To Exit trouble");
-        case 429:
-          return F("UAccess program mode entry");
-        case 430:
-          return F("UAccess program mode exit");
-        case 431:
-          return F("UAccess threat level change");
-        case 432:
-          return F("ZAccess relay/trigger fail");
-        case 433:
-          return F("ZAccess RTE shunt");
-        case 434:
-          return F("ZAccess DSM shunt");
-        case 435:
-          return F("USecond Person Access");
-        case 436:
-          return F("UIrregular Access");
-        case 441:
-          return F("UArmed STAY");
-        case 442:
-          return F("UKeyswitch Armed STAY");
-        case 443:
-          return F("UArmed with System Trouble Override");
-        case 450:
-          return F("UException O/C");
-        case 451:
-          return F("UEarly O/C");
-        case 452:
-          return F("ULate O/C");
-        case 453:
-          return F("UFailed to Open");
-        case 454:
-          return F("UFailed to Close");
-        case 455:
-          return F("UAutoarm Failed");
-        case 456:
-          return F("UPartial Arm");
-        case 457:
-          return F("UExit Error (user)");
-        case 458:
-          return F("UUser on Premises");
-        case 459:
-          return F("URecent Close");
-        case 461:
-          return F("ZWrong Code Entry");
-        case 462:
-          return F("ULegal Code Entry");
-        case 463:
-          return F("URearm after Alarm");
-        case 464:
-          return F("UAutoarm Time Extended");
-        case 465:
-          return F("ZPanic Alarm Reset");
-        case 466:
-          return F("UService On/Off Premises");
-
-        case 501:
-          return F("ZAccess reader disable");
-        case 520:
-          return F("ZSounder/Relay  Disable");
-        case 521:
-          return F("ZBell 1 disable");
-        case 522:
-          return F("ZBell 2 disable");
-        case 523:
-          return F("ZAlarm relay disable");
-        case 524:
-          return F("ZTrouble relay disable");
-        case 525:
-          return F("ZReversing relay disable");
-        case 526:
-          return F("ZNotification Appliance Ckt. # 3 disable");
-        case 527:
-          return F("ZNotification Appliance Ckt. # 4 disable");
-        case 531:
-          return F("ZModule Added");
-        case 532:
-          return F("ZModule Removed");
-        case 551:
-          return F("ZDialer disabled");
-        case 552:
-          return F("ZRadio transmitter disabled");
-        case 553:
-          return F("ZRemote  Upload/Download disabled");
-        case 570:
-          return F("ZZone/Sensor bypass");
-        case 571:
-          return F("ZFire bypass");
-        case 572:
-          return F("Z24 Hour zone bypass");
-        case 573:
-          return F("ZBurg. Bypass");
-        case 574:
-          return F("UGroup bypass");
-        case 575:
-          return F("ZSwinger bypass");
-        case 576:
-          return F("ZAccess zone shunt");
-        case 577:
-          return F("ZAccess point bypass");
-        case 578:
-          return F("ZVault Bypass");
-        case 579:
-          return F("ZVent Zone Bypass");
-        case 601:
-          return F("ZManual trigger test report");
-        case 602:
-          return F("ZPeriodic test report");
-        case 603:
-          return F("ZPeriodic RF transmission");
-        case 604:
-          return F("UFire test");
-        case 605:
-          return F("ZStatus report to follow");
-        case 606:
-          return F("ZListenin to follow");
-        case 607:
-          return F("UWalk test mode");
-        case 608:
-          return F("ZPeriodic test  System Trouble Present");
-        case 609:
-          return F("ZVideo Xmitter active");
-        case 611:
-          return F("ZPoint tested OK");
-        case 612:
-          return F("ZPoint not tested");
-        case 613:
-          return F("ZIntrusion Zone Walk Tested");
-        case 614:
-          return F("ZFire Zone Walk Tested");
-        case 615:
-          return F("ZPanic Zone Walk Tested");
-        case 616:
-          return F("ZService Request");
-        case 621:
-          return F("ZEvent Log reset");
-        case 622:
-          return F("ZEvent Log 50% full");
-        case 623:
-          return F("ZEvent Log 90% full");
-        case 624:
-          return F("ZEvent Log overflow");
-        case 625:
-          return F("UTime/Date reset");
-        case 626:
-          return F("ZTime/Date inaccurate");
-        case 627:
-          return F("ZProgram mode entry");
-
-        case 628:
-          return F("ZProgram mode exit");
-        case 629:
-          return F("Z32 Hour Event log marker");
-        case 630:
-          return F("ZSchedule change");
-        case 631:
-          return F("ZException schedule change");
-        case 632:
-          return F("ZAccess schedule change");
-        case 641:
-          return F("ZSenior Watch Trouble");
-        case 642:
-          return F("ULatchkey Supervision");
-        case 643:
-          return F("ZRestricted Door Opened");
-        case 645:
-          return F("ZHelp Arrived");
-        case 646:
-          return F("ZAddition Help Needed");
-        case 647:
-          return F("ZAddition Help Cancel");
-        case 651:
-          return F("ZReserved for Ademco Use");
-        case 652:
-          return F("UReserved for Ademco Use");
-        case 653:
-          return F("UReserved for Ademco Use");
-        case 654:
-          return F("ZSystem Inactivity");
-        case 655:
-          return F("UUser Code X modified by Installer");
-        case 703:
-          return F("ZAuxiliary #3");
-        case 704:
-          return F("ZInstaller Test");
-        case 750:
-          return F("ZUser Assigned");
-        case 751:
-          return F("ZUser Assigned");
-        case 752:
-          return F("ZUser Assigned");
-        case 753:
-          return F("ZUser Assigned");
-        case 754:
-          return F("ZUser Assigned");
-        case 755:
-          return F("ZUser Assigned");
-        case 756:
-          return F("ZUser Assigned");
-        case 757:
-          return F("ZUser Assigned");
-        case 758:
-          return F("ZUser Assigned");
-        case 759:
-          return F("ZUser Assigned");
-        case 760:
-          return F("ZUser Assigned");
-        case 761:
-          return F("ZUser Assigned");
-        case 762:
-          return F("ZUser Assigned");
-        case 763:
-          return F("ZUser Assigned");
-        case 764:
-          return F("ZUser Assigned");
-        case 765:
-          return F("ZUser Assigned");
-        case 766:
-          return F("ZUser Assigned");
-        case 767:
-          return F("ZUser Assigned");
-        case 768:
-          return F("ZUser Assigned");
-        case 769:
-          return F("ZUser Assigned");
-        case 770:
-          return F("ZUser Assigned");
-        case 771:
-          return F("ZUser Assigned");
-        case 772:
-          return F("ZUser Assigned");
-        case 773:
-          return F("ZUser Assigned");
-        case 774:
-          return F("ZUser Assigned");
-        case 775:
-          return F("ZUser Assigned");
-        case 776:
-          return F("ZUser Assigned");
-        case 777:
-          return F("ZUser Assigned");
-        case 778:
-          return F("ZUser Assigned");
-        case 779:
-          return F("ZUser Assigned");
-        case 780:
-          return F("ZUser Assigned");
-        case 781:
-          return F("ZUser Assigned");
-        case 782:
-          return F("ZUser Assigned");
-        case 783:
-          return F("ZUser Assigned");
-        case 784:
-          return F("ZUser Assigned");
-        case 785:
-          return F("ZUser Assigned");
-        case 786:
-          return F("ZUser Assigned");
-        case 787:
-          return F("ZUser Assigned");
-        case 788:
-          return F("ZUser Assigned");
-        case 789:
-          return F("ZUser Assigned");
-
-        case 796:
-          return F("ZUnable to output signal (Derived Channel)");
-        case 798:
-          return F("ZSTU Controller down (Derived Channel)");
-        case 900:
-          return F("ZDownload Abort");
-        case 901:
-          return F("ZDownload Start/End");
-        case 902:
-          return F("ZDownload Interrupted");
-        case 903:
-          return F("ZDevice Flash Update Started/ Completed");
-        case 904:
-          return F("ZDevice Flash Update Failed");
-        case 910:
-          return F("ZAutoclose with Bypass");
-        case 911:
-          return F("ZBypass Closing");
-        case 912:
-          return F("ZFire Alarm Silence");
-        case 913:
-          return F("USupervisory Point test Start/End");
-        case 914:
-          return F("UHoldup test Start/End");
-        case 915:
-          return F("UBurg. Test Print Start/End");
-        case 916:
-          return F("USupervisory Test Print Start/End");
-        case 917:
-          return F("ZBurg. Diagnostics Start/End");
-        case 918:
-          return F("ZFire Diagnostics Start/End");
-        case 919:
-          return F("ZUntyped diagnostics");
-        case 920:
-          return F("UTrouble Closing (closed with burg. during exit)");
-        case 921:
-          return F("UAccess Denied Code Unknown");
-        case 922:
-          return F("ZSupervisory Point Alarm");
-        case 923:
-          return F("ZSupervisory Point Bypass");
-        case 924:
-          return F("ZSupervisory Point Trouble");
-        case 925:
-          return F("ZHoldup Point Bypass");
-        case 926:
-          return F("ZAC Failure for 4 hours");
-        case 927:
-          return F("ZOutput Trouble");
-        case 928:
-          return F("UUser code for event");
-        case 929:
-          return F("ULogoff");
-        case 954:
-          return F("ZCS Connection Failure");
-        case 961:
-          return F("ZRcvr Database Connection Fail/Restore");
-        case 962:
-          return F("ZLicense Expiration Notify");
-        case 999:
-          return F("Z1 and 1/3 Day No Read Log");
-        default:
-          return F("ZUnknown");
-        }
+        zt->open = open;
+        zoneStatusUpdate(zt);
       }
+      zt->time = millis();
+    }
+  }
+}
 
-#if defined(AUTOPOPULATE)
+// Format: [0xFB] [0x04] [3 byte serial number] [status], e.g. FB 04 09 9A C4 80 is 0629444, loop 1 open
+//
+// Status bits, from the low bit up:
+//   1 - ? (loop flag?)
+//   2 - Low battery
+//   3 - Supervision required /heartbeat
+//   4 - ?
+//   5 - Loop 3
+//   6 - Loop 2
+//   7 - Loop 4
+//   8 - Loop 1
+void vistaECPHome::processRfMessage()
+{
+  const char *cbuf = vistaCmd->cbuf;
+  const uint8_t status = cbuf[5];
+  uint32_t device_serial = (cbuf[2] << 16) + (cbuf[3] << 8) + cbuf[4];
+  sensorObjType *zt = getZoneFromSerial(device_serial);
+  if (_debug)
+    PANEL_LOGI("RFX: %lu,%02x, mask=%02x", device_serial, status, zt->loopmask);
 
-      /*
-     void  vistaECPHome::loadZone(int z,std::string &&name) {
-         std::string n=std::to_string(z);
-         std::string type_id="z" + n;
+  // Ignore supervision messages
+  if (zt->active && !(status & 4) && !(status & 1))
+  {
+    zt->time = millis();
+    zt->open = status & zt->loopmask ? true : false;
+    zt->external = zt->open;  // if the zone is open we flag it as external so we don't reset it later
+    zt->rflowbat = status & 2 ? true : false;
+    zoneStatusUpdate(zt);
+  }
 
+  char msg[20];
+  sprintf(msg, "%lu,%02x", device_serial, status);
+  publishRfMsg(msg);
+}
 
-         auto it = std::find_if(bMap.begin(), bMap.end(),  [&type_id](binary_sensor::BinarySensor* f){ return f->get_object_id() == type_id; } );
-         if (it != bMap.end()) return;
-       #if defined(TEMPLATE_ALARM)
-         template_alarm_::TemplateBinarySensor * ptr = new template_alarm_::TemplateBinarySensor();
-       #else
-         template_::TemplateBinarySensor * ptr = new template_::TemplateBinarySensor();
-       #endif
+// Format: [0xF0] [xx] [..] [status] [..] [3 byte serial number], e.g. f0 xx C8 87 00 xx xx xx 00 00 A9
+// Loop devices are only logged for now, their zones are not updated.
+void vistaECPHome::processLoopMessage()
+{
+  const char *cbuf = vistaCmd->cbuf;
+  uint32_t device_serial = (cbuf[5] << 16) + (cbuf[6] << 8) + cbuf[7];
+  sensorObjType *zt = getZoneFromSerial(device_serial);
+  PANEL_LOGI("LOOP: %lu,%02x, mask=%02x", device_serial, cbuf[3], zt->loopmask);
+}
 
-         zoneNameType *  nz = new zoneNameType();
-         nz->name = name;
-         nz->type_id=type_id;
-         nz->ptr=ptr;
-         autoZones.push_back(nz);
-         App.register_binary_sensor(ptr);
+// ===================================================================================================
+// 7. Keypad display (F7) messages
+//
+// A display message is what a keypad shows: two lines of text, the beeps and the status lights. It also
+// has flags that tell what the text is about, e.g. a zone that is open, bypassed or in alarm. The panel
+// cycles through these zones, one per message. It does not tell when a zone closes, so we clear zones
+// that it stopped reporting (see refreshZones).
+// ===================================================================================================
 
-         ptr->set_name(nz->name.c_str());
-         ptr->set_object_id(nz->type_id.c_str());
+// Publishes the text and the beeps to the partitions that the message is for
+void vistaECPHome::processDisplayMessage()
+{
+  const statusFlagType &flags = vistaCmd->statusFlags;
 
-     ESP_LOGD(TAG,"get name=%s,get object_id=%s",ptr->get_name().c_str(),ptr->get_object_id().c_str());
+  getPartitionsFromMask();
+  for (uint8_t partition = 1; partition <= _maxPartitions; partition++)
+  {
+    if (!_partitions[partition - 1])
+      continue;
+    PANEL_LOGI("Partition: %02X", partition);
+    updateDisplayLines(partition);
+    publishBeeps(flags.beeps, partition);
+    // Answer "Hit * for faults" so that the panel starts to show the zones
+    if (flags.systemFlag && strstr(flags.prompt2, HITSTAR))
+      alarm_keypress_partition("*", partition);
+  }
 
-        // ptr->set_device_class("window");
-       //  ptr->set_publish_initial_state(true);
-       //  ptr->set_disabled_by_default(false);
-     #if defined(ESPHOME_MQTT)
-         mqtt::MQTTBinarySensorComponent * mqptr=new mqtt::MQTTBinarySensorComponent(ptr);
-         mqptr->set_component_source("mqtt");
-         App.register_component(mqptr);
-         mqptr->call();
-         nz->mqptr=mqptr;
-     #endif
-       #if defined(TEMPLATE_ALARM)
-         ptr->set_component_source("template_alarm.binary_sensor");
-       #else
-         ptr->set_component_source("template.binary_sensor");
-       #endif
-         App.register_component(ptr);
-         ptr->setup();
-         ptr->call();
-         createZone(z);
-     }
-         */
+  PANEL_LOGI("Prompt: %s", flags.prompt1);
+  PANEL_LOGI("Prompt: %s", flags.prompt2);
+  PANEL_LOGI("Beeps: %d", flags.beeps);
+}
+
+// Finds the partitions that the message is for, by checking the message's keypad address bits for the
+// address of each partition's keypad. Sets _partitions and _partitionTargets.
+void vistaECPHome::getPartitionsFromMask()
+{
+  _partitionTargets = 0;
+  memset(_partitions, 0, _maxPartitions);
+  for (uint8_t p = 1; p <= _maxPartitions; p++)
+  {
+    // keypad[0] has the bits for addresses 0 to 7, keypad[1] for 8 to 15, and so on
+    for (int8_t i = 3; i >= 0; i--)
+    {
+      int8_t shift = _partitionKeypads[p] - (8 * i);
+      if (shift >= 0 && (vistaCmd->statusFlags.keypad[i] & (0x01 << shift)))
+      {
+        _partitionTargets = _partitionTargets + 1;
+        if (!partitionStates[p - 1].active)
+        {
+          forceRefreshGlobal = true;  // new partition so we update its sensors
+          partitionStates[p - 1].active = true;
+        }
+        _partitions[p - 1] = 1;
+        break;
+      }
+    }
+  }
+}
+
+// Publishes the two display lines, with [] around the character at the cursor position, if there is one.
+// Positions 1 to 15 are on the first line and 16 to 31 on the second.
+void vistaECPHome::updateDisplayLines(uint8_t partition)
+{
+  uint8_t pos = vistaCmd->statusFlags.promptPos;
+  std::string p1 = vistaCmd->statusFlags.prompt1;
+  std::string p2 = vistaCmd->statusFlags.prompt2;
+
+  if (pos > 0)
+  {
+    const bool secondLine = pos > 15;
+    std::string &line = secondLine ? p2 : p1;
+    const uint8_t col = secondLine ? pos - 16 : pos;
+
+    char cursor[10];
+    sprintf(cursor, "[%c]", line[col]);
+    std::string rest = col < 15 ? line.substr(col + 1) : "";
+    line = line.substr(0, col) + cursor + rest;
+  }
+
+  publishLine1(p1.c_str(), partition);
+  publishLine2(p2.c_str(), partition);
+}
+
+// Gets the zone number from the first display line, e.g. "FAULT 105 ...", and stores it in the message.
+// Returns 0 if there is none.
+int vistaECPHome::getZoneFromPrompt(char *p1)
+{
+  if (vistaCmd->cbuf[0] != MSG_DISPLAY)
+    return 0;
+
+  MatchState ms;
+  ms.Target(p1);
+  if (ms.Match("[%a]+%s+([%d]+)%s*(.*)") != REGEXP_MATCHED)
+    return 0;
+
+  char buf[5];
+  ms.GetCapture(buf, 0);
+  int z = toInt(buf, 10);
+  vistaCmd->statusFlags.zone = z;
+  ESP_LOGD(TAG, "zone match=%d", z);
+  return z;
+}
+
+// The zone that the display message is about
+vistaECPHome::sensorObjType *vistaECPHome::getDisplayedZone()
+{
+  // The zone byte is two decimal digits. For higher zone numbers, get the number from the text.
+  if (vistaCmd->cbuf[5] > 0x90)
+    getZoneFromPrompt(vistaCmd->statusFlags.prompt1);
+  return getZone(vistaCmd->statusFlags.zone);
+}
+
+// Updates the zone that the display message is about
+void vistaECPHome::processZoneFlags()
+{
+  const statusFlagType &flags = vistaCmd->statusFlags;
+  const bool isZoneMessage = !flags.systemFlag && !flags.check;
+  const bool isArmed = flags.instant || flags.armedAway || flags.armedStay || flags.night;
+
+  auto isValidZone = [](sensorObjType *zt) { return zt->active && zt->zone; };
+  // The panel reported this zone, so restart its timeout and make sure that it has a partition
+  auto markReported = [&](sensorObjType *zt) {
+    if (!zt->partition && isValidZone(zt))
+      assignPartitionToZone(zt);
+    zt->time = millis();
+  };
+
+  // Zone in fire alarm
+  if (isZoneMessage && flags.fireZone)
+  {
+    sensorObjType *zt = getDisplayedZone();
+    fireStatus->zone = flags.zone;
+    fireStatus->time = millis();
+    fireStatus->state = true;
+    zt->fire = true;
+  }
+
+  // Zone in alarm
+  if (isZoneMessage && flags.alarm)
+  {
+    sensorObjType *zt = getDisplayedZone();
+    if (!zt->alarm && isValidZone(zt))
+    {
+      zt->alarm = true;
+      zoneStatusUpdate(zt);
+    }
+    markReported(zt);
+    alarmStatus->zone = flags.zone;
+    alarmStatus->time = zt->time;
+    alarmStatus->state = true;
+  }
+
+  // Zone in trouble (check)
+  if (flags.check)
+  {
+    sensorObjType *zt = getDisplayedZone();
+    if (!zt->check && isValidZone(zt))
+    {
+      zt->check = true;
+      zt->open = false;
+      zt->alarm = false;
+      currentLightState.trouble = true;
+      zoneStatusUpdate(zt);
+    }
+    markReported(zt);
+  }
+
+  // Zone open, or with a low battery
+  if (isZoneMessage && !flags.bypass && !flags.alarm && !isArmed)
+  {
+    sensorObjType *zt = getDisplayedZone();
+    if (flags.lowBattery)
+      zt->lowbat = true;
+    else if (!zt->open && isValidZone(zt))
+    {
+      zt->open = true;
+      zt->check = false;
+      zt->bypass = false;
+      zoneStatusUpdate(zt);
+    }
+    zt->external = false;
+    markReported(zt);
+  }
+
+  // Zone bypassed
+  if (isZoneMessage && flags.bypass && !flags.alarm && !isArmed)
+  {
+    sensorObjType *zt = getDisplayedZone();
+    if (!zt->bypass && isValidZone(zt))
+    {
+      zt->bypass = true;
+      zoneStatusUpdate(zt);
+    }
+    markReported(zt);
+  }
+}
+
+// Sets _currentSystemState and currentLightState from the flags of the display message, and updates the
+// zone that the message is about
+void vistaECPHome::updateLightStates()
+{
+  const statusFlagType &flags = vistaCmd->statusFlags;
+
+  // Start with everything off. The battery light is kept, it goes off after a timeout.
+  const bool lowBattery = currentLightState.bat;
+  currentLightState = {};
+  currentLightState.bat = lowBattery;
+  _currentSystemState = sunavailable;
+
+  if (flags.ready)
+  {
+    _currentSystemState = sdisarmed;
+    currentLightState.ready = true;
+  }
+
+  if (flags.armedAway || flags.armedStay)
+  {
+    currentLightState.armed = true;
+    if (flags.night)
+    {
+      _currentSystemState = sarmednight;
+      currentLightState.night = true;
+      currentLightState.stay = true;
+    }
+    else if (flags.armedAway)
+    {
+      _currentSystemState = sarmedaway;
+      currentLightState.away = true;
+    }
+    else
+    {
+      _currentSystemState = sarmedstay;
+      currentLightState.stay = true;
+    }
+  }
+
+  processZoneFlags();
+
+  currentLightState.ac = flags.acPower;
+  currentLightState.chime = flags.chime;
+  currentLightState.bypass = flags.bypass;
+  currentLightState.check = flags.check;
+  currentLightState.instant = flags.instant;
+
+  // lowBattery is about the panel's battery if this is a system message, otherwise it is about a zone
+  if (flags.lowBattery && (flags.systemFlag || flags.check))
+  {
+    currentLightState.bat = true;
+    _lowBatteryTime = millis();
+  }
+
+  if (flags.fire)
+  {
+    currentLightState.fire = true;
+    _currentSystemState = striggered;
+  }
+
+  if (flags.inAlarm)
+  {
+    _currentSystemState = striggered;
+    alarmStatus->zone = SYSTEM_ALARM_ZONE;
+    alarmStatus->time = millis();
+    alarmStatus->state = true;
+  }
+
+  expireAlarmStatuses();
+
+  if (!currentLightState.ac || currentLightState.bat || flags.check)
+    currentLightState.trouble = true;
+  currentLightState.alarm = alarmStatus->state;
+}
+
+// Clears a status that the panel has not reported for TTL ms.
+// Returns true if that was done and the status has a valid zone, which then must be cleared too.
+bool vistaECPHome::isExpired(alarmStatusType *status, unsigned long now)
+{
+  if ((now - status->time) <= TTL)
+    return false;
+  status->state = false;
+  return status->zone > 0 && status->zone <= _maxZones;
+}
+
+void vistaECPHome::expireAlarmStatuses()
+{
+  unsigned long now = millis();
+  if (isExpired(fireStatus, now))
+    getZone(fireStatus->zone)->fire = false;
+  if (isExpired(alarmStatus, now))
+    getZone(alarmStatus->zone)->alarm = false;
+  if (isExpired(panicStatus, now))
+    getZone(panicStatus->zone)->panic = false;
+  if ((now - _lowBatteryTime) > TTL)
+    currentLightState.bat = false;
+}
+
+static const char *systemStateText(sysState state)
+{
+  switch (state)
+  {
+    case striggered:
+      return STATUS_TRIGGERED;
+    case sarmedaway:
+      return STATUS_ARMED;
+    case sarmednight:
+      return STATUS_NIGHT;
+    case sarmedstay:
+      return STATUS_STAY;
+    case sdisarmed:
+      return STATUS_OFF;
+    case sunavailable:
+    default:
+      return STATUS_NOT_READY;
+  }
+}
+
+// Publishes the battery and ac lights, and the overall state of the partition that the message is for.
+// Messages for more than one partition do not have a valid partition state, so these are skipped.
+void vistaECPHome::publishSystemStates(bool statusChanged)
+{
+  if (currentLightState.bat != previousLightState.bat || forceRefreshGlobal)
+    publishStatus(SBAT, currentLightState.bat);
+  if (currentLightState.ac != previousLightState.ac || forceRefreshGlobal)
+    publishStatus(SAC, currentLightState.ac);
+
+  if (_partitionTargets != 1 || !(vistaCmd->statusFlags.systemFlag || statusChanged))
+    return;
+
+  for (uint8_t partition = 1; partition <= _maxPartitions; partition++)
+  {
+    if (!_partitions[partition - 1])
+      continue;
+    partitionStateType &state = partitionStates[partition - 1];
+    if (_currentSystemState != state.previousSystemState || state.refreshStatus || forceRefreshGlobal ||
+        statusChanged)
+      publishSystemStatus(systemStateText(_currentSystemState), partition);
+    state.previousSystemState = _currentSystemState;
+    state.refreshStatus = false;
+  }
+}
+
+// Publishes the status lights of the partition that the message is for.
+// Lights are mostly published on change only, to keep the api traffic down.
+void vistaECPHome::publishLightStates(bool statusChanged)
+{
+  if (_partitionTargets != 1)
+    return;
+
+  for (uint8_t partition = 1; partition <= _maxPartitions; partition++)
+  {
+    if (!_partitions[partition - 1])
+      continue;
+
+    partitionStateType &state = partitionStates[partition - 1];
+    const lightStates &current = currentLightState;
+    const lightStates &previous = previousLightState;
+    previousLightState = state.previousLightState;
+
+    const bool refresh = state.refreshLights || forceRefreshGlobal;
+    auto publishLight = [&](const char *sensor, bool now, bool before, bool force) {
+      if (now != before || force)
+        publishStatus(sensor, now, partition);
+    };
+
+    publishLight(SFIRE, current.fire, previous.fire, refresh || statusChanged);
+    publishLight(SALARM, current.alarm, previous.alarm, refresh || statusChanged);
+    publishLight(STROUBLE, current.trouble, previous.trouble, refresh || statusChanged);
+    publishLight(SCHIME, current.chime, previous.chime, refresh || statusChanged);
+
+    // Other messages, such as open zones, do not have the armed status
+    if (vistaCmd->statusFlags.systemFlag || statusChanged)
+    {
+      publishLight(SARMEDAWAY, current.away, previous.away, refresh);
+      publishLight(SARMEDSTAY, current.stay, previous.stay, refresh);
+      publishLight(SARMEDNIGHT, current.night, previous.night, refresh);
+      publishLight(SINSTANT, current.instant, previous.instant, refresh);
+      publishLight(SARMED, current.armed, previous.armed, refresh);
+    }
+
+    publishLight(SBYPASS, current.bypass, previous.bypass, refresh || statusChanged);
+    publishLight(SREADY, current.ready, previous.ready, refresh || statusChanged);
+
+    state.previousLightState = currentLightState;
+    state.refreshLights = false;
+  }
+}
+
+// ===================================================================================================
+// 8. Zone refresh and extended zone status
+// ===================================================================================================
+
+// Clears zone states that no longer apply, and publishes the extended status: a list of all zones that
+// are not normal, e.g. "OP:5,BY:7".
+//   OP = open, AL = alarm, BY = bypassed, CK = check (trouble), LB = low battery
+void vistaECPHome::refreshZones()
+{
+  // Used for zones in a partition above maxpartitions, which we have no lights for
+  static const lightStates noLights = {};
+
+  std::string zoneStatusMsg = "";
+  auto addStatus = [&zoneStatusMsg](const char *code, uint16_t zone) {
+    if (zoneStatusMsg != "")
+      zoneStatusMsg.append(",");
+    zoneStatusMsg.append(code).append(":").append(std::to_string(zone));
+  };
+
+  for (auto &x : extZones)
+  {
+    if (!x.active || !x.partition || !x.zone)
+      continue;
+
+    const lightStates &lights =
+        x.partition <= _maxPartitions ? partitionStates[x.partition - 1].previousLightState : noLights;
+    auto timedOut = [&]() { return (millis() - x.time) > TTL; };
+
+    // A partition is only ready when all its zones are closed. External zones send their own close.
+    if (!x.bypass && x.open && lights.ready && !x.external)
+    {
+      x.open = false;
+      x.check = false;
+      x.alarm = false;
+      zoneStatusUpdate(&x);
+    }
+
+    // No zone can be bypassed or in alarm if the partition's light is off
+    if (x.bypass && !lights.bypass)
+      x.bypass = false;
+    if (x.alarm && !lights.alarm)
+      x.alarm = false;
+
+    // Clear what the panel stopped reporting
+    if (!x.bypass && x.lowbat && timedOut())
+      x.lowbat = false;
+    if (!x.bypass && x.open && timedOut() && !x.external)
+    {
+      x.open = false;
+      zoneStatusUpdate(&x);
+    }
+    if (!x.bypass && x.check && timedOut())
+    {
+      x.check = false;
+      zoneStatusUpdate(&x);
+    }
+
+    if (forceRefreshZones || forceRefreshGlobal)
+      zoneStatusUpdate(&x);
+
+    if (x.open)
+      addStatus("OP", x.zone);
+    if (x.alarm)
+      addStatus("AL", x.zone);
+    if (x.bypass)
+      addStatus("BY", x.zone);
+    if (x.check)
+      addStatus("CK", x.zone);
+    if (x.lowbat || x.rflowbat)
+      addStatus("LB", x.zone);
+  }
+
+  if (zoneStatusMsg != _previousZoneStatusMsg || forceRefreshZones || forceRefreshGlobal)
+    publishZoneExtendedStatus(zoneStatusMsg);
+  _previousZoneStatusMsg = zoneStatusMsg;
+}
+
+// ===================================================================================================
+// 9. Long range radio (LRR) messages
+// ===================================================================================================
+
+// Publishes the last event report, e.g. "CID_1131: Perimeter on zone Front door , Partition 1"
+void vistaECPHome::publishLrrStatus()
+{
+  const auto &lrr = vistaCmd->statusFlags.lrr;
+  if (!lrr.code)
+    return;
+
+  // What the qualifier means depends on the type of event
+  std::string qual;
+  if (lrr.code < 400)
+    qual = (lrr.qual == 3) ? " is Cleared" : " ";
+  else if (lrr.code == 570)
+    qual = (lrr.qual == 1) ? " is Active" : " is Cleared";
+  else
+    qual = (lrr.qual == 1) ? " is Restored" : " ";
+
+  // The first letter of the description tells if the event's data is a Zone or a User
+  std::string description = FC(statusText(lrr.code));
+  const bool isZone = description[0] == 'Z';
+  std::string source = isZone ? getZoneName(lrr.data) : std::to_string(lrr.data);
+
+  char msg[100];
+  snprintf(msg, 100, "CID_%d%03d: %s %s %s%s, Partition %d", lrr.qual, lrr.code, &description[1],
+           isZone ? "on zone" : "by user", source.c_str(), qual.c_str(), lrr.partition);
+  publishLrrMsg(msg);
+}
+
+// ===================================================================================================
+// 10. Logging and conversion helpers
+// ===================================================================================================
+
+// Logs a message, depending on the debug level.
+// CMD = panel message, EXT = device message, RAW = device message as received, ACK = acknowledgment,
+// CHK = message that the driver did not accept.
+void vistaECPHome::logPanelMessage()
+{
+  if (_debug == 0)
+    return;
+
+  char *cbuf = vistaCmd->cbuf;
+  if (vistaCmd->newExtCmd)
+  {
+    // F6 messages contain the keys that were pressed, so only show those at the highest level
+    if (_debug < 4 && cbuf[0] == MSG_KEYS)
+      printF6Packet("EXT", cbuf);
+    else
+    {
+      printPacket("EXT", cbuf, vistaCmd->size);
+      if (_debug > 2)
+        printPacket("RAW", vistaCmd->extbuf, vistaCmd->rawsize);
+    }
+  }
+  else if (vistaCmd->newCmd)
+    printPacket("CMD", cbuf, vistaCmd->size);
+  else if (cbuf[0] == 0x78 && vistaCmd->size == 2)
+    printPacket("ACK", &cbuf[1], 1);
+  else
+    printPacket("CHK", cbuf, vistaCmd->size);
+}
+
+static void appendHex(std::string &out, char byte)
+{
+  char hex[4];
+  sprintf(hex, "%02X ", byte);
+  out.append(hex);
+}
+
+void vistaECPHome::printPacket(const char *label, char cbuf[], int len)
+{
+  std::string s;
+  for (int c = 0; c < len; c++)
+    appendHex(s, cbuf[c]);
+  logPacket(label, s, strcmp(label, "CHK") == 0 || (len > 12 && cbuf[12] == 0x77));
+}
+
+// Same as printPacket, but hides the keys. Shows only the 4 header bytes and the checksum.
+void vistaECPHome::printF6Packet(const char *label, char cbuf[])
+{
+  uint8_t len = cbuf[3];
+  std::string s;
+  for (int c = 0; c < 4; c++)
+    appendHex(s, cbuf[c]);
+  for (int c = 4; c < len + 3; c++)
+    s.append("XX ");
+  appendHex(s, cbuf[len + 3]);
+  logPacket(label, s, strcmp(label, "CHK") == 0 || (len > 12 && cbuf[12] == 0x77));
+}
+
+void vistaECPHome::logPacket(const char *label, const std::string &hex, bool isError)
+{
+#if defined(ARDUINO_MQTT)
+  Serial.printf("%s: %s\n", label, hex.c_str());
+#else
+  char timestamp[25];
+  ESPTime rtc = now();
+  sprintf(timestamp, "[%02d-%02d-%02d %02d:%02d]", rtc.year, rtc.month, rtc.day_of_month, rtc.hour, rtc.minute);
+  if (isError)
+    ESP_LOGE(label, "%s %s", timestamp, hex.c_str());
+  else
+    ESP_LOGI(label, "%s %s", timestamp, hex.c_str());
 #endif
+}
+
+// True if the whole string is a number
+bool vistaECPHome::isInt(std::string s, int base)
+{
+  if (s.empty() || std::isspace(s[0]))
+    return false;
+  char *p;
+  strtol(s.c_str(), &p, base);
+  return (*p == 0);
+}
+
+// Returns 0 if the string does not start with a number
+long int vistaECPHome::toInt(std::string s, int base)
+{
+  if (s.empty() || std::isspace(s[0]))
+    return 0;
+  return strtol(s.c_str(), nullptr, base);
+}
+
+// ===================================================================================================
+// 11. Contact ID event descriptions
+// ===================================================================================================
+
+// Description of a Contact ID event code. The first letter tells what the event's data is:
+// Z = zone number, U = user number. It is not part of the text.
+const __FlashStringHelper *vistaECPHome::statusText(int statusCode)
+{
+  switch (statusCode)
+  {
+    // 100: Alarms
+    case 100:
+      return F("ZMedical");
+    case 101:
+      return F("ZPersonal Emergency");
+    case 102:
+      return F("ZFail to report in");
+    case 110:
+      return F("ZFire");
+    case 111:
+      return F("ZSmoke");
+    case 112:
+      return F("ZCombustion");
+    case 113:
+      return F("ZWater Flow");
+    case 114:
+      return F("ZHeat");
+    case 115:
+      return F("ZPull Station");
+    case 116:
+      return F("ZDuct");
+    case 117:
+      return F("ZFlame");
+    case 118:
+      return F("ZNear Alarm");
+    case 120:
+      return F("ZPanic");
+    case 121:
+      return F("UDuress");
+    case 122:
+      return F("ZSilent");
+    case 123:
+      return F("ZAudible");
+    case 124:
+      return F("ZDuress – Access granted");
+    case 125:
+      return F("ZDuress – Egress granted");
+    case 126:
+      return F("UHoldup suspicion print");
+    case 127:
+      return F("URemote Silent Panic");
+    case 129:
+      return F("ZPanic Verifier");
+    case 130:
+      return F("ZBurglary");
+    case 131:
+      return F("ZPerimeter");
+    case 132:
+      return F("ZInterior");
+    case 133:
+      return F("Z24 Hour (Safe)");
+    case 134:
+      return F("ZEntry/Exit");
+    case 135:
+      return F("ZDay/Night");
+    case 136:
+      return F("ZOutdoor");
+    case 137:
+      return F("ZTamper");
+    case 138:
+      return F("ZNear alarm");
+    case 139:
+      return F("ZIntrusion Verifier");
+    case 140:
+      return F("ZGeneral Alarm");
+    case 141:
+      return F("ZPolling loop open");
+    case 142:
+      return F("ZPolling loop short");
+    case 143:
+      return F("ZExpansion module failure");
+    case 144:
+      return F("ZSensor tamper");
+    case 145:
+      return F("ZExpansion module tamper");
+    case 146:
+      return F("ZSilent Burglary");
+    case 147:
+      return F("ZSensor Supervision Failure");
+    case 150:
+      return F("Z24 Hour NonBurglary");
+    case 151:
+      return F("ZGas detected");
+    case 152:
+      return F("ZRefrigeration");
+    case 153:
+      return F("ZLoss of heat");
+    case 154:
+      return F("ZWater Leakage");
+    case 155:
+      return F("ZFoil Break");
+    case 156:
+      return F("ZDay Trouble");
+    case 157:
+      return F("ZLow bottled gas level");
+    case 158:
+      return F("ZHigh temp");
+    case 159:
+      return F("ZLow temp");
+    case 160:
+      return F("ZAwareness Zone Response");
+    case 161:
+      return F("ZLoss of air flow");
+    case 162:
+      return F("ZCarbon Monoxide detected");
+    case 163:
+      return F("ZTank level");
+    case 168:
+      return F("ZHigh Humidity");
+    case 169:
+      return F("ZLow Humidity");
+
+    // 200: Supervisory
+    case 200:
+      return F("ZFire Supervisory");
+    case 201:
+      return F("ZLow water pressure");
+    case 202:
+      return F("ZLow CO2");
+    case 203:
+      return F("ZGate valve sensor");
+    case 204:
+      return F("ZLow water level");
+    case 205:
+      return F("ZPump activated");
+    case 206:
+      return F("ZPump failure");
+
+    // 300: Troubles
+    case 300:
+      return F("ZSystem Trouble");
+    case 301:
+      return F("ZAC Loss");
+    case 302:
+      return F("ZLow system battery");
+    case 303:
+      return F("ZRAM Checksum bad");
+    case 304:
+      return F("ZROM checksum bad");
+    case 305:
+      return F("ZSystem reset");
+    case 306:
+      return F("ZPanel programming changed");
+    case 307:
+      return F("ZSelftest failure");
+    case 308:
+      return F("ZSystem shutdown");
+    case 309:
+      return F("ZBattery test failure");
+    case 310:
+      return F("ZGround fault");
+    case 311:
+      return F("ZBattery Missing/Dead");
+    case 312:
+      return F("ZPower Supply Overcurrent");
+    case 313:
+      return F("UEngineer Reset");
+    case 314:
+      return F("ZPrimary Power Supply Failure");
+    case 315:
+      return F("ZSystem Trouble");
+    case 316:
+      return F("ZSystem Tamper");
+    case 317:
+      return F("ZControl Panel System Tamper");
+    case 320:
+      return F("ZSounder/Relay");
+    case 321:
+      return F("ZBell 1");
+    case 322:
+      return F("ZBell 2");
+    case 323:
+      return F("ZAlarm relay");
+    case 324:
+      return F("ZTrouble relay");
+    case 325:
+      return F("ZReversing relay");
+    case 326:
+      return F("ZNotification Appliance Ckt. # 3");
+    case 327:
+      return F("ZNotification Appliance Ckt. #4");
+    case 330:
+      return F("ZSystem Peripheral trouble");
+    case 331:
+      return F("ZPolling loop open");
+    case 332:
+      return F("ZPolling loop short");
+    case 333:
+      return F("ZExpansion module failure");
+    case 334:
+      return F("ZRepeater failure");
+    case 335:
+      return F("ZLocal printer out of paper");
+    case 336:
+      return F("ZLocal printer failure");
+    case 337:
+      return F("ZExp. Module DC Loss");
+    case 338:
+      return F("ZExp. Module Low Batt.");
+    case 339:
+      return F("ZExp. Module Reset");
+    case 341:
+      return F("ZExp. Module Tamper");
+    case 342:
+      return F("ZExp. Module AC Loss");
+    case 343:
+      return F("ZExp. Module selftest fail");
+    case 344:
+      return F("ZRF Receiver Jam Detect");
+    case 345:
+      return F("ZAES Encryption disabled/ enabled");
+    case 350:
+      return F("ZCommunication  trouble");
+    case 351:
+      return F("ZTelco 1 fault");
+    case 352:
+      return F("ZTelco 2 fault");
+    case 353:
+      return F("ZLong Range Radio xmitter fault");
+    case 354:
+      return F("ZFailure to communicate event");
+    case 355:
+      return F("ZLoss of Radio supervision");
+    case 356:
+      return F("ZLoss of central polling");
+    case 357:
+      return F("ZLong Range Radio VSWR problem");
+    case 358:
+      return F("ZPeriodic Comm Test Fail /Restore");
+    case 359:
+      return F("Z");
+    case 360:
+      return F("ZNew Registration");
+    case 361:
+      return F("ZAuthorized  Substitution Registration");
+    case 362:
+      return F("ZUnauthorized  Substitution Registration");
+    case 365:
+      return F("ZModule Firmware Update Start/Finish");
+    case 366:
+      return F("ZModule Firmware Update Failed");
+    case 370:
+      return F("ZProtection loop");
+    case 371:
+      return F("ZProtection loop open");
+    case 372:
+      return F("ZProtection loop short");
+    case 373:
+      return F("ZFire trouble");
+    case 374:
+      return F("ZExit error alarm (zone)");
+    case 375:
+      return F("ZPanic zone trouble");
+    case 376:
+      return F("ZHoldup zone trouble");
+    case 377:
+      return F("ZSwinger Trouble");
+    case 378:
+      return F("ZCrosszone Trouble");
+    case 380:
+      return F("ZSensor trouble");
+    case 381:
+      return F("ZLoss of supervision  RF");
+    case 382:
+      return F("ZLoss of supervision  RPM");
+    case 383:
+      return F("ZSensor tamper");
+    case 384:
+      return F("ZRF low battery");
+    case 385:
+      return F("ZSmoke detector Hi sensitivity");
+    case 386:
+      return F("ZSmoke detector Low sensitivity");
+    case 387:
+      return F("ZIntrusion detector Hi sensitivity");
+    case 388:
+      return F("ZIntrusion detector Low sensitivity");
+    case 389:
+      return F("ZSensor selftest failure");
+    case 391:
+      return F("ZSensor Watch trouble");
+    case 392:
+      return F("ZDrift Compensation Error");
+    case 393:
+      return F("ZMaintenance Alert");
+    case 394:
+      return F("ZCO Detector needs replacement");
+
+    // 400: Open/close, remote access and access control
+    case 400:
+      return F("UOpen/Close");
+    case 401:
+      return F("UArmed AWAY");
+    case 402:
+      return F("UGroup O/C");
+    case 403:
+      return F("UAutomatic O/C");
+    case 404:
+      return F("ULate to O/C (Note: use 453 or 454 instead )");
+    case 405:
+      return F("UDeferred O/C (Obsolete do not use )");
+    case 406:
+      return F("UCancel");
+    case 407:
+      return F("URemote arm/disarm");
+    case 408:
+      return F("UQuick arm");
+    case 409:
+      return F("UKeyswitch O/C");
+    case 411:
+      return F("UCallback request made");
+    case 412:
+      return F("USuccessful  download/access");
+    case 413:
+      return F("UUnsuccessful access");
+    case 414:
+      return F("USystem shutdown command received");
+    case 415:
+      return F("UDialer shutdown command received");
+    case 416:
+      return F("ZSuccessful Upload");
+    case 418:
+      return F("URemote Cancel");
+    case 419:
+      return F("URemote Verify");
+    case 421:
+      return F("UAccess denied");
+    case 422:
+      return F("UAccess report by user");
+    case 423:
+      return F("ZForced Access");
+    case 424:
+      return F("UEgress Denied");
+    case 425:
+      return F("UEgress Granted");
+    case 426:
+      return F("ZAccess Door propped open");
+    case 427:
+      return F("ZAccess point Door Status Monitor trouble");
+    case 428:
+      return F("ZAccess point Request To Exit trouble");
+    case 429:
+      return F("UAccess program mode entry");
+    case 430:
+      return F("UAccess program mode exit");
+    case 431:
+      return F("UAccess threat level change");
+    case 432:
+      return F("ZAccess relay/trigger fail");
+    case 433:
+      return F("ZAccess RTE shunt");
+    case 434:
+      return F("ZAccess DSM shunt");
+    case 435:
+      return F("USecond Person Access");
+    case 436:
+      return F("UIrregular Access");
+    case 441:
+      return F("UArmed STAY");
+    case 442:
+      return F("UKeyswitch Armed STAY");
+    case 443:
+      return F("UArmed with System Trouble Override");
+    case 450:
+      return F("UException O/C");
+    case 451:
+      return F("UEarly O/C");
+    case 452:
+      return F("ULate O/C");
+    case 453:
+      return F("UFailed to Open");
+    case 454:
+      return F("UFailed to Close");
+    case 455:
+      return F("UAutoarm Failed");
+    case 456:
+      return F("UPartial Arm");
+    case 457:
+      return F("UExit Error (user)");
+    case 458:
+      return F("UUser on Premises");
+    case 459:
+      return F("URecent Close");
+    case 461:
+      return F("ZWrong Code Entry");
+    case 462:
+      return F("ULegal Code Entry");
+    case 463:
+      return F("URearm after Alarm");
+    case 464:
+      return F("UAutoarm Time Extended");
+    case 465:
+      return F("ZPanic Alarm Reset");
+    case 466:
+      return F("UService On/Off Premises");
+
+    // 500: Bypasses and disables
+    case 501:
+      return F("ZAccess reader disable");
+    case 520:
+      return F("ZSounder/Relay  Disable");
+    case 521:
+      return F("ZBell 1 disable");
+    case 522:
+      return F("ZBell 2 disable");
+    case 523:
+      return F("ZAlarm relay disable");
+    case 524:
+      return F("ZTrouble relay disable");
+    case 525:
+      return F("ZReversing relay disable");
+    case 526:
+      return F("ZNotification Appliance Ckt. # 3 disable");
+    case 527:
+      return F("ZNotification Appliance Ckt. # 4 disable");
+    case 531:
+      return F("ZModule Added");
+    case 532:
+      return F("ZModule Removed");
+    case 551:
+      return F("ZDialer disabled");
+    case 552:
+      return F("ZRadio transmitter disabled");
+    case 553:
+      return F("ZRemote  Upload/Download disabled");
+    case 570:
+      return F("ZZone/Sensor bypass");
+    case 571:
+      return F("ZFire bypass");
+    case 572:
+      return F("Z24 Hour zone bypass");
+    case 573:
+      return F("ZBurg. Bypass");
+    case 574:
+      return F("UGroup bypass");
+    case 575:
+      return F("ZSwinger bypass");
+    case 576:
+      return F("ZAccess zone shunt");
+    case 577:
+      return F("ZAccess point bypass");
+    case 578:
+      return F("ZVault Bypass");
+    case 579:
+      return F("ZVent Zone Bypass");
+
+    // 600: Tests and miscellaneous
+    case 601:
+      return F("ZManual trigger test report");
+    case 602:
+      return F("ZPeriodic test report");
+    case 603:
+      return F("ZPeriodic RF transmission");
+    case 604:
+      return F("UFire test");
+    case 605:
+      return F("ZStatus report to follow");
+    case 606:
+      return F("ZListenin to follow");
+    case 607:
+      return F("UWalk test mode");
+    case 608:
+      return F("ZPeriodic test  System Trouble Present");
+    case 609:
+      return F("ZVideo Xmitter active");
+    case 611:
+      return F("ZPoint tested OK");
+    case 612:
+      return F("ZPoint not tested");
+    case 613:
+      return F("ZIntrusion Zone Walk Tested");
+    case 614:
+      return F("ZFire Zone Walk Tested");
+    case 615:
+      return F("ZPanic Zone Walk Tested");
+    case 616:
+      return F("ZService Request");
+    case 621:
+      return F("ZEvent Log reset");
+    case 622:
+      return F("ZEvent Log 50% full");
+    case 623:
+      return F("ZEvent Log 90% full");
+    case 624:
+      return F("ZEvent Log overflow");
+    case 625:
+      return F("UTime/Date reset");
+    case 626:
+      return F("ZTime/Date inaccurate");
+    case 627:
+      return F("ZProgram mode entry");
+    case 628:
+      return F("ZProgram mode exit");
+    case 629:
+      return F("Z32 Hour Event log marker");
+    case 630:
+      return F("ZSchedule change");
+    case 631:
+      return F("ZException schedule change");
+    case 632:
+      return F("ZAccess schedule change");
+    case 641:
+      return F("ZSenior Watch Trouble");
+    case 642:
+      return F("ULatchkey Supervision");
+    case 643:
+      return F("ZRestricted Door Opened");
+    case 645:
+      return F("ZHelp Arrived");
+    case 646:
+      return F("ZAddition Help Needed");
+    case 647:
+      return F("ZAddition Help Cancel");
+    case 651:
+      return F("ZReserved for Ademco Use");
+    case 652:
+      return F("UReserved for Ademco Use");
+    case 653:
+      return F("UReserved for Ademco Use");
+    case 654:
+      return F("ZSystem Inactivity");
+    case 655:
+      return F("UUser Code X modified by Installer");
+
+    // 700: Other
+    case 703:
+      return F("ZAuxiliary #3");
+    case 704:
+      return F("ZInstaller Test");
+    case 750 ... 789:
+      return F("ZUser Assigned");
+    case 796:
+      return F("ZUnable to output signal (Derived Channel)");
+    case 798:
+      return F("ZSTU Controller down (Derived Channel)");
+
+    // 900: Downloads, tests and system events
+    case 900:
+      return F("ZDownload Abort");
+    case 901:
+      return F("ZDownload Start/End");
+    case 902:
+      return F("ZDownload Interrupted");
+    case 903:
+      return F("ZDevice Flash Update Started/ Completed");
+    case 904:
+      return F("ZDevice Flash Update Failed");
+    case 910:
+      return F("ZAutoclose with Bypass");
+    case 911:
+      return F("ZBypass Closing");
+    case 912:
+      return F("ZFire Alarm Silence");
+    case 913:
+      return F("USupervisory Point test Start/End");
+    case 914:
+      return F("UHoldup test Start/End");
+    case 915:
+      return F("UBurg. Test Print Start/End");
+    case 916:
+      return F("USupervisory Test Print Start/End");
+    case 917:
+      return F("ZBurg. Diagnostics Start/End");
+    case 918:
+      return F("ZFire Diagnostics Start/End");
+    case 919:
+      return F("ZUntyped diagnostics");
+    case 920:
+      return F("UTrouble Closing (closed with burg. during exit)");
+    case 921:
+      return F("UAccess Denied Code Unknown");
+    case 922:
+      return F("ZSupervisory Point Alarm");
+    case 923:
+      return F("ZSupervisory Point Bypass");
+    case 924:
+      return F("ZSupervisory Point Trouble");
+    case 925:
+      return F("ZHoldup Point Bypass");
+    case 926:
+      return F("ZAC Failure for 4 hours");
+    case 927:
+      return F("ZOutput Trouble");
+    case 928:
+      return F("UUser code for event");
+    case 929:
+      return F("ULogoff");
+    case 954:
+      return F("ZCS Connection Failure");
+    case 961:
+      return F("ZRcvr Database Connection Fail/Restore");
+    case 962:
+      return F("ZLicense Expiration Notify");
+    case 999:
+      return F("Z1 and 1/3 Day No Read Log");
+
+    default:
+      return F("ZUnknown");
+  }
+}
 
 #if !defined(ARDUINO_MQTT)
-    }
-  } // namespaces
+}  // namespace alarm_panel
+}  // namespace esphome
 #endif
