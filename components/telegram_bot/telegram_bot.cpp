@@ -95,6 +95,7 @@ namespace esphome
       omsg.msg = builder.serialize();
       //printf("out=%s\n",omsg.msg.c_str());
       omsg.type = out.type;
+      omsg.tag = out.tag;
       messages_.push(omsg);
 
     }
@@ -143,7 +144,6 @@ namespace esphome
 
         JsonDocument doc=json::parse_json((const uint8_t*) payload,strlen(payload));
         JsonObject root = doc.as<JsonObject>();
-        // ESP_LOGE("test","sending=%d,payload=%s\n",sending_,payload);
         if (root["result"][0]["callback_query"]["id"])
         {
           int update_id = root["result"][0]["update_id"];
@@ -235,58 +235,13 @@ namespace esphome
             x->args = "";
             if (!isAllowed(x->chat_id))
             {
-              ESP_LOGE("Chat id %s not allowed to send to bot", x->chat_id.c_str());
+              ESP_LOGE(TAG, "Chat id %s not allowed to send to bot", x->chat_id.c_str());
               return true;
             }
             parseArgs(*x);
             on_message_.call(*x);
             delete x;
           }
-        }
-        else if (root["result"]["message_id"])
-        {
-          bool ok = root["ok"];
-          // if (root["result"]["from"]["is_bot"]) {
-          //   std::string botname=root["result"]["from"]["username"];
-          //   set_bot_name(botname);
-          //   ESP_LOGD(TAG,"Set bot name to %s",botname.c_str());
-          // }
-          if (ok)
-          {
-            // pop last sent message from queue as it was successful
-            messages_.pop();
-          }
-          else 
-          {
-            retryDelay_ = millis();
-              ESP_LOGE(TAG, "Error response from server on last send: %s", payload);
-          }
-        } 
-        else if (root["result"]["is_bot"]) 
-        {
-          if (root["result"]["username"]) {
-            std::string botname=root["result"]["username"];
-            set_bot_name(botname);
-            ESP_LOGD(TAG,"Set bot name to %s",botname.c_str());
-            messages_.pop();
-            botRequest_=false;
-          }
-
-        } 
-        else if (sending_)
-        {
-          bool ok = root["ok"];
-          if (!ok)
-          {
-            ESP_LOGE(TAG, "Error response from server: %s", payload);
-            outMessage om=messages_.front();
-            if (om.type==mtGetMe) {
-              botRequest_=false;
-              ESP_LOGD(TAG,"removed pending bot name request");
-            } else
-              ESP_LOGD(TAG,"Removed errored message %s",om.msg.c_str());
-          }
-          messages_.pop();
         }
         else if (root["result"][0]["update_id"])
         {
@@ -298,218 +253,330 @@ namespace esphome
           bool ok = root["ok"];
           if (!ok)
           {
-            retryDelay_ = millis();
+            delay(poll_, RETRY_DELAY);
             ESP_LOGE(TAG, "Error response from server: %s", payload);
           }
         }
         return true;
     }
 
+    // Response to the message at the front of the queue. Returns false if it has to be sent again.
+    bool WebNotify::processResponse(const char *payload)
+    {
+      JsonDocument doc = json::parse_json((const uint8_t *)payload, strlen(payload));
+      JsonObject root = doc.as<JsonObject>();
+      if (!root["ok"].is<bool>())
+      {
+        ESP_LOGE(TAG, "Unexpected response from server: %s", payload);
+        return false;
+      }
+      if (messages_.empty())
+        return true;
+
+      const outMessage &msg = messages_.front();
+      bool ok = root["ok"];
+      if (msg.type == mtGetMe)
+      {
+        botRequest_ = false;
+        if (ok && root["result"]["username"])
+        {
+          set_bot_name(root["result"]["username"].as<std::string>());
+          ESP_LOGD(TAG, "Set bot name to %s", botName_.c_str());
+        }
+      }
+      if (!ok)
+      {
+        ESP_LOGE(TAG, "Error response from server: %s", payload);
+        ESP_LOGD(TAG, "Removed errored message %s", msg.msg.c_str());
+      }
+      if (msg.type == mtSendMessage && msg.tag != "")
+      {
+        // Do not let later edits change an older message if this one was not sent
+        if (ok)
+          tags_[msg.tag] = root["result"]["message_id"].as<int>();
+        else
+          tags_.erase(msg.tag);
+      }
+      else if (msg.type == mtDeleteMessage && ok)
+        tags_.erase(msg.tag);
+      messages_.pop();
+      return true;
+    }
+
 
 
     void WebNotify::ev_handler(struct mg_connection *c, int ev, void *ev_data)
     {
-
-       if (ev == MG_EV_OPEN)
+      if (ev == MG_EV_OPEN)
       {
         c->send.c = c;
         c->recv.c = c;
-        connected_ = true;
-        // Connection created. Store connect expiration time in c->data
-        //*(uint64_t *)&c->data[2] = mg_millis() + timeout_ms;
+        if (opening_ != nullptr)
+          opening_->c = c;
+        return;
       }
-      else if (ev == MG_EV_POLL)
-      {
 
-        if (c->data[0] == 'T')
-        {
+      if (c != poll_.c && c != send_.c)
+        return;
+      Connection &x = c == poll_.c ? poll_ : send_;
 
-          if (!sending_ && !c->is_draining && !c->is_closing)
-          {
-            if (millis() > currentPollTime_)
-            {
-              ESP_LOGE(TAG, "Long poll timeout. Retrying...");
-              c->is_closing=1;
-            }
-            else if ((!enableBot_ || messages_.size()))
-            {
-              c->is_draining = 1; // close long poll so we can send
-            }
-          }
-        }
-      }
-      else if (ev == MG_EV_CLOSE)
-      {
-        sending_ = false;
-        connected_ = false;
-        // MG_INFO(("Got ev close,enablebot %d, ma %d, sending_=%d",enableBot_, messages_.size(),sending_));
-      }
-      else if (ev == MG_EV_CONNECT)
+      if (ev == MG_EV_CONNECT)
       {
         c->send.c = c;
         c->recv.c = c;
-        if (c->data[0] == 'T')
+        if (!mg_url_is_ssl(apiHost_.c_str()))
         {
-          c->is_closing = 1; // close long poll if opened so we can send
-          // ESP_LOGD("test","Pending message closing poll connection from connect");
+          x.ready = true;
+          x.since = millis();
+          connectError_ = false;
+          connectErrorMessage_ = "Connected";
           return;
         }
 
-        // MG_INFO(("got ev connect"));
-        // Connected to server. Extract host name from URL
-        struct mg_str host = mg_url_host(apiHost_.c_str());
-   //     unsigned long ms=millis();
-        if (mg_url_is_ssl(apiHost_.c_str()))
+        #if defined(USE_ESP32)
+        ESP_LOGD(TAG, "TLS init - Before: freeheap: %5lu,minheap: %5lu,maxfree:%5d", esp_get_free_heap_size(), esp_get_minimum_free_heap_size(), heap_caps_get_largest_free_block(8));
+        #endif
+        struct mg_tls_opts opts = {.name = mg_url_host(apiHost_.c_str())};
+        #if defined(USE_ESP32)
+        // Verify the server certificate and host name against the ESP-IDF root CA bundle
+        if (verifySsl_)
+          opts.ca = mg_str(MG_TLS_CA_ESP_BUNDLE);
+        #endif
+        mg_tls_init(c, &opts);
+        if (c->tls == NULL)
         {
-          #if defined(USE_ESP32)
-          ESP_LOGD(TAG, "TLS init - Before: freeheap: %5lu,minheap: %5lu,maxfree:%5d", esp_get_free_heap_size(), esp_get_minimum_free_heap_size(), heap_caps_get_largest_free_block(8));
-         #endif
-          struct mg_tls_opts opts = {.name = host};
-          mg_tls_init(c, &opts);
-          if (c->tls == NULL)
-          {
-            mg_error(c, "TLS init error");
-            return;
-          }
+          mg_error(c, "TLS init error");
+          return;
         }
-      //   mg_mgr_poll(&mgr_, 0);
-      // ESP_LOGD(TAG,"TLS init time: %d ms",millis()-ms);
-        c->data[0] = 'T';
-        connected_ = true;
-        connectError_ = false;
-        connectErrorMessage_= "Connected";
-
-       currentPollTime_ = millis() + (pollTimeout_ * 1000); // set  long poll timeout
         #if defined(USE_ESP32)
         ESP_LOGD(TAG, "TLS init - After: freeheap: %5lu,minheap: %5lu,maxfree:%5d", esp_get_free_heap_size(), esp_get_minimum_free_heap_size(), heap_caps_get_largest_free_block(8));
         #endif
-        if (messages_.size())
-        {
-          sending_ = true; // we are connecting so flag connection as open
-
-          outMessage outmsg = messages_.front();
-
-          if (outmsg.type == mtSwitch)
-          {
-            messages_.pop();
-              #if defined(USE_ESP32)
-            if (outmsg.state)
-              static_cast<switch_::Switch *>(outmsg.f)->turn_on();
-            else
-              static_cast<switch_::Switch *>(outmsg.f)->turn_off();
-              #endif
-          }
-          else
-          {
-            mg_printf(c, "POST /bot%s", botId_.c_str());
-            if (outmsg.type == mtEditMessageText)
-              mg_printf(c, "/editMessageText HTTP/1.1\r\n");
-            else if (outmsg.type == mtAnswerCallbackQuery)
-              mg_printf(c, "/answerCallbackQuery HTTP/1.1\r\n");
-            else if (outmsg.type == mtEditMessageReplyMarkup)
-              mg_printf(c, "/editMessageReplyMarkup HTTP/1.1\r\n");
-            else if (outmsg.type == mtDeleteMessage)
-              mg_printf(c, "/deleteMessage HTTP/1.1\r\n");
-            else if (outmsg.type == mtGetMe)
-              mg_printf(c, "/getMe HTTP/1.1\r\n");
-            else
-              mg_printf(c, "/sendMessage HTTP/1.1\r\n");
-            mg_printf(c, "Host: %.*s\r\n", host.len, host.buf);
-            mg_printf(c, "Content-Type: application/json\r\n");
-            mg_printf(c, "Content-Length: %d\r\n\r\n%s\r\n", outmsg.msg.length(), outmsg.msg.c_str());
-           //printf("\r\nsent telegram msg %s\r\n",outmsg.msg.c_str());
-          }
-        }
-        else if (enableBot_)
-        {
-          sending_ = false;
-          mg_printf(c, "GET /bot%s", botId_.c_str());
-          mg_printf(c, "/getUpdates?limit=1&timeout=%d&offset=%d HTTP/1.1\r\n", pollTimeout_, lastMsgReceived_);
-          mg_printf(c, "Host: %.*s\r\n", host.len, host.buf);
-          mg_printf(c, "Accept: application/json\r\n");
-          mg_printf(c, "Cache-Control: no-cache\r\n\r\n");
-          // ESP_LOGD("test","sent post data lastmessage=%d",lastMsgReceived_);
-        }
-
-        //mg_mgr_poll(&mgr_, 0);
-      //  ESP_LOGD(TAG,"TLS after fetch time: %d ms",millis()-ms);
       }
-      /*
-      else if (ev == MG_EV_POLL && *i != 0) {
-         ESP_LOGD(TAG,"data 1a= %d",*i);
-         *i=0;
-         struct mg_str host = mg_url_host(apiHost_.c_str());
-         if (messages_.size()) {
-          sending_=true;       //we are connecting so flag connection as open
-
-          outMessage outmsg=messages_.front();
-
-          mg_printf(c,"POST /bot%s",botId_.c_str());
-          if (outmsg.type==mtEditMessageText)
-              mg_printf(c,"/editMessageText HTTP/1.1\r\n");
-          else if(outmsg.type==mtAnswerCallbackQuery)
-              mg_printf(c,"/answerCallbackQuery HTTP/1.1\r\n");
-          else if (outmsg.type==mtEditMessageReplyMarkup)
-              mg_printf(c,"/editMessageReplyMarkup HTTP/1.1\r\n");
-          else if (outmsg.type==mtDeleteMessage)
-              mg_printf(c,"/deleteMessage HTTP/1.1\r\n");
-          else
-              mg_printf(c,"/sendMessage HTTP/1.1\r\n");
-          mg_printf(c,"Host: %.*s\r\n",host.len,host.buf);
-          mg_printf(c,"Content-Type: application/json\r\n");
-          mg_printf(c,"Content-Length: %d\r\n\r\n%s\r\n",outmsg.msg.length(),outmsg.msg.c_str());
-
-          // printf("\r\nsent telegram msg %s\r\n",outmsg.msg.c_str());
-        } else if ( enableBot_) {
-          sending_=false;
-          mg_printf(c,"GET /bot%s",botId_.c_str());
-          mg_printf(c,"/getUpdates?limit=1&timeout=120&offset=%d HTTP/1.1\r\n",lastMsgReceived_);
-          mg_printf(c,"Host: %.*s\r\n",host.len,host.buf);
-          mg_printf(c,"Accept: application/json\r\n");
-          mg_printf(c,"Cache-Control: no-cache\r\n\r\n");
-          // ESP_LOGD("test","sent post data lastmessage=%d",lastMsgReceived_);
-        }
-      } */
+      else if (ev == MG_EV_TLS_HS)
+      {
+        x.ready = true;
+        x.since = millis();
+        connectError_ = false;
+        connectErrorMessage_ = "Connected";
+      }
       else if (ev == MG_EV_HTTP_MSG)
       {
-
-        // Response is received. Print it
+        if (!x.busy)
+          return;
         struct mg_http_message *hm = (struct mg_http_message *)ev_data;
-        // printf("\r\nresponse message from telegram: %.*s\r\n", (int) hm->message.len, hm->message.buf);
-
         std::string payload = std::string(hm->body.buf, hm->body.len);
-        //  printf("\r\nresponse body from telegram: %s\r\n", payload.c_str());
-        if (!payload.length() || !processMessage(payload.c_str()))
-        {
-          retryDelay_ = millis();
-          ESP_LOGE(TAG, "Message parsing failed, skipped.");
-          int update_id_first_digit = 0;
-          int update_id_last_digit = 0;
-          for (int a = 0; a < 3; a++)
-          {
-            //update_id_first_digit = payload.indexOf(':', update_id_first_digit + 1);
-            update_id_first_digit = payload.find(':', update_id_first_digit + 1);
-          }
-          for (int a = 0; a < 2; a++)
-          {
-            update_id_last_digit = payload.find(',', update_id_last_digit + 1);
-          }
-         // lastMsgReceived_ = payload.substring(update_id_first_digit + 1, update_id_last_digit).toInt() + 1;
-           lastMsgReceived_ = std::stoi(payload.substr(update_id_first_digit + 1, update_id_last_digit)) + 1;
-        }
-        sending_ = false;
-        c->is_closing = 1; // Tell mongoose to close this connection
+        bool ping = x.ping;
+        x.busy = false;
+        x.ping = false;
+        x.responses++;
+        x.since = millis();
+        if (&x == &poll_)
+          processMessage(payload.c_str());
+        else if (!ping && !processResponse(payload.c_str()))
+          delay(x, RETRY_DELAY);
+        // The connection stays open for the next request
+      }
+      else if (ev == MG_EV_CLOSE)
+      {
+        // A kept connection can turn out to be dead only when it is used: repeat the request
+        // over a new one at once. A new connection that fails has to wait.
+        if (x.dropped)
+          delay(x, 0);
+        else if (x.failed || x.busy || !x.ready)
+          delay(x, x.responses > 0 ? 0 : RETRY_DELAY);
+        else if (!isWaiting(x))
+          delay(x, RECONNECT_DELAY);
+        ESP_LOGD(TAG, "Connection closed (%s), %u responses", x.name, (unsigned)x.responses);
+        x.c = nullptr;
+        x.ready = x.busy = x.ping = x.failed = x.dropped = false;
+        x.responses = 0;
       }
       else if (ev == MG_EV_ERROR)
       {
-        retryDelay_ = millis();
+        x.failed = true;
         connectError_ = true;
-        connectErrorMessage_= std::string((char *)ev_data);
-        ESP_LOGE(TAG, "MG_EV_ERROR %lu %s. Retrying in %d seconds.", c->id, (char *)ev_data, delayTime_ / 1000);
-
+        connectErrorMessage_ = std::string((char *)ev_data);
+        ESP_LOGE(TAG, "MG_EV_ERROR %lu (%s) %s", c->id, x.name, (char *)ev_data);
       }
     }
-    
+
+    void WebNotify::delay(Connection &x, uint32_t ms)
+    {
+      x.waitStart = millis();
+      x.wait = ms;
+    }
+
+    void WebNotify::setBusy(Connection &x, uint32_t timeout)
+    {
+      x.busy = true;
+      x.since = millis();
+      x.timeout = timeout;
+    }
+
+    bool WebNotify::isIdle(const Connection &x)
+    {
+      return x.c != nullptr && x.ready && !x.busy && !x.c->is_closing && !x.c->is_draining;
+    }
+
+    void WebNotify::handOver(Connection &from, Connection &to)
+    {
+      to.c = from.c;
+      to.ready = true;
+      to.responses = from.responses;
+      to.since = millis();
+      from.c = nullptr;
+      from.ready = false;
+      from.responses = 0;
+    }
+
+    // Without keep_connection: use one connection for both roles, so that sending does not need
+    // more heap than waiting for commands
+    void WebNotify::shareConnection(bool pending)
+    {
+      if (pending && send_.c == nullptr && poll_.c != nullptr)
+      {
+        if (isIdle(poll_))
+          handOver(poll_, send_);
+        else if (poll_.busy && !poll_.c->is_closing)
+        {
+          // getUpdates can not be cancelled in any other way. Nothing is lost: an update
+          // is sent again until it is confirmed by the next request.
+          poll_.dropped = true;
+          poll_.c->is_closing = 1;
+        }
+      }
+      else if (!pending && enableBot_ && poll_.c == nullptr && isIdle(send_))
+        handOver(send_, poll_);
+    }
+
+    // Opens the connection if it is wanted, closes it if it is not or if it hangs
+    void WebNotify::maintain(Connection &x, const Connection &other, bool wanted)
+    {
+      if (x.c != nullptr)
+      {
+        if (x.c->is_closing)
+          return;
+        if ((x.busy || !x.ready) && millis() - x.since > x.timeout)
+        {
+          ESP_LOGE(TAG, "Timeout (%s), closing the connection", x.name);
+          x.failed = true;
+          x.c->is_closing = 1;
+        }
+        else if (!wanted)
+        {
+          x.dropped = true;
+          x.c->is_closing = 1;
+        }
+        return;
+      }
+
+      // One TLS handshake at a time: it blocks the main loop and needs a lot of heap
+      if (!wanted || (other.c != nullptr && !other.ready) || isWaiting(x))
+        return;
+
+      if (botName_ == "" && !botRequest_)
+      {
+        outMessage out;
+        out.type = mtGetMe;
+        messages_.push(out);
+        botRequest_ = true;
+      }
+
+      ESP_LOGD(TAG, "Connecting to telegram (%s)...", x.name);
+      x.since = millis();
+      x.timeout = CONNECT_TIMEOUT;
+      opening_ = &x;
+      struct mg_connection *c = mg_http_connect(&mgr_, apiHost_.c_str(), ev_handler_cb, this);
+      opening_ = nullptr;
+      if (c == NULL)
+      {
+        x.c = nullptr;
+        delay(x, RETRY_DELAY);
+      }
+    }
+
+    void WebNotify::sendUpdatesRequest()
+    {
+      struct mg_str host = mg_url_host(apiHost_.c_str());
+      mg_printf(poll_.c, "GET /bot%s", botId_.c_str());
+      mg_printf(poll_.c, "/getUpdates?limit=1&timeout=%d&offset=%d HTTP/1.1\r\n", (int)POLL_TIMEOUT, lastMsgReceived_);
+      mg_printf(poll_.c, "Host: %.*s\r\n", host.len, host.buf);
+      mg_printf(poll_.c, "Accept: application/json\r\n");
+      mg_printf(poll_.c, "Cache-Control: no-cache\r\n\r\n");
+      setBusy(poll_, (POLL_TIMEOUT + 15) * 1000);
+    }
+
+    void WebNotify::sendPost(struct mg_connection *c, msgtype type, const std::string &body)
+    {
+      struct mg_str host = mg_url_host(apiHost_.c_str());
+      const char *method = "sendMessage";
+      if (type == mtEditMessageText)
+        method = "editMessageText";
+      else if (type == mtAnswerCallbackQuery)
+        method = "answerCallbackQuery";
+      else if (type == mtEditMessageReplyMarkup)
+        method = "editMessageReplyMarkup";
+      else if (type == mtDeleteMessage)
+        method = "deleteMessage";
+      else if (type == mtGetMe)
+        method = "getMe";
+      mg_printf(c, "POST /bot%s", botId_.c_str());
+      mg_printf(c, "/%s HTTP/1.1\r\n", method);
+      mg_printf(c, "Host: %.*s\r\n", host.len, host.buf);
+      mg_printf(c, "Content-Type: application/json\r\n");
+      mg_printf(c, "Content-Length: %d\r\n\r\n", (int)body.length());
+      mg_send(c, body.data(), body.length());
+    }
+
+    void WebNotify::sendNextMessage()
+    {
+      // Messages are sent in order, one at a time: when an edit gets here, the message it
+      // refers to by tag has already been answered and its message_id is known.
+      while (!messages_.empty())
+      {
+        outMessage outmsg = messages_.front();
+        if (outmsg.type != mtSwitch)
+        {
+          if (outmsg.tag == "" || outmsg.type == mtSendMessage || tags_.count(outmsg.tag))
+            break;
+          ESP_LOGW(TAG, "No message with tag '%s', skipped", outmsg.tag.c_str());
+          messages_.pop();
+          continue;
+        }
+        messages_.pop();
+        #if defined(USE_ESP32)
+        if (outmsg.state)
+          static_cast<switch_::Switch *>(outmsg.f)->turn_on();
+        else
+          static_cast<switch_::Switch *>(outmsg.f)->turn_off();
+        #endif
+      }
+
+      if (!messages_.empty())
+      {
+        // Stays in the queue until the server responds
+        const outMessage &msg = messages_.front();
+        std::string body = msg.msg;
+        if (msg.tag != "" && msg.type != mtSendMessage)
+          body = "{\"message_id\":" + std::to_string(tags_[msg.tag]) + "," + body.substr(1);
+        sendPost(send_.c, msg.type, body);
+        setBusy(send_, SEND_TIMEOUT);
+      }
+      else if (!keepConnection_)
+      {
+        if (millis() - send_.since > IDLE_CLOSE)
+        {
+          send_.dropped = true;
+          send_.c->is_closing = 1;
+        }
+      }
+      else if (millis() - send_.since > PING_INTERVAL)
+      {
+        sendPost(send_.c, mtGetMe, "");
+        setBusy(send_, SEND_TIMEOUT);
+        send_.ping = true;
+      }
+    }
 
         #if  defined(USETASK)
 
@@ -592,24 +659,25 @@ namespace esphome
 
     void WebNotify::loop()
     {
-      static bool firstRun = true;
-      if (network::is_connected())
+      // Without the network the connections are dead, do not wait for them to time out
+      bool online = network::is_connected() && botId_.length() > 0;
+      bool pending = messages_.size() && (enableSend_ || enableBot_);
+      bool wantSend = keepConnection_ || send_.c != nullptr || pending;
+      bool wantPoll = enableBot_;
+      if (!keepConnection_)
       {
-        if (!connected_ && ((enableBot_ && botId_.length() > 0) || (messages_.size() && enableSend_)) && ((millis() - retryDelay_) > delayTime_ || firstRun))
-        {
-          ESP_LOGD(TAG, "Connecting to telegram...");
-          mg_http_connect(&mgr_, apiHost_.c_str(),ev_handler_cb, this); // Create client connection
-          if (botName_ == "" && !botRequest_)
-          {
-            outMessage out;
-            out.type = mtGetMe;
-            messages_.push(out);
-            botRequest_ = true;
-          }
-          firstRun = false;
-        }
-
+        // After an error wait for commands until it is time to send again
+        pending = pending && !isWaiting(send_);
+        shareConnection(pending);
+        wantSend = send_.c != nullptr || (pending && poll_.c == nullptr);
+        wantPoll = enableBot_ && (poll_.c != nullptr || (!pending && send_.c == nullptr));
       }
+      maintain(send_, poll_, online && wantSend);
+      maintain(poll_, send_, online && wantPoll);
+      if (canSend(send_))
+        sendNextMessage();
+      if (canSend(poll_))
+        sendUpdatesRequest();
 
       static unsigned long checkTime = millis();
       if (millis() - checkTime > 60000)

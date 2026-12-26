@@ -57,6 +57,7 @@ CONF_ONE_TIME_KEYBOARD="one_time_keyboard"
 CONF_CALLBACK_ID="callback_query_id"
 CONF_SHOW_ALERT="show_alert"
 CONF_MESSAGE_ID="message_id"
+CONF_TAG="tag"
 CONF_TITLE="title"
 CONF_SELECTIVE="selective"
 CONF_FORCE="force"
@@ -64,6 +65,8 @@ CONF_URL="url"
 CONF_CACHE_TIME="cache_time"
 CONF_SKIP_FIRST="skip_first"
 CONF_STACK_SIZE="stack_size"
+CONF_VERIFY_SSL="verify_ssl"
+CONF_KEEP_CONNECTION="keep_connection"
 KEY_ESP32 = "esp32"
 KEY_SDKCONFIG_OPTIONS = "sdkconfig_options"
 SDK_STACK_SIZE="CONFIG_ESP_MAIN_TASK_STACK_SIZE"
@@ -88,8 +91,8 @@ def _consume_telegram_client_sockets(config: ConfigType) -> ConfigType:
     """Register socket needs for telegram component."""
     from esphome.components import socket
 
-    # Telegram needs 1 client connections
-    sockets_needed = 1
+    # Telegram needs 1 client connection, or 2 with keep_connection: getUpdates and sending
+    sockets_needed = 2 if config[CONF_KEEP_CONNECTION] else 1
     socket.consume_sockets(sockets_needed, "telegram_bot")(config)
     return config
 
@@ -106,6 +109,12 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional(CONF_BOT_NAME,default=""):cv.string_strict,
             cv.Optional(CONF_SKIP_FIRST,default=False):cv.boolean,
             cv.Optional(CONF_STACK_SIZE):cv.int_,
+            # ESP32: verify the server certificate. Disabling saves about 22 KB of flash, but lets
+            # anyone controlling the network read the bot token and send fake commands
+            cv.Optional(CONF_VERIFY_SSL,default=True):cv.boolean,
+            # Keep a second connection for sending open: messages go out without a TLS handshake,
+            # at the cost of about 27 KB of heap
+            cv.Optional(CONF_KEEP_CONNECTION,default=False):cv.boolean,
             cv.Optional(CONF_ON_MESSAGE): automation.validate_automation(
                 {
                     cv.GenerateID(CONF_TRIGGER_ID): cv.declare_id(TelegramMessageTrigger),
@@ -139,6 +148,8 @@ TELEGRAM_PUBLISH_ACTION_SCHEMA = cv.Schema(
         cv.Optional(CONF_RESIZE_KEYBOARD): cv.templatable(cv.boolean),
         cv.Optional(CONF_ONE_TIME_KEYBOARD): cv.templatable(cv.boolean),
         cv.Optional(CONF_FORCE): cv.templatable(cv.boolean),
+        # Later edits and deletes can refer to the message by this tag instead of message_id
+        cv.Optional(CONF_TAG): cv.templatable(cv.string),
 
     }
 )
@@ -185,6 +196,9 @@ async def telegram_publish_action_to_code(config, action_id, template_arg, args)
     if CONF_FORCE in config:
         template_ = await cg.templatable(config[CONF_FORCE], args, cg.bool_)
         cg.add(var.set_force(template_))
+    if CONF_TAG in config:
+        template_ = await cg.templatable(config[CONF_TAG], args, cg.std_string)
+        cg.add(var.set_tag(template_))
     return var
 
 
@@ -223,12 +237,16 @@ async def telegram_answer_callback_action_to_code(config, action_id, template_ar
     return var
 
 
-TELEGRAM_DELETE_MESSAGE_ACTION_SCHEMA = cv.Schema(
-    {
-        cv.GenerateID(): cv.use_id(WebNotify),
-        cv.Required(CONF_CHAT_ID): cv.templatable(cv.string),
-        cv.Required(CONF_MESSAGE_ID): cv.templatable(cv.string),
-    }
+TELEGRAM_DELETE_MESSAGE_ACTION_SCHEMA = cv.All(
+    cv.Schema(
+        {
+            cv.GenerateID(): cv.use_id(WebNotify),
+            cv.Required(CONF_CHAT_ID): cv.templatable(cv.string),
+            cv.Optional(CONF_MESSAGE_ID): cv.templatable(cv.string),
+            cv.Optional(CONF_TAG): cv.templatable(cv.string),
+        }
+    ),
+    cv.has_exactly_one_key(CONF_MESSAGE_ID, CONF_TAG),
 )
 
 @automation.register_action(
@@ -239,20 +257,28 @@ async def telegram_delete_message_action_to_code(config, action_id, template_arg
     var = cg.new_Pvariable(action_id, template_arg, paren)
     template_ = await cg.templatable(config[CONF_CHAT_ID], args, cg.std_string)
     cg.add(var.set_chat_id(template_))
-    template_ = await cg.templatable(config[CONF_MESSAGE_ID], args, cg.std_string)
-    cg.add(var.set_message_id(template_))
+    if CONF_MESSAGE_ID in config:
+        template_ = await cg.templatable(config[CONF_MESSAGE_ID], args, cg.std_string)
+        cg.add(var.set_message_id(template_))
+    if CONF_TAG in config:
+        template_ = await cg.templatable(config[CONF_TAG], args, cg.std_string)
+        cg.add(var.set_tag(template_))
     return var
 
 
-TELEGRAM_EDIT_REPLY_MARKUP_ACTION_SCHEMA = cv.Schema(
-    {
-        cv.GenerateID(): cv.use_id(WebNotify),
-        cv.Optional(CONF_CHAT_ID): cv.templatable(cv.string),
-        cv.Required(CONF_MESSAGE_ID): cv.templatable(cv.string),
-        cv.Optional(CONF_INLINE_KEYBOARD): cv.templatable(cv.string),
-        cv.Optional(CONF_DISABLE_WEB_PREVIEW): cv.templatable(cv.boolean),
+TELEGRAM_EDIT_REPLY_MARKUP_ACTION_SCHEMA = cv.All(
+    cv.Schema(
+        {
+            cv.GenerateID(): cv.use_id(WebNotify),
+            cv.Optional(CONF_CHAT_ID): cv.templatable(cv.string),
+            cv.Optional(CONF_MESSAGE_ID): cv.templatable(cv.string),
+            cv.Optional(CONF_TAG): cv.templatable(cv.string),
+            cv.Optional(CONF_INLINE_KEYBOARD): cv.templatable(cv.string),
+            cv.Optional(CONF_DISABLE_WEB_PREVIEW): cv.templatable(cv.boolean),
 
-    }
+        }
+    ),
+    cv.has_exactly_one_key(CONF_MESSAGE_ID, CONF_TAG),
 )
 
 @automation.register_action(
@@ -262,11 +288,15 @@ async def telegram_edit_reply_markup_action_to_code(config, action_id, template_
     paren = await cg.get_variable(config[CONF_ID])
     var = cg.new_Pvariable(action_id, template_arg, paren)
     #args_ = args + [(cg.JsonObject, "root")]
-    if CONF_CHAT_ID:
+    if CONF_CHAT_ID in config:
         template_ = await cg.templatable(config[CONF_CHAT_ID], args, cg.std_string)
-    cg.add(var.set_chat_id(template_))
-    template_ = await cg.templatable(config[CONF_MESSAGE_ID], args, cg.std_string)
-    cg.add(var.set_message_id(template_))
+        cg.add(var.set_chat_id(template_))
+    if CONF_MESSAGE_ID in config:
+        template_ = await cg.templatable(config[CONF_MESSAGE_ID], args, cg.std_string)
+        cg.add(var.set_message_id(template_))
+    if CONF_TAG in config:
+        template_ = await cg.templatable(config[CONF_TAG], args, cg.std_string)
+        cg.add(var.set_tag(template_))
     if CONF_INLINE_KEYBOARD in config:
         template_ = await cg.templatable(config[CONF_INLINE_KEYBOARD], args, cg.std_string)
         cg.add(var.set_inline_keyboard(template_))
@@ -276,18 +306,22 @@ async def telegram_edit_reply_markup_action_to_code(config, action_id, template_
     return var
 
 
-TELEGRAM_EDIT_MESSAGE_ACTION_SCHEMA = cv.Schema(
-    {
-        cv.GenerateID(): cv.use_id(WebNotify),
-        cv.Required(CONF_CHAT_ID): cv.templatable(cv.string),
-        cv.Required(CONF_MESSAGE): cv.templatable(cv.string),
-        cv.Optional(CONF_INLINE_KEYBOARD): cv.templatable(cv.string),
-        cv.Optional(CONF_PARSE_MODE): cv.templatable(cv.string),
-        cv.Optional(CONF_TITLE): cv.templatable(cv.string),
-        cv.Required(CONF_MESSAGE_ID): cv.templatable(cv.string),
-        cv.Optional(CONF_DISABLE_WEB_PREVIEW): cv.templatable(cv.boolean),
+TELEGRAM_EDIT_MESSAGE_ACTION_SCHEMA = cv.All(
+    cv.Schema(
+        {
+            cv.GenerateID(): cv.use_id(WebNotify),
+            cv.Required(CONF_CHAT_ID): cv.templatable(cv.string),
+            cv.Required(CONF_MESSAGE): cv.templatable(cv.string),
+            cv.Optional(CONF_INLINE_KEYBOARD): cv.templatable(cv.string),
+            cv.Optional(CONF_PARSE_MODE): cv.templatable(cv.string),
+            cv.Optional(CONF_TITLE): cv.templatable(cv.string),
+            cv.Optional(CONF_MESSAGE_ID): cv.templatable(cv.string),
+            cv.Optional(CONF_TAG): cv.templatable(cv.string),
+            cv.Optional(CONF_DISABLE_WEB_PREVIEW): cv.templatable(cv.boolean),
 
-    }
+        }
+    ),
+    cv.has_exactly_one_key(CONF_MESSAGE_ID, CONF_TAG),
 )
 
 @automation.register_action(
@@ -301,8 +335,12 @@ async def telegram_edit_message_action_to_code(config, action_id, template_arg, 
     cg.add(var.set_chat_id(template_))
     template_ = await cg.templatable(config[CONF_MESSAGE], args, cg.std_string)
     cg.add(var.set_message(template_))
-    template_ = await cg.templatable(config[CONF_MESSAGE_ID], args, cg.std_string)
-    cg.add(var.set_message_id(template_))
+    if CONF_MESSAGE_ID in config:
+        template_ = await cg.templatable(config[CONF_MESSAGE_ID], args, cg.std_string)
+        cg.add(var.set_message_id(template_))
+    if CONF_TAG in config:
+        template_ = await cg.templatable(config[CONF_TAG], args, cg.std_string)
+        cg.add(var.set_tag(template_))
     if CONF_PARSE_MODE in config:
         template_ = await cg.templatable(config[CONF_PARSE_MODE], args, cg.std_string)
         cg.add(var.set_parse_mode(template_))
@@ -334,6 +372,21 @@ async def to_code(config):
     #         stack=config[CONF_STACK_SIZE]
     #     CORE.data[KEY_ESP32][KEY_SDKCONFIG_OPTIONS][SDK_STACK_SIZE] = stack * 1024
   
+    if CORE.is_esp32 and not config[CONF_VERIFY_SSL]:
+        _LOGGER.warning(
+            "telegram_bot: verify_ssl is off, anyone controlling the network can read "
+            "the bot token and send fake commands"
+        )
+    elif CORE.is_esp32:
+        # Root CAs used to verify the Telegram server. ESPHome versions without this
+        # helper leave the bundle at the ESP-IDF default (enabled).
+        try:
+            from esphome.components.esp32 import require_certificate_bundle
+        except ImportError:
+            pass
+        else:
+            require_certificate_bundle()
+
     var = cg.new_Pvariable(config[CONF_ID])
     await cg.register_component(var, config)
     if CONF_ALLOWED_IDS in config:
@@ -347,6 +400,8 @@ async def to_code(config):
         cg.add(var.set_send_enable(config[CONF_ENABLESEND]))
     cg.add(var.set_bot_name(config[CONF_BOT_NAME]))
     cg.add(var.set_skip_first(config[CONF_SKIP_FIRST]))
+    cg.add(var.set_verify_ssl(config[CONF_VERIFY_SSL]))
+    cg.add(var.set_keep_connection(config[CONF_KEEP_CONNECTION]))
     
     if CONF_CHAT_ID in config and config[CONF_CHAT_ID]:
         if (cg.is_template(config[CONF_CHAT_ID])):

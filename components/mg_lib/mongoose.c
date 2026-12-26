@@ -16460,6 +16460,24 @@ static int mg_mbed_rng(void *ctx, unsigned char *buf, size_t len) {
 }
 #endif
 
+//dilbert66
+#if MG_ARCH == MG_ARCH_ESP32 && defined(CONFIG_MBEDTLS_CERTIFICATE_BUNDLE)
+#include "esp_crt_bundle.h"
+#define MG_HAVE_ESP_BUNDLE 1
+#else
+#define MG_HAVE_ESP_BUNDLE 0
+#endif
+
+static bool mg_load_esp_bundle(mbedtls_ssl_config *conf) {
+#if MG_HAVE_ESP_BUNDLE
+  return esp_crt_bundle_attach(conf) == ESP_OK;
+#else
+  (void) conf;
+  return false;
+#endif
+}
+//end dilbert
+
 static bool mg_load_cert(struct mg_str str, mbedtls_x509_crt *p) {
   int rc;
   if (str.buf == NULL || str.buf[0] == '\0' || str.buf[0] == '*') return true;
@@ -16585,8 +16603,17 @@ void mg_tls_init(struct mg_connection *c, const struct mg_tls_opts *opts) {
     // See https://github.com/Mbed-TLS/mbedtls/issues/7075
     mbedtls_ssl_conf_authmode(&tls->conf, MBEDTLS_SSL_VERIFY_NONE);
   } else {
-    if (mg_load_cert(opts->ca, &tls->ca) == false) goto fail;
-    mbedtls_ssl_conf_ca_chain(&tls->conf, &tls->ca, NULL);
+    //dilbert66
+    if (mg_strcmp(opts->ca, mg_str(MG_TLS_CA_ESP_BUNDLE)) == 0) {
+      if (!mg_load_esp_bundle(&tls->conf)) {
+        mg_error(c, "TLS: no certificate bundle");
+        goto fail;
+      }
+    } else {
+      if (mg_load_cert(opts->ca, &tls->ca) == false) goto fail;
+      mbedtls_ssl_conf_ca_chain(&tls->conf, &tls->ca, NULL);
+    }
+    //end dilbert66
     if (c->is_client) {
       if (opts->name.buf != NULL && opts->name.buf[0] != '\0') {
         char *host = mg_mprintf("%.*s", opts->name.len, opts->name.buf);

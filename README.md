@@ -10,9 +10,9 @@ https://github.com/Dilbert66/esphome-dsckeybus
 
 # ESP32 Standalone Telegram Bot
 
-This component provides a standalone telegram bot application running on an ESP32 platform that gives the ability to fully control an Esphome application from your telegram account.  You can send any commands you want as well as have it send back any statuses via a secure https connection using the telegram api, all remotely.  It does not require any other application or home control software.  Due to the need to use TLS for communications (using MbedTLS ) to the Telegram API site, this component will use about 46K of heap memory which should not be a problem on the ESP32.  For performance and stability reasons, I've used the mongoose.ws web library as the base for all http handling.  This library provides an event driven, non-blocking API for creating various TCP apps.  I initially chose it to replace the ESPasyncwebserver library that was used on the web_keypad component since I was encountering too many heap crashes during heavy traffic.  I have been very pleased with it's minimal memory footprint and reliability. 
+This component provides a standalone telegram bot application running on an ESP32 platform that gives the ability to fully control an Esphome application from your telegram account.  You can send any commands you want as well as have it send back any statuses via a secure https connection using the telegram api, all remotely.  It does not require any other application or home control software.  Due to the need to use TLS for communications (using MbedTLS ) to the Telegram API site, this component will use about 46K of heap memory (about 27K more with `keep_connection`) which should not be a problem on the ESP32.  For performance and stability reasons, I've used the mongoose.ws web library as the base for all http handling.  This library provides an event driven, non-blocking API for creating various TCP apps.  I initially chose it to replace the ESPasyncwebserver library that was used on the web_keypad component since I was encountering too many heap crashes during heavy traffic.  I have been very pleased with it's minimal memory footprint and reliability. 
 
-This component is part of a complete system that I use to create a standalone alarm control applications using ESP32 hardware.  Why have a telegram bot on the ESP ? Not everyone wants to have a separate home control system or only needs one ESP device to manage something.  For instance, for someone who only wants to control their legacy alarm system remotely , they can do it all usinng one chip.   This bot uses a technique called long polling to wait for messages on the telegram api.  It will create a connection to the api server and wait for up to 2 minutes for new messages.  This is done using a non-blocking event driven loop which will not impact any other running components on the system. When a status update needs to go out from the ESP, the software will terminate the long poll loop, send the message and re-implement the poll.
+This component is part of a complete system that I use to create a standalone alarm control applications using ESP32 hardware.  Why have a telegram bot on the ESP ? Not everyone wants to have a separate home control system or only needs one ESP device to manage something.  For instance, for someone who only wants to control their legacy alarm system remotely , they can do it all usinng one chip.   This bot uses a technique called long polling to wait for messages on the telegram api.  It will create a connection to the api server and wait for up to 50 seconds for new messages, then ask again over the same connection.  This is done using a non-blocking event driven loop which will not impact any other running components on the system. When a status update needs to go out from the ESP, the software will terminate the long poll, send the message over a new connection and continue the poll over it.  The one thing that does block the main loop is the TLS handshake when a connection is opened (about 0.7 seconds on an ESP32-C6).  Set `keep_connection: true` to keep a second connection open just for sending, so that neither happens when a message is sent.
 
 
 I will document each option later but for now, I'm providing a fairly complete example below that I use on with vista20 alarm system.  If you have not created a telegram bot before, I've listed a quick list of the required steps below. You can get further details if you need by doing a search on the web or from telegram's site.  Basically what you need is a bot_id (token) to use for connecting to the telegram api and to receive and send cmds. The chat_id is needed in order to have a default destination  to send notifications back to. This can also be a group chat_id.   The example below basically creates a menu of cmds that the user can use to control their alarm system or retrieve system statuses back. This will of course be different on every application.
@@ -70,8 +70,8 @@ The on_message actions will send a RemoteData structure x to lambda's that holds
   x.force -> boolean - Force publish even if notify is off
 ```
 
-Example bot config:
-#NOTE: This example is for a Vista20 alarm panel.  DSC system will use different commands.
+Example bot config: 
+NOTE# this example is for a Vista20 alarm panel.  DSC panels will use different commands.
 ```
 external_components:
   - source: github://Dilbert66/esphome-components@dev #uncomment to use github repository version
@@ -84,6 +84,8 @@ telegram_bot:
   bot_id: "123467890:SAMPLETELEGRAMBOTKEYSAMPLETELEGRAM"  #can also use a lambda value.
   chat_id: "123455222" #default chat id to send to. Can also be a group id or a lambda value.
   bot_enable: true #if you dont need to have the receive bot set to false. Only publish action will be available.
+  #verify_ssl: true #default. ESP32 only: verify the server certificate. Setting it to false saves about 22KB of flash, but anyone controlling the network can then read your bot token and send fake commands.
+  #keep_connection: false #default. Set to true to keep a second connection open for sending: messages go out faster and without blocking the main loop, but it uses about 27KB more heap.
   allowed_chat_ids:  #chat id's that are allowed to send cmds. Can also be group id's. Use "*" to allow all.
     - "12345522"
     - "-2255221"
@@ -104,7 +106,7 @@ telegram_bot:
     - command: "/disarm,/d"  #cmds/text/callback values and be comma separated to also accept aliases for the cmd.
       then: 
         - lambda: |-
-            $panelId->alarm_keypress_partition("${accesscode}1",1); #uses global value "accesscode"
+            $panelId->alarm_keypress_partition("${accesscode}1",1); #uses global value "accesscode" 
 
     - command: "/help,/h"
       then: 
@@ -184,7 +186,20 @@ telegram_bot:
 
 ```
 
-Sample telegram publish actions.  message=string or !lambda.
+To change a message that the bot sent itself, give it a tag and use the tag instead of message_id in telegram.edit_message, telegram.edit_reply_markup or telegram.delete_message. It refers to the last message published with that tag. Tags are lost on reboot.
+```
+        - telegram.publish:
+            tag: door
+            message: "Someone is at the door"
+            inline_keyboard: "[[{'text':'Open','callback_data':'open'}]]"
+        #later
+        - telegram.edit_message:
+            tag: door
+            chat_id: "123455222"
+            message: "The visitor has left" #without inline_keyboard the buttons are removed
+```
+
+Sample telegram publish actions.  message=string or !lambda. 
 ```
   - platform: template
     id: rdy_1
