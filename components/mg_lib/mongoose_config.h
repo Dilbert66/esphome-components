@@ -36,10 +36,23 @@
 #define MG_IO_SIZE 512
 #define MG_DATA_SIZE 8
 
-// Largest request that is collected in memory. The default of 3 MB would let one request use up the heap. A firmware
-// upload is not affected, because it is written to flash as it arrives.
+// Outgoing connections, with DNS and TLS. Set by __init__.py: RP2040 and RP2350 only. The ESP8266 has too little memory
+// for TLS.
+#ifndef MG_LIB_CLIENT
+#define MG_LIB_CLIENT 0
+#endif
+#if MG_LIB_CLIENT
+#define MG_TLS MG_TLS_CUSTOM  // mongoose_tls.cpp
+#endif
+
+// Largest request, or response from a server, that is collected in memory. The default of 3 MB would let one request
+// use up the heap. A firmware upload is not affected, because it is written to flash as it arrives.
 #ifndef MG_MAX_RECV_SIZE
+#if MG_LIB_CLIENT
+#define MG_MAX_RECV_SIZE 16384
+#else
 #define MG_MAX_RECV_SIZE 8192
+#endif
 #endif
 
 // Open connections, without the listening socket. When all are in use, an idle one makes room for the next.

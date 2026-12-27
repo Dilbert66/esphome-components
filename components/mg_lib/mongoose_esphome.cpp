@@ -3,7 +3,8 @@
 // Replaces the part of mongoose.c that is disabled by MG_ENABLE_SOCKET=0 with ESPHome's socket component, the same
 // code that the native API and OTA use. The functions follow their counterparts in mongoose.c.
 //
-// Limits: TCP servers only. Outgoing connections, UDP and TLS are refused with an error.
+// Outgoing connections, with DNS and TLS, need MG_LIB_CLIENT: see mongoose_config.h. Without it they are refused with
+// an error. UDP is for DNS and other requests to one server; UDP listeners and TLS servers are not supported.
 
 #include "mongoose.h"
 
@@ -17,8 +18,10 @@
 #include "esphome/core/helpers.h"
 #include "esphome/core/log.h"
 
-#if MG_TLS != MG_TLS_NONE
-#error "mg_lib supports TLS on the ESP32 only"
+#if MG_LIB_CLIENT
+#include "mongoose_tls.h"
+#elif MG_TLS != MG_TLS_NONE
+#error "mg_lib does not support TLS on this platform"
 #endif
 
 using esphome::socket::ListenSocket;
@@ -31,7 +34,7 @@ static constexpr int MAX_READS_PER_POLL = 6;
 /// Size of the second attempt when there is no memory for a large write.
 static constexpr size_t SMALL_WRITE_SIZE = 512;
 
-// mg_connection::fd holds a ListenSocket for a listening connection and a Socket for an accepted one.
+// mg_connection::fd holds a ListenSocket for a listening connection, a UDPSocket for UDP and a Socket for all others.
 static ListenSocket *listen_socket(mg_connection *c) { return static_cast<ListenSocket *>(c->fd); }
 static Socket *client_socket(mg_connection *c) { return static_cast<Socket *>(c->fd); }
 
@@ -82,6 +85,69 @@ static void write_conn(mg_connection *c) {
   mg_call(c, MG_EV_WRITE, &n);
 }
 
+#if MG_LIB_CLIENT
+using esphome::socket::ConnectPollResult;
+using esphome::socket::UDPSocket;
+
+static UDPSocket *udp_socket(mg_connection *c) { return static_cast<UDPSocket *>(c->fd); }
+static MgTlsSession *tls_session(mg_connection *c) { return static_cast<MgTlsSession *>(c->tls); }
+
+/// An outgoing connection has no socket until the name of the server has been looked up.
+static bool has_socket(const mg_connection *c) {
+  return c->fd != nullptr && c->fd != reinterpret_cast<void *>(static_cast<size_t>(MG_INVALID_SOCKET));
+}
+
+static sockaddr_in remote_address(const mg_connection *c) {
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_port = c->rem.port;  // both in network byte order
+  addr.sin_addr.s_addr = c->rem.addr.ip4;
+  return addr;
+}
+
+/// Pass on the packets of the server, one MG_EV_READ for each.
+static void read_udp(mg_connection *c) {
+  while (!c->is_closing && udp_socket(c)->ready()) {
+    if (c->recv.len >= c->recv.size && !mg_iobuf_resize(&c->recv, c->recv.len + MG_IO_SIZE)) {
+      mg_error(c, "out of memory");
+      return;
+    }
+    sockaddr_in from{};
+    socklen_t from_len = sizeof(from);
+    long n = udp_socket(c)->recvfrom(c->recv.buf + c->recv.len, c->recv.size - c->recv.len,
+                                     reinterpret_cast<sockaddr *>(&from), &from_len);
+    if (n < 0) {
+      if (would_block())
+        return;
+      continue;
+    }
+    if (n == 0 || from.sin_addr.s_addr != c->rem.addr.ip4 || from.sin_port != c->rem.port)
+      continue;  // not from the server
+    c->recv.len += (size_t) n;
+    mg_call(c, MG_EV_READ, &n);
+  }
+  if (c->recv.len == 0)
+    mg_iobuf_free(&c->recv);  // the DNS connection stays open and is hardly used
+}
+
+static void poll_connecting(mg_connection *c) {
+  int err = 0;
+  switch (esphome::socket::poll_connect(*client_socket(c), err)) {
+    case ConnectPollResult::CONNECT_POLL_RESULT_PENDING:
+      break;
+    case ConnectPollResult::CONNECT_POLL_RESULT_CONNECTED:
+      c->is_connecting = 0;
+      mg_call(c, MG_EV_CONNECT, nullptr);
+      if (!c->is_tls_hs)
+        c->is_tls = 0;  // the handler did not call mg_tls_init()
+      break;
+    case ConnectPollResult::CONNECT_POLL_RESULT_ERROR:
+      mg_error(c, "connect: errno %d", err);
+      break;
+  }
+}
+#endif  // MG_LIB_CLIENT
+
 static void close_conn(mg_connection *c) {
   // close() still delivers what is queued in lwIP; deleting an open socket would reset the connection.
   if (c->is_listening) {
@@ -92,6 +158,16 @@ static void close_conn(mg_connection *c) {
     if (c->fd != nullptr)
       client_socket(c)->close();
     delete client_socket(c);
+#if MG_LIB_CLIENT
+  } else if (has_socket(c)) {
+    if (c->is_udp) {
+      udp_socket(c)->close();
+      delete udp_socket(c);
+    } else {
+      client_socket(c)->close();
+      delete client_socket(c);
+    }
+#endif
   }
   c->fd = nullptr;
   mg_close_conn(c);
@@ -198,14 +274,74 @@ bool mg_open_listener(mg_connection *c, const char *url) {
   return true;
 }
 
+#if MG_LIB_CLIENT
+/// Called when the address of the server is known: opens the connection.
+void mg_connect_resolved(mg_connection *c) {
+  c->is_resolving = 0;
+  if (c->rem.is_ip6) {
+    mg_error(c, "IPv6 is not supported");
+    return;
+  }
+
+  if (c->is_udp) {
+    std::unique_ptr<UDPSocket> sock = esphome::socket::socket_udp_loop_monitored(AF_INET, IPPROTO_UDP);
+    if (sock == nullptr) {
+      mg_error(c, "socket: errno %d", errno);
+      return;
+    }
+    sock->setblocking(false);
+    c->fd = sock.release();
+    mg_call(c, MG_EV_RESOLVE, nullptr);
+    mg_call(c, MG_EV_CONNECT, nullptr);
+    return;
+  }
+
+  std::unique_ptr<Socket> sock = esphome::socket::socket_loop_monitored(AF_INET, SOCK_STREAM, 0);
+  if (sock == nullptr) {
+    mg_error(c, "socket: errno %d", errno);
+    return;
+  }
+  sock->setblocking(false);
+  int enable = 1;
+  sock->setsockopt(IPPROTO_TCP, TCP_NODELAY, &enable, sizeof(enable));
+  c->fd = sock.release();
+  mg_call(c, MG_EV_RESOLVE, nullptr);
+
+  const sockaddr_in addr = remote_address(c);
+  if (client_socket(c)->connect(reinterpret_cast<const sockaddr *>(&addr), sizeof(addr)) != 0 && errno != EINPROGRESS) {
+    mg_error(c, "connect: errno %d", errno);
+    return;
+  }
+  c->is_connecting = 1;  // continued in poll_connecting()
+}
+
+// The other mg_tls_ functions are not needed: mg_mgr_poll() below uses MgTlsSession directly.
+void mg_tls_free(mg_connection *c) {
+  delete tls_session(c);
+  c->tls = nullptr;
+}
+void mg_tls_ctx_init(mg_mgr *mgr) {}
+void mg_tls_ctx_free(mg_mgr *mgr) {}
+#else
 void mg_connect_resolved(mg_connection *c) {
   c->is_resolving = 0;
   mg_error(c, "outgoing connections are not supported");
 }
+#endif
 
 long mg_io_send(mg_connection *c, const void *buf, size_t len) {
+#if MG_LIB_CLIENT
+  if (c->is_listening || !has_socket(c))
+    return MG_IO_ERR;
+  if (c->is_udp) {
+    const sockaddr_in addr = remote_address(c);
+    const long sent = udp_socket(c)->sendto(buf, len, 0, reinterpret_cast<const sockaddr *>(&addr), sizeof(addr));
+    return sent < 0 ? MG_IO_ERR : sent;
+  }
+#else
   if (!c->is_accepted || c->fd == nullptr)
     return MG_IO_ERR;
+#endif
   long n = client_socket(c)->write(buf, len);
   // lwIP copies the data into one block. When memory is short or fragmented, a small one may still fit.
   if (n < 0 && would_block() && len > SMALL_WRITE_SIZE)
@@ -221,8 +357,10 @@ long mg_io_send(mg_connection *c, const void *buf, size_t len) {
 bool mg_send(mg_connection *c, const void *buf, size_t len) {
   if (len == 0)
     return true;
+  if (c->is_udp)
+    return mg_io_send(c, buf, len) == (long) len;  // a packet is sent at once, or not at all
   const size_t old_len = c->send.len;
-  if (c->is_udp || mg_iobuf_add(&c->send, old_len, nullptr, len) == 0)
+  if (mg_iobuf_add(&c->send, old_len, nullptr, len) == 0)
     return false;
   esphome::progmem_memcpy(c->send.buf + old_len, buf, len);
   return true;
@@ -257,7 +395,18 @@ void mg_mgr_poll(mg_mgr *mgr, int ms) {
         if (!accept_conn(c))
           break;
       }
+#if MG_LIB_CLIENT
+    } else if (c->is_connecting) {
+      poll_connecting(c);
+    } else if (c->is_udp) {
+      read_udp(c);
+    } else if (c->is_tls) {
+      if (c->tls != nullptr)
+        tls_session(c)->run(c);
+    } else if (c->is_accepted || c->is_client) {
+#else
     } else if (c->is_accepted) {
+#endif
       for (int i = 0; i < MAX_READS_PER_POLL && !c->is_closing && !c->is_full && client_socket(c)->ready(); i++) {
         if (!read_conn(c))
           break;
@@ -266,7 +415,12 @@ void mg_mgr_poll(mg_mgr *mgr, int ms) {
         write_conn(c);
     }
 
-    if (c->is_draining && c->send.len == 0)
+#if MG_LIB_CLIENT
+    const bool has_unsent = c->send.len > 0 || (c->tls != nullptr && tls_session(c)->has_unsent());
+#else
+    const bool has_unsent = c->send.len > 0;
+#endif
+    if (c->is_draining && !has_unsent)
       c->is_closing = 1;
     if (c->is_closing)
       close_conn(c);

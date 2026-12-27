@@ -14,6 +14,19 @@ def AUTO_LOAD() -> list[str]:
 # MG_MAX_CONNECTIONS in mongoose_config.h
 MAX_CONNECTIONS = 5
 
+# Connections that the device itself opens, for example to Telegram
+MAX_OUTGOING_CONNECTIONS = 2
+
+
+def _has_client() -> bool:
+    """Whether outgoing connections are possible.
+
+    The ESP32 does not need this, because mongoose supports them there itself. The ESP8266 has too little memory for
+    TLS.
+    ESPHome's sockets can connect to a server and receive UDP packets on the RP2040 since 2026.11.
+    """
+    return CORE.is_rp2 and Version.parse(ESPHOME_VERSION) >= Version.parse("2026.11.0")
+
 
 def _consume_sockets(config: ConfigType) -> ConfigType:
     """Reserve the connections and the listening socket.
@@ -26,6 +39,9 @@ def _consume_sockets(config: ConfigType) -> ConfigType:
 
         socket.consume_sockets(MAX_CONNECTIONS, "mg_lib")(config)
         socket.consume_sockets(1, "mg_lib", socket.SocketType.TCP_LISTEN)(config)
+        if _has_client():
+            socket.consume_sockets(MAX_OUTGOING_CONNECTIONS, "mg_lib")(config)
+            socket.consume_sockets(1, "mg_lib", socket.SocketType.UDP)(config)  # DNS
     return config
 
 
@@ -33,7 +49,7 @@ CONFIG_SCHEMA = cv.All(cv.Schema({}), _consume_sockets)
 
 
 def FILTER_SOURCE_FILES() -> list[str]:
-    return ["mongoose_esphome.cpp"] if CORE.is_esp32 else []
+    return ["mongoose_esphome.cpp", "mongoose_tls.cpp"] if CORE.is_esp32 else []
 
 
 async def to_code(config: ConfigType) -> None:
@@ -48,3 +64,5 @@ async def to_code(config: ConfigType) -> None:
     else:
         # Settings in mongoose_config.h, network code in mongoose_esphome.cpp
         cg.add_build_flag("-DMG_ARCH=MG_ARCH_CUSTOM")
+        if _has_client():
+            cg.add_build_flag("-DMG_LIB_CLIENT=1")
