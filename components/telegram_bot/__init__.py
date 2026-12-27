@@ -123,7 +123,7 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional(CONF_VERIFY_SSL,default=True):cv.boolean,
             # Keep a second connection for sending open: messages go out without a TLS handshake,
             # at the cost of about 27 KB of heap
-            cv.Optional(CONF_KEEP_CONNECTION,default=False):cv.boolean,
+            cv.Optional(CONF_KEEP_CONNECTION,default=True):cv.boolean,
             # ESP32: allocate the TLS buffers only while data is sent or received, which
             # saves about 21 KB of heap per connection. Applies to all TLS connections of the device
             cv.Optional(CONF_TLS_DYNAMIC_BUFFER,default=True):cv.boolean,
