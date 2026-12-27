@@ -592,7 +592,7 @@ namespace esphome
 
                   vTaskDelay(4 / portTICK_PERIOD_MS);
     #if not defined(ARDUINO_MQTT)
-            if (millis() - checkTime > 30000)
+            if (millis() - checkTime > 60000)
             {
               #if defined(USE_ESP32)
               UBaseType_t uxHighWaterMark = uxTaskGetStackHighWaterMark(NULL);

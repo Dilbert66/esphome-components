@@ -1,229 +1,83 @@
 /**
  * An extremely minimal crypto library for Arduino devices.
- * 
- * The SHA256 and AES implementations are derived from axTLS 
+ *
+ * The SHA256 and AES implementations are derived from axTLS
  * (http://axtls.sourceforge.net/), Copyright (c) 2008, Cameron Rich.
- * 
+ *
  * Ported and refactored by Chris Ellis 2016.
- * pkcs7 padding routines added by Mike Killewald Nov 26, 2017 (adopted from https://github.com/spaniakos/AES).
- * 
+ *
+ * Reduced to what web_keypad needs: SHA256, HMAC-SHA256 and AES in CBC mode. Nothing in here uses the heap.
  */
-#ifndef CRYPTO_h
-#define CRYPTO_h
+#pragma once
 
-
+#include <cstddef>
+#include <cstdint>
 #include <cstring>
-#include <cstdlib>
-#include "math.h"
 
+namespace esphome {
+namespace web_keypad {
 
-#ifdef USE_ARDUINO
-#include "Arduino.h"
-#endif
+static constexpr size_t SHA256_SIZE = 32;
+static constexpr size_t SHA256_BLOCKSIZE = 64;
+static constexpr size_t SHA256HMAC_SIZE = SHA256_SIZE;
+static constexpr size_t AES_BLOCKSIZE = 16;
+static constexpr size_t AES_IV_SIZE = 16;
+static constexpr size_t AES_MAX_ROUNDS = 14;
 
-#define SHA256_SIZE             32
-#define SHA256HMAC_SIZE         32
-#define SHA256HMAC_BLOCKSIZE    64
-#define AES_MAXROUNDS           14
-#define AES_BLOCKSIZE           16
-#define AES_IV_SIZE             16
-#define AES_IV_LENGTH           16
-#define AES_128_KEY_LENGTH      16
-#define AES_256_KEY_LENGTH      16
+/// Compute a SHA256 hash.
+class SHA256 {
+ public:
+  /// Add data to the hash.
+  void doUpdate(const void *data, size_t len);
+  /// Finish the hash and store it in `digest`, which must have room for SHA256_SIZE bytes.
+  void doFinal(uint8_t *digest);
 
-/**
- * Compute a SHA256 hash
- */
-class SHA256
-{
-    public:
-        SHA256();
-        /**
-         * Update the hash with new data
-         */
-        void doUpdate(const char *msg, int len);
-        void doUpdate(const char *msg) { doUpdate((char*) msg, strlen(msg)); }
-        /**
-         * Compute the final hash and store it in [digest], digest must be 
-         * at least 32 bytes
-         */
-        void doFinal(char *digest);
-        /**
-         * Compute the final hash and check it matches this given expected hash
-         */
-        bool matches(const char *expected);
-    private:
-        void SHA256_Process(const char digest[64]);
-        uint32_t total[2];
-        uint32_t state[8];
-        uint8_t  buffer[64];
+ private:
+  void process_block_(const uint8_t *block);
+
+  uint32_t state_[8] = {0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A, 0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19};
+  uint64_t total_len_{0};
+  uint8_t buffer_[SHA256_BLOCKSIZE];  ///< data that does not fill a block yet
 };
 
-#define HMAC_OPAD 0x5C
-#define HMAC_IPAD 0x36
+/// Compute a HMAC using SHA256.
+class SHA256HMAC {
+ public:
+  SHA256HMAC(const void *key, size_t key_len);
+  /// Add data to the hash.
+  void doUpdate(const void *data, size_t len) { this->hash_.doUpdate(data, len); }
+  void doUpdate(const char *text) { this->hash_.doUpdate(text, strlen(text)); }
+  /// Finish the hash and store it in `digest`, which must have room for SHA256HMAC_SIZE bytes.
+  void doFinal(uint8_t *digest);
 
-/**
- * Compute a HMAC using SHA256
- */
-class SHA256HMAC
-{
-    public:
-        /**
-         * Compute a SHA256 HMAC with the given [key] key of [length] chars 
-         * for authenticity
-         */
-        SHA256HMAC(const char *key, unsigned int keyLen);
-        /**
-         * Update the hash with new data
-         */
-        void doUpdate(const char *msg, unsigned int len);
-        void doUpdate(const char *msg) { doUpdate((char*) msg, strlen(msg)); }
-        /**
-         * Compute the final hash and store it in [digest], digest must be 
-         * at least 32 chars
-         */
-        void doFinal(char *digest);
-        /**
-         * Compute the final hash and check it matches this given expected hash
-         */
-        bool matches(const char *expected);
-    private:
-        void blockXor(const char *in, char *out, char val, char len);
-        SHA256 _hash;
-        char _innerKey[SHA256HMAC_BLOCKSIZE];
-        char _outerKey[SHA256HMAC_BLOCKSIZE];
+ private:
+  SHA256 hash_;
+  uint8_t outer_key_[SHA256_BLOCKSIZE];
 };
 
-/**
- * AES 128 and 256, based on code from axTLS
- */
-class AES
-{
-    public:
-        typedef enum
-        {
-            AES_MODE_128,
-            AES_MODE_256
-        } AES_MODE;
-        typedef enum
-        {
-            CIPHER_ENCRYPT = 0x01,
-            CIPHER_DECRYPT = 0x02
-        } CIPHER_MODE;
-        
-        /**
-         * Create this cipher instance in either encrypt or decrypt mode
-         * 
-         * Use the given [key] which must be 16 bytes long for AES 128 and 
-         *  32 bytes for AES 256
-         * 
-         * Use the given [iv] initialistion vection which must be 16 bytes long
-         * 
-         * Use the either AES 128 or AES 256 as specified by [mode]
-         * 
-         * Either encrypt or decrypt as specified by [cipherMode]
-         */
-        AES(const uint8_t *key, const uint8_t *iv, AES_MODE mode, CIPHER_MODE cipherMode);
-        
-        /**
-         * Either encrypt or decrypt [in] and store into [out] for [length] bytes, applying no padding
-         * 
-         * Note: the length must be a multiple of 16 bytes
-         */
-        void processNoPad(const uint8_t *in, uint8_t *out, int length);
-        
-        /**
-         * Either encrypt or decrypt [in] and store into [out] for [length] bytes, applying padding as needed
-         * 
-         * Note: the length must be a multiple of 16 bytes
-         */
-        void process(const uint8_t *in, uint8_t *out, int length);
+/// AES 128 and 256 in CBC mode, without padding.
+class AES {
+ public:
+  enum AES_MODE { AES_MODE_128, AES_MODE_256 };
+  enum CIPHER_MODE { CIPHER_ENCRYPT, CIPHER_DECRYPT };
 
-        /** Getter method for size
-         *
-         * This function returns the size
-         * @return an integer, that is the size of the of the padded plaintext,
-         * thus, the size of the ciphertext.
-         */
-        int getSize();
-    
-        /** Setter method for size
-         *
-         * This function sets the size of the plaintext+pad
-         *
-         */
-        void setSize(int size);
-    
-        /** Calculates the size of the plaintext and the padding.
-         *
-         * Calculates the size of the plaintext with the size of the
-         * padding needed. Moreover it stores them in their class variables.
-         *
-         * @param in_size the size of the byte array ex sizeof(plaintext)
-         * @return an int the size of the plaintext plus the padding
-         */
-        int calcSizeAndPad(int in_size);
-    
-        /** Pads the plaintext
-         *
-         * This function pads the plaintext and returns an char array with the
-         * plaintext and the padding in order for the plaintext to be compatible with
-         * 16bit size blocks required by AES
-         *
-         * @param in the string of the plaintext in a byte array
-         * @param out The string of the out array.
-         * @return no return, The padded plaintext is stored in the out pointer.
-         */
-        void padPlaintext(const uint8_t* in, uint8_t* out);
-    
-        /** Check the if the padding is correct.
-         *
-         * This functions checks the padding of the plaintext.
-         *
-         * @param in the string of the plaintext in a byte array
-         * @param size the size of the string
-         * @return true if correct / false if not
-         */
-        bool checkPad(uint8_t* in, int lsize);
+  /// `key` has 16 bytes for AES 128 and 32 bytes for AES 256. `iv` is the initialisation vector of AES_IV_SIZE bytes.
+  AES(const uint8_t *key, const uint8_t *iv, AES_MODE mode, CIPHER_MODE cipher_mode);
 
-    private:
-        void encryptCBC(const uint8_t *in, uint8_t *out, int length);
-        void decryptCBC(const uint8_t *in, uint8_t *out, int length);
-        void convertKey();
-        void encrypt(uint32_t *data);
-        void decrypt(uint32_t *data);
-        uint16_t _rounds;
-        uint16_t _key_size;
-        uint32_t _ks[(AES_MAXROUNDS+1)*8];
-        uint8_t _iv[AES_IV_SIZE];
-        int _pad_size; // size of padding to add to plaintext
-        int _size; // size of plaintext plus padding to be ciphered
-        uint8_t _arr_pad[15];
+  /// Encrypt or decrypt `len` bytes, which must be a multiple of AES_BLOCKSIZE. `in` and `out` may be the same buffer.
+  /// Long data can be processed in several calls: each one continues where the previous one stopped.
+  void process(const uint8_t *in, uint8_t *out, size_t len);
 
-        CIPHER_MODE _cipherMode;
+ private:
+  void convert_key_();
+  void encrypt_block_(uint32_t *data) const;
+  void decrypt_block_(uint32_t *data) const;
+
+  uint32_t round_keys_[(AES_MAX_ROUNDS + 1) * 4];
+  uint32_t iv_[4];  ///< the last encrypted block, or the initialisation vector for the first one
+  uint8_t rounds_;
+  CIPHER_MODE cipher_mode_;
 };
 
-#if defined ESP8266 || defined ESP32
-/**
- * ESP8266 and ESP32 specific true random number generator
- */
-class RNG
-{
-    public:
-        /**
-         * Fill the [dst] array with [length] random bytes
-         */
-        static void fill(uint8_t *dst, unsigned int length);
-        /**
-         * Get a random byte
-         */
-        static char get();
-        /**
-         * Get a 32bit random number
-         */
-        static uint32_t getLong();
-    private:
-};
-#endif
-#endif
-
+}  // namespace web_keypad
+}  // namespace esphome

@@ -1,101 +1,127 @@
+"""Web server with an alarm keypad page, for the DSC and Vista alarm panel components."""
+
 import gzip
 import json
-import yaml
+import logging
+import os
+
 import requests
+import yaml
+
 import esphome.codegen as cg
+from esphome.components.logger import request_log_listener
 import esphome.config_validation as cv
 from esphome.const import (
+    CONF_AUTH,
     CONF_CSS_INCLUDE,
     CONF_CSS_URL,
+    CONF_ENABLE_PRIVATE_NETWORK_ACCESS,
     CONF_ID,
+    CONF_INCLUDE_INTERNAL,
     CONF_JS_INCLUDE,
     CONF_JS_URL,
-    CONF_ENABLE_PRIVATE_NETWORK_ACCESS,
-    CONF_PORT,
-    CONF_AUTH,
-    CONF_USERNAME,
-    CONF_PASSWORD,
-    CONF_INCLUDE_INTERNAL,
-    CONF_OTA,
-    CONF_LOG,
-    CONF_VERSION,
     CONF_LOCAL,
-    PLATFORM_RP2040,
-    PLATFORM_ESP32,
-    PLATFORM_ESP8266,
-    PLATFORM_BK72XX,
-    PLATFORM_RTL87XX,
+    CONF_LOG,
     CONF_NAME,
+    CONF_OTA,
+    CONF_PASSWORD,
+    CONF_PORT,
+    CONF_USERNAME,
+    CONF_VERSION,
     __version__ as ESPHOME_VERSION,
 )
-import os
-import pathlib
-import logging
-from esphome.helpers import copy_file_if_changed
-from esphome.core import CORE, coroutine_with_priority, Version
-from esphome.components.logger import request_log_listener
+from esphome.core import CORE, Version, coroutine_with_priority
+from esphome.helpers import fnv1a_32bit_hash
 from esphome.types import ConfigType
 
 _LOGGER = logging.getLogger(__name__)
+
 DEPENDENCIES = ["network"]
-AUTO_LOAD = ["json","mg_lib"]
+AUTO_LOAD = ["json", "mg_lib"]
 
-CONF_CONFIG ="config_local"
-CONF_KEYPAD_URL="config_url"
-CONF_PARTITIONS="partitions"
-CONF_SERVICE_LAMBDA="service_lambda"
-CONF_KEYPAD="show_keypad"
-CONF_CERTIFICATE="certificate"
-CONF_CERTIFICATE_KEY="certificate_key"
-CONF_ENCRYPTION="encryption"
-CONF_JSLOCAL="js_local"
-
-
+CONF_CERTIFICATE = "certificate"
+CONF_CERTIFICATE_KEY = "certificate_key"
+CONF_CONFIG_LOCAL = "config_local"
+CONF_CONFIG_URL = "config_url"
+CONF_ENCRYPTION = "encryption"
+CONF_JS_LOCAL = "js_local"
+CONF_PARTITIONS = "partitions"
+CONF_SERVICE_LAMBDA = "service_lambda"
+CONF_SHOW_KEYPAD = "show_keypad"
 CONF_SORTING_GROUP_ID = "sorting_group_id"
 CONF_SORTING_GROUPS = "sorting_groups"
 CONF_SORTING_WEIGHT = "sorting_weight"
-CONF_WEB_KEYPAD_ID="web_keypad_id"
-CONF_WEB_KEYPAD="web_keypad"
-CONF_STACK_SIZE="stack_size"
+CONF_STACK_SIZE = "stack_size"
+CONF_WEB_KEYPAD = "web_keypad"
+CONF_WEB_KEYPAD_ID = "web_keypad_id"
+
+DEFAULT_SORTING_WEIGHT = 50
+DOWNLOAD_TIMEOUT_SECONDS = 30
+
+# Still accepted, so that existing configurations keep working, but the server does not use them.
+OPTIONS_WITHOUT_EFFECT = (CONF_CERTIFICATE, CONF_CERTIFICATE_KEY, CONF_STACK_SIZE)
+
+# The page for each version of the `version` option
+DEFAULT_JS_URLS = {
+    2: "https://dilbert66.github.io/js_files/www.js",
+    3: "https://dilbert66.github.io/js_files/www_v3.js",
+}
 
 web_keypad_ns = cg.esphome_ns.namespace("web_keypad")
 WebKeypad = web_keypad_ns.class_("WebServer", cg.Component)
 
-sorting_groups = {}
 
-def default_url(config):
-    config = config.copy()
-    if config[CONF_VERSION] == 2:
-        if not (CONF_JSLOCAL in config):
-            config[CONF_JSLOCAL]=""
-        if not (CONF_CSS_URL in config):
-            config[CONF_CSS_URL] = ""
-        if not (CONF_JS_URL in config):
-            config[CONF_JS_URL] = "https://dilbert66.github.io/js_files/www.js"
-    if config[CONF_VERSION] == 3:
-        if not (CONF_JSLOCAL in config):
-            config[CONF_JSLOCAL]=""
-        if not (CONF_CSS_URL in config):
-            config[CONF_CSS_URL] = ""
-        if not (CONF_JS_URL in config):
-            config[CONF_JS_URL] = "https://dilbert66.github.io/js_files/www_v3.js"   
-    return config
+# ----------------------------------------------------------------------------
+# Configuration
+# ----------------------------------------------------------------------------
 
 
-def validate_sorting_groups(config):
+def _set_default_urls(config: ConfigType) -> ConfigType:
+    return {
+        CONF_JS_LOCAL: "",
+        CONF_CSS_URL: "",
+        CONF_JS_URL: DEFAULT_JS_URLS[config[CONF_VERSION]],
+        **config,
+    }
+
+
+def _validate_sorting_groups(config: ConfigType) -> ConfigType:
     if CONF_SORTING_GROUPS in config and config[CONF_VERSION] != 3:
         raise cv.Invalid(
-            f"'{CONF_SORTING_GROUPS}' is only supported in 'web_server' version 3"
+            f"'{CONF_SORTING_GROUPS}' is only supported in 'web_keypad' version 3"
         )
     return config
 
 
-sorting_group = {
+def _validate_ota(config: ConfigType) -> ConfigType:
+    # The code that writes the firmware is part of the ota component.
+    if config[CONF_OTA]:
+        cv.requires_component("ota")(config)
+    return config
+
+
+def _warn_options_without_effect(config: ConfigType) -> ConfigType:
+    for option in OPTIONS_WITHOUT_EFFECT:
+        if option in config:
+            _LOGGER.warning("web_keypad: the option '%s' has no effect", option)
+    return config
+
+
+def _consume_sockets(config: ConfigType) -> ConfigType:
+    """Reserve 1 listening socket and 2 for the connections of a browser (page and event stream)."""
+    from esphome.components import socket
+
+    socket.consume_sockets(3, "web_keypad")(config)
+    return config
+
+
+SORTING_GROUP_SCHEMA = {
     cv.Required(CONF_ID): cv.declare_id(cg.int_),
     cv.Required(CONF_NAME): cv.string,
     cv.Optional(CONF_SORTING_WEIGHT): cv.float_,
 }
 
+# Other components can add this to their entity schema, and then call add_entity_config().
 WEBKEYPAD_SORTING_SCHEMA = cv.Schema(
     {
         cv.Optional(CONF_WEB_KEYPAD): cv.Schema(
@@ -114,252 +140,231 @@ WEBKEYPAD_SORTING_SCHEMA = cv.Schema(
     }
 )
 
-def _consume_web_server_sockets(config: ConfigType) -> ConfigType:
-    """Register socket needs for web_keypad component."""
-    from esphome.components import socket
-
-    # Web server needs 1 listening socket + typically 2 concurrent client connections
-    # (browser makes 2 connections for page + event stream)
-    sockets_needed = 3
-    socket.consume_sockets(sockets_needed, "web_keypad")(config)
-    return config
-
-
+AUTH_SCHEMA = cv.Schema(
+    {
+        cv.Required(CONF_USERNAME): cv.All(cv.string_strict, cv.Length(min=1)),
+        cv.Required(CONF_PASSWORD): cv.All(cv.string_strict, cv.Length(min=1)),
+        cv.Optional(CONF_ENCRYPTION, default=False): cv.boolean,
+    }
+)
 
 CONFIG_SCHEMA = cv.All(
     cv.Schema(
         {
             cv.GenerateID(): cv.declare_id(WebKeypad),
             cv.Optional(CONF_PORT, default=80): cv.port,
-            cv.Optional(CONF_VERSION, default=2): cv.one_of(2,3, int=True),
+            cv.Optional(CONF_VERSION, default=2): cv.one_of(2, 3, int=True),
+            cv.Optional(CONF_AUTH): AUTH_SCHEMA,
+            # Page: js_local replaces the page that is otherwise downloaded from js_url while compiling. With
+            # `local: false` the browser loads it from js_url instead.
             cv.Optional(CONF_CSS_URL): cv.string,
             cv.Optional(CONF_CSS_INCLUDE): cv.file_,
             cv.Optional(CONF_JS_URL): cv.string,
-            cv.Optional(CONF_JSLOCAL): cv.string,            
-            cv.Optional(CONF_PARTITIONS): cv.int_,            
             cv.Optional(CONF_JS_INCLUDE): cv.file_,
-            cv.Optional(CONF_CONFIG):cv.file_,
-            cv.Optional(CONF_KEYPAD, default=True):cv.boolean,
-            cv.Optional(CONF_KEYPAD_URL):cv.string,  
-            cv.Optional(CONF_SERVICE_LAMBDA): cv.lambda_,
-            cv.Optional(CONF_STACK_SIZE):cv.int_,
-            cv.Optional(CONF_ENABLE_PRIVATE_NETWORK_ACCESS, default=True): cv.boolean,
-            cv.Optional(CONF_CERTIFICATE): cv.All(
-                cv.string
-            ),
-            cv.Optional(CONF_CERTIFICATE_KEY): cv.All(
-                cv.string
-            ),
-            cv.Optional(CONF_AUTH): cv.Schema(
-                {
-                    cv.Required(CONF_USERNAME): cv.All(
-                        cv.string_strict, cv.Length(min=1)
-                    ),
-                    cv.Required(CONF_PASSWORD): cv.All(
-                        cv.string_strict, cv.Length(min=1)
-                    ),
-                    cv.Optional(CONF_ENCRYPTION, default=False):cv.boolean,                    
-                    },
-            ),
-            cv.Optional(CONF_INCLUDE_INTERNAL, default=False): cv.boolean,
-            cv.SplitDefault(
-                CONF_OTA,
-                esp32=False,
-                esp8266=False,
-                esp32_arduino=False,
-                esp32_idf=False,
-                bk72xx=False,
-                rtl87xx=False,
-                rp2040=False
-            ): cv.boolean,
-            cv.Optional(CONF_LOG, default=False): cv.boolean,
+            cv.Optional(CONF_JS_LOCAL): cv.string,
             cv.Optional(CONF_LOCAL, default=True): cv.boolean,
-            cv.Optional(CONF_SORTING_GROUPS): cv.ensure_list(sorting_group),
+            cv.Optional(CONF_ENABLE_PRIVATE_NETWORK_ACCESS, default=True): cv.boolean,
+            # Keypad layout, from a file or a URL
+            cv.Optional(CONF_CONFIG_LOCAL): cv.file_,
+            cv.Optional(CONF_CONFIG_URL): cv.string,
+            cv.Optional(CONF_SHOW_KEYPAD, default=True): cv.boolean,
+            cv.Optional(CONF_PARTITIONS): cv.int_,
+            cv.Optional(CONF_SERVICE_LAMBDA): cv.lambda_,
+            # Page contents
+            cv.Optional(CONF_INCLUDE_INTERNAL, default=False): cv.boolean,
+            cv.Optional(CONF_LOG, default=False): cv.boolean,
+            cv.Optional(CONF_OTA, default=False): cv.boolean,
+            cv.Optional(CONF_SORTING_GROUPS): cv.ensure_list(SORTING_GROUP_SCHEMA),
+            # See OPTIONS_WITHOUT_EFFECT
+            cv.Optional(CONF_CERTIFICATE): cv.string,
+            cv.Optional(CONF_CERTIFICATE_KEY): cv.string,
+            cv.Optional(CONF_STACK_SIZE): cv.int_,
         }
     ).extend(cv.COMPONENT_SCHEMA),
-    #cv.only_on([PLATFORM_ESP32]),
-    default_url,
-    validate_sorting_groups,
-    _consume_web_server_sockets,
-
+    _set_default_urls,
+    _validate_sorting_groups,
+    _validate_ota,
+    _warn_options_without_effect,
+    _consume_sockets,
 )
 
-def add_sorting_groups(web_server_var, config):
-    for group in config:
-        sorting_groups[group[CONF_ID]] = group[CONF_NAME]
-        group_sorting_weight = group.get(CONF_SORTING_WEIGHT, 50)
-        cg.add(
-            web_server_var.add_sorting_group(
-                hash(group[CONF_ID]), group[CONF_NAME], group_sorting_weight
-            )
-        )
+
+# ----------------------------------------------------------------------------
+# Sorting
+# ----------------------------------------------------------------------------
 
 
-async def add_entity_config(entity, config):
+def _sorting_group_hash(group_id) -> int:
+    """Number that identifies a sorting group. Always the same for an id, unlike Python's hash()."""
+    return fnv1a_32bit_hash(str(group_id)) if group_id is not None else 0
+
+
+async def add_entity_config(entity, config: ConfigType) -> None:
+    """Set the position of an entity on the page, from its WEBKEYPAD_SORTING_SCHEMA options."""
     web_keypad = await cg.get_variable(config[CONF_WEB_KEYPAD_ID])
-    sorting_weight = config.get(CONF_SORTING_WEIGHT, 50)
-    sorting_group_hash = hash(config.get(CONF_SORTING_GROUP_ID))
     cg.add_define("USE_WEBSERVER_SORTING")
     cg.add(
         web_keypad.add_entity_config(
             entity,
-            sorting_weight,
-            sorting_group_hash,
+            config.get(CONF_SORTING_WEIGHT, DEFAULT_SORTING_WEIGHT),
+            _sorting_group_hash(config.get(CONF_SORTING_GROUP_ID)),
         )
     )
 
 
-def build_index_html(config) -> str:
-    html = "<!DOCTYPE html><html><head><meta charset=UTF-8><link rel=icon href=data:>"
-    css_include = config.get(CONF_CSS_INCLUDE)
-    js_include = config.get(CONF_JS_INCLUDE)
-    js_url = config.get(CONF_JS_URL)  
-    js_local=config.get(CONF_LOCAL);  
-    if config[CONF_JSLOCAL]:
-        js_include=config.get(CONF_JSLOCAL)
-        js_url=""
-        js_local=True
+# ----------------------------------------------------------------------------
+# Resources stored in flash
+# ----------------------------------------------------------------------------
 
-    if css_include:
+
+def _read_file(path) -> str:
+    with open(CORE.relative_config_path(path), encoding="utf-8") as file:
+        return file.read()
+
+
+def _download(url: str) -> str:
+    response = requests.get(url, timeout=DOWNLOAD_TIMEOUT_SECONDS)
+    # Without this check an error page would end up in the firmware.
+    response.raise_for_status()
+    return response.text
+
+
+def _add_resource(name: str, content: str, compress: bool = True) -> None:
+    """Add the constants ESPHOME_WEBKEYPAD_<name> and ESPHOME_WEBKEYPAD_<name>_SIZE to the firmware."""
+    data = content.encode("utf-8")
+    if compress:
+        # A fixed time gives the same bytes on every run, which avoids needless rebuilds.
+        data = gzip.compress(data, mtime=0)
+    data_as_int = ", ".join(str(x) for x in data)
+    symbol = f"ESPHOME_WEBKEYPAD_{name}"
+    cg.add_global(
+        cg.RawExpression(
+            f"const uint8_t {symbol}[{len(data)}] PROGMEM = {{{data_as_int}}}"
+        )
+    )
+    cg.add_global(cg.RawExpression(f"const size_t {symbol}_SIZE = {len(data)}"))
+
+
+def _get_embedded_js(config: ConfigType) -> str | None:
+    """The script to store on the device, or None when the browser loads it from js_url."""
+    if config[CONF_JS_LOCAL]:
+        return _read_file(config[CONF_JS_LOCAL])
+    if CONF_JS_INCLUDE in config:
+        return _read_file(config[CONF_JS_INCLUDE])
+    if config[CONF_JS_URL] and config[CONF_LOCAL]:
+        return _download(config[CONF_JS_URL])
+    return None
+
+
+def _get_keypad_config(config: ConfigType) -> str | None:
+    """The keypad layout as YAML, if any is configured."""
+    if CONF_CONFIG_LOCAL in config:
+        return _read_file(config[CONF_CONFIG_LOCAL])
+    if config.get(CONF_CONFIG_URL):
+        return _download(config[CONF_CONFIG_URL])
+    return None
+
+
+def _build_index_html(config: ConfigType, has_embedded_js: bool) -> str:
+    html = "<!DOCTYPE html><html><head><meta charset=UTF-8><link rel=icon href=data:>"
+    if CONF_CSS_INCLUDE in config:
         html += "<link rel=stylesheet href=/0.css>"
     if config[CONF_CSS_URL]:
         html += f'<link rel=stylesheet href="{config[CONF_CSS_URL]}">'
-    html += "</head><body>"
-    html += "<esp-app></esp-app>"  
-    if js_include or (js_url and js_local):
+    html += "</head><body><esp-app></esp-app>"
+    if has_embedded_js:
         html += "<script src=/0.js></script>"
-    if js_url and not js_local:
+    if config[CONF_JS_URL] and not config[CONF_LOCAL] and not config[CONF_JS_LOCAL]:
         html += f'<script src="{config[CONF_JS_URL]}"></script>'
     html += "</body></html>"
     return html
 
 
-def add_resource_as_progmem(
-    resource_name: str, content: str, compress: bool = True
-) -> None:
-    """Add a resource to progmem."""
-    content_encoded = content.encode("utf-8")
-    if compress:
-        content_encoded = gzip.compress(content_encoded)
-    content_encoded_size = len(content_encoded)
-    bytes_as_int = ", ".join(str(x) for x in content_encoded)
-    uint8_t = f"const uint8_t ESPHOME_WEBKEYPAD_{resource_name}[{content_encoded_size}] PROGMEM = {{{bytes_as_int}}}"
-    size_t = (
-        f"const size_t ESPHOME_WEBKEYPAD_{resource_name}_SIZE = {content_encoded_size}"
-    )
-    cg.add_global(cg.RawExpression(uint8_t))
-    cg.add_global(cg.RawExpression(size_t))
+# ----------------------------------------------------------------------------
+# Code generation
+# ----------------------------------------------------------------------------
+
+
+def _remove_old_mongoose_source() -> None:
+    """Older versions of this component copied mongoose.c into the build folder; mg_lib provides it now."""
+    path = CORE.relative_build_path("src/mongoose.c")
+    if os.path.isfile(path):
+        os.remove(path)
 
 
 @coroutine_with_priority(40.0)
-async def to_code(config):
-
-    # Track controller registration for StaticVector sizing
-
+async def to_code(config: ConfigType) -> None:
     var = cg.new_Pvariable(config[CONF_ID])
     await cg.register_component(var, config)
 
+    # Makes the entities report their changes to the server
     if Version.parse(ESPHOME_VERSION) < Version.parse("2026.10.0"):
         CORE.register_controller()
     else:
         CORE.register_controller(var)
 
-    version = config[CONF_VERSION]
-
-    cg.add(var.set_port(config[CONF_PORT]))
     cg.add_define("USE_WEBKEYPAD")
     cg.add_define("USE_WEBKEYPAD_PORT", config[CONF_PORT])
-    cg.add_define("USE_WEBKEYPAD_VERSION", version)
-    
-    if lambda_config := config.get(CONF_SERVICE_LAMBDA):
-        lambda_ = await cg.process_lambda(
-            lambda_config, [(cg.std_string, "keys"),(cg.uint8, "partition")], return_type=None
-        )
-        cg.add(var.set_service_lambda(lambda_))    
-    if version >= 2:
-        # Don't compress the index HTML as the data sizes are almost the same.
-        add_resource_as_progmem("INDEX_HTML", build_index_html(config), compress=False)
-    else:
-        cg.add(var.set_css_url(config[CONF_CSS_URL]))
-        cg.add(var.set_js_url(config[CONF_JS_URL]))
-    if CONF_OTA in config and config[CONF_OTA]:
-         cg.add_define("USE_WEBKEYPAD_OTA")
+    cg.add_define("USE_WEBKEYPAD_VERSION", config[CONF_VERSION])
+
+    cg.add(var.set_port(config[CONF_PORT]))
     cg.add(var.set_allow_ota(config[CONF_OTA]))
     cg.add(var.set_expose_log(config[CONF_LOG]))
-    cg.add(var.set_show_keypad(config[CONF_KEYPAD]))   
-    
-    if config[CONF_LOG]:
-        request_log_listener()  # Request a log listener slot for web server log streaming
-    
+    cg.add(var.set_show_keypad(config[CONF_SHOW_KEYPAD]))
+    cg.add(var.set_include_internal(config[CONF_INCLUDE_INTERNAL]))
     if CONF_PARTITIONS in config:
-        cg.add(var.set_partitions(config[CONF_PARTITIONS]))   
+        cg.add(var.set_partitions(config[CONF_PARTITIONS]))
+    if config[CONF_LOG]:
+        request_log_listener()
+    if config[CONF_OTA]:
+        cg.add_define("USE_WEBKEYPAD_OTA")
     if config[CONF_ENABLE_PRIVATE_NETWORK_ACCESS]:
         cg.add_define("USE_WEBKEYPAD_PRIVATE_NETWORK_ACCESS")
 
-    if CONF_CERTIFICATE in config:
-        cg.add(var.set_certificate(config[CONF_CERTIFICATE]))
-        cg.add(var.set_certificate_key(config[CONF_CERTIFICATE_KEY]))
-        
-    if CONF_AUTH in config:
-        # if config[CONF_AUTH][CONF_ENCRYPTION] and CORE.is_esp8266:
-        #     raise cv.Invalid(
-        #         "Encryption is not supported on the ESP8266 due to memory constraints."
-        #     )
-        cg.add(var.set_auth(config[CONF_AUTH][CONF_USERNAME],config[CONF_AUTH][CONF_PASSWORD],config[CONF_AUTH][CONF_ENCRYPTION])); 
-        if config[CONF_AUTH][CONF_ENCRYPTION]: # and (CORE.is_esp32 or CORE.is_rp2040 or CORE.is_esp8266):  
-            cg.add_define("USE_WEBKEYPAD_ENCRYPTION")  
-               
+    if (lambda_config := config.get(CONF_SERVICE_LAMBDA)) is not None:
+        lambda_ = await cg.process_lambda(
+            lambda_config,
+            [(cg.std_string, "keys"), (cg.uint8, "partition")],
+            return_type=None,
+        )
+        cg.add(var.set_service_lambda(lambda_))
+
+    if (auth := config.get(CONF_AUTH)) is not None:
+        if auth[CONF_ENCRYPTION]:
+            cg.add_define("USE_WEBKEYPAD_ENCRYPTION")
+        cg.add(
+            var.set_auth(
+                auth[CONF_USERNAME], auth[CONF_PASSWORD], auth[CONF_ENCRYPTION]
+            )
+        )
+
+    embedded_js = _get_embedded_js(config)
+    # The index page is so short that compressing it gains nothing.
+    _add_resource(
+        "INDEX_HTML", _build_index_html(config, embedded_js is not None), compress=False
+    )
+    if embedded_js is not None:
+        cg.add_define("USE_WEBKEYPAD_JS_INCLUDE")
+        _add_resource("JS_INCLUDE", embedded_js)
     if CONF_CSS_INCLUDE in config:
         cg.add_define("USE_WEBKEYPAD_CSS_INCLUDE")
-        path = CORE.relative_config_path(config[CONF_CSS_INCLUDE])
-        with open(file=path, encoding="utf-8") as css_file:
-            add_resource_as_progmem("CSS_INCLUDE", css_file.read())
-            
-    if  config[CONF_JSLOCAL]:
-        cg.add_define("USE_WEBKEYPAD_JS_INCLUDE")
-        path = CORE.relative_config_path(config[CONF_JSLOCAL])
-        with open(file=path, encoding="utf-8") as js_file:
-            add_resource_as_progmem("JS_INCLUDE", js_file.read())  
-            
-    if (CONF_JS_URL in config and config[CONF_JS_URL] and config[CONF_LOCAL]) and not config[CONF_JSLOCAL]:
-        cg.add_define("USE_WEBKEYPAD_JS_INCLUDE")
-        response = requests.get(config[CONF_JS_URL])
-        add_resource_as_progmem("JS_INCLUDE", response.text)   
-        
-    if CONF_JS_INCLUDE in config and not config[CONF_JSLOCAL]:
-        cg.add_define("USE_WEBKEYPAD_JS_INCLUDE")
-        path = CORE.relative_config_path(config[CONF_JS_INCLUDE])
-        with open(file=path, encoding="utf-8") as js_file:
-            add_resource_as_progmem("JS_INCLUDE", js_file.read())
+        _add_resource("CSS_INCLUDE", _read_file(config[CONF_CSS_INCLUDE]))
+    if (keypad_config := _get_keypad_config(config)) is not None:
+        cg.add_define("USE_WEBKEYPAD_CONFIG_INCLUDE")
+        # Sent as part of an event, so it can't be compressed.
+        _add_resource(
+            "CONFIG_INCLUDE", json.dumps(yaml.safe_load(keypad_config)), compress=False
+        )
 
-    if CONF_CONFIG in config and config[CONF_CONFIG]:
-        with open( CORE.relative_config_path(config[CONF_CONFIG]),'r') as file:
-            configuration = yaml.safe_load(file)
-        add_resource_as_progmem("CONFIG_INCLUDE", json.dumps(configuration), False)
-          
-    cg.add(var.set_include_internal(config[CONF_INCLUDE_INTERNAL]))
-       
-    if CONF_KEYPAD_URL in config and config[CONF_KEYPAD_URL]:
-        response = requests.get(config[CONF_KEYPAD_URL])
-        configuration = yaml.safe_load(response.text)
-        add_resource_as_progmem("CONFIG_INCLUDE", json.dumps(configuration), False)        
-       
-
-    if CORE.using_arduino:
-        if CORE.is_esp32:        
-            cg.add_library("Update", None)     
-            
-    if (sorting_group_config := config.get(CONF_SORTING_GROUPS)) is not None:
+    if (sorting_groups := config.get(CONF_SORTING_GROUPS)) is not None:
         cg.add_define("USE_WEBSERVER_SORTING")
-        add_sorting_groups(var, sorting_group_config)
+        for group in sorting_groups:
+            cg.add(
+                var.add_sorting_group(
+                    _sorting_group_hash(group[CONF_ID]),
+                    group[CONF_NAME],
+                    group.get(CONF_SORTING_WEIGHT, DEFAULT_SORTING_WEIGHT),
+                )
+            )
 
-    # src=os.path.join(pathlib.Path(__file__).parent.resolve(),"mongoose/mongoose.h")
-    # dst=CORE.relative_build_path("src/esphome/components/mg_lib/mongoose.h")
-    # if os.path.isfile(src) and not os.path.isfile(dst):
-    #     copy_file_if_changed(src,dst)
-    # src=os.path.join(pathlib.Path(__file__).parent.resolve(),"mongoose/mongoose.c")
-    
-    #remove old version file
-    dst=CORE.relative_build_path("src/mongoose.c")
-    if os.path.isfile(dst):
-          os.remove(dst)
+    _remove_old_mongoose_source()
