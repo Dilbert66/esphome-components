@@ -1225,7 +1225,7 @@ void vistaECPHome::update()
 
 #ifdef ESP32
   static unsigned long checkTime = millis();
-  if (millis() - checkTime > 10000)
+  if (millis() - checkTime > 60000)
   {
     checkTime = millis();
     UBaseType_t uxHighWaterMark = uxTaskGetStackHighWaterMark(NULL);

@@ -58,13 +58,13 @@ extern std::function<void(const std::string &, JsonObject)> mqtt_callback;
 const char setalarmcommandtopic[] PROGMEM = "/alarm/set";
 #endif
 
-typedef struct
+struct cmdCountType
 {
   byte lbcount = 0;
   byte bcount = 0;
   byte ccount = 0;
   byte ecount = 0;
-} cmdCountType;
+};
 
 // ---- Texts of the emulated LCD keypad ----
 
