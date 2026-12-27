@@ -1,5 +1,6 @@
 #include "dscKeybus.h"
 #ifdef SERIALDEBUGCOMMANDS
+static Print *stream = &Serial;
 /*
     DSC Keybus Interface
 

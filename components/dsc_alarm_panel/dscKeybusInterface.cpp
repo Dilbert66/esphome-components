@@ -18,6 +18,7 @@
   */
 
 #include "dscKeybus.h"
+#include "esphome/core/log.h"
 #if not defined(IRAM_ATTR)
 #define IRAM_ATTR
 #endif
@@ -212,23 +213,23 @@ firstrun=false;
 
 void dscKeybusInterface::stop() {
 
-   #if defined(ESP8266)
-  timer1_disable();
-  timer1_detachInterrupt();
-  #elif defined(ESP32)
-    #if defined(USE_ESP_IDF_TIMER)
-    gptimer_del_timer(gptimer);
-   #else
-    timerEnd(timer1);
-   #endif 
-  #endif // ESP32
-
-#if defined(USE_ESP_IDF)
+  // Stops the clock interrupt first, because it uses the timer
+#if defined(USE_ESP_IDF) or defined(ESP32)
   gpio_intr_disable((gpio_num_t) dscClockPin);
   gpio_isr_handler_remove((gpio_num_t) dscClockPin);
 #else
-  // Disables the Keybus clock pin interrupt
   detachInterrupt(digitalPinToInterrupt(dscClockPin));
+#endif
+
+#if defined(ESP8266)
+  timer1_disable();
+  timer1_detachInterrupt();
+#elif defined(USE_ESP_IDF_TIMER)
+  gptimer_stop(gptimer);
+  gptimer_disable(gptimer);
+  gptimer_del_timer(gptimer);
+#elif defined(ESP32)
+  timerEnd(timer1);
 #endif
 
   // Resets the panel capture data and counters
@@ -414,7 +415,12 @@ bool dscKeybusInterface::handleModule() {
 
 // Sets up writes for multiple keys sent as a char array
 void dscKeybusInterface::write(const char * receivedKeys, int partition) {
-  for (uint8_t x = 0; x < strlen(receivedKeys); x++) {
+  const size_t count = strlen(receivedKeys);
+  if (!queueHasRoom(count)) {
+    ESP_LOGE("dscKeybus", "Not sending %u keys: the queue is full", (unsigned) count);
+    return;
+  }
+  for (size_t x = 0; x < count; x++) {
     write(receivedKeys[x],partition);
   }
 }
@@ -934,6 +940,7 @@ dscKeybusInterface::dscClockInterrupt()
 void
 IRAM_ATTR
 dscKeybusInterface::writeCharsToQueue(byte * keys,byte partition, byte len, bool alarm) {
+  if (len > sizeof(writeQueue[0].data) || (inIdx + 1) % writeQueueSize == outIdx) return; // doesn't fit
   writeQueueType req;
   req.len = len;
  //memcpy(req.data,keys,len);

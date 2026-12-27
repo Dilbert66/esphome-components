@@ -42,7 +42,7 @@ void dscKeybusInterface::resetStatus() {
     armedChanged[partition] = true;
     alarmChanged[partition] = true;
     fireChanged[partition] = true;
-    disabled[partition] = true;
+    disabledChanged[partition] = true;
   }
   openZonesStatusChanged = true;
   alarmZonesStatusChanged = true;
@@ -576,8 +576,7 @@ void dscKeybusInterface::processPanel_0xE6_0x1A() {
 void dscKeybusInterface::processPanel_0xEB() {
   if (!validCRC()) return;
   if (dscPartitions < 3) return;
-  if (panelData[6] == 0 && panelData[7] == 0) 
-    processTime(3);
+  processTime(3);
 
   byte partition;
   switch (panelData[2]) {
@@ -592,7 +591,7 @@ void dscKeybusInterface::processPanel_0xEB() {
     default: partition = 0; break;
   }
 
-  switch (panelData[7] & 0x07) {
+  switch (panelData[7]) {
     case 0x00: processPanelStatus0(partition, 8); break;
     case 0x01: processPanelStatus1(partition, 8); break;
     case 0x02: processPanelStatus2(partition, 8); break;
@@ -672,7 +671,7 @@ void dscKeybusInterface::processPanelStatus0(byte partition, byte panelByte) {
   }
 
   // Processes partition-specific status
-  if (partition > dscPartitions) return;  // Ensures that only the configured number of partitions are processed
+  if (partition == 0 || partition > dscPartitions) return;  // Ensures that only the configured number of partitions are processed
   byte partitionIndex = partition - 1;
 
   // Disarmed
@@ -959,8 +958,6 @@ void dscKeybusInterface::processAlarmZones(byte panelByte, byte startByte, byte 
 void dscKeybusInterface::processAlarmZonesStatus(byte zonesByte, byte zoneCount, byte writeValue) {
   byte zonesRange = zonesByte;
   if (zonesRange >= 4) zonesRange -= 4;
-
-  bitWrite(alarmZones[zonesByte], (zoneCount - (zonesRange * 8)), writeValue);
 
   if (bitRead(alarmZones[zonesByte], (zoneCount - (zonesRange * 8))) != writeValue) {
     bitWrite(alarmZones[zonesByte], (zoneCount - (zonesRange * 8)), writeValue);

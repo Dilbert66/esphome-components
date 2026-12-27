@@ -48,12 +48,12 @@ CONF_WEB_KEYPAD="web_keypad"
 
 BINARY_SENSOR_TYPE_ID_REGEX = r"^(tr|tr_\d+|bat|ac|rdy_\d+|arm_\d+|al_\d+|fa_\d+|chm_\d+|r\d+|z\d+)$"
 BINARY_SENSOR_TYPE_ID_DESCRIPTION = "tr, tr_<digits>, bat, ac, rdy_<digits>, arm_<digits>, al_<digits>, fa_<digits>, chm_<digits>, r<digits>, z<digits>"
-TEXT_SENSOR_TYPE_ID_REGEX = r"^(ss|zs|tr_msg|evt|ps_\d+|msg_\d+|ln1_\d+|ln2_\d+|bp_\d+|za_\d+|user_\d+)$"
-TEXT_SENSOR_TYPE_ID_DESCRIPTION = "ss, zs, tr_msg, evt, ps_<digits>, msg_<digits>, ln1_<digits>, ln2_<digits>, bp_<digits>, za_<digits>, user_<digits>"
+TEXT_SENSOR_TYPE_ID_REGEX = r"^(ss|zs|tr_msg|evt|ps_\d+|msg_\d+|ln1_\d+|ln2_\d+|bp_\d+|za_\d+|user_\d+|kp_\d+|kb)$"
+TEXT_SENSOR_TYPE_ID_DESCRIPTION = "ss, zs, tr_msg, evt, ps_<digits>, msg_<digits>, ln1_<digits>, ln2_<digits>, bp_<digits>, za_<digits>, user_<digits>, kp_<digits>, kb"
 
 VALID_PINS = {
     "esp32": {
-        "bidir": {0, 1, 2, 3, 4, 5 , 6, 7, 8, 12, 13, 14, 15, 17, 18, 19, 21, 22, 23, 25, 26, 27, 32, 33},
+        "bidir": {0, 1, 2, 3, 4, 5, 12, 13, 14, 15, 17, 18, 19, 21, 22, 23, 25, 26, 27, 32, 33},
         "rx_only": {34, 35, 36, 39},
     },
     "esp8266": {
@@ -97,16 +97,16 @@ CONFIG_SCHEMA = cv.Schema(
     {
     cv.GenerateID(): cv.declare_id(AlarmComponent),
     cv.Optional(CONF_ACCESSCODE, default=""): cv.string  ,
-    cv.Optional(CONF_MAXZONES, default=""): cv.int_, 
+    cv.Optional(CONF_MAXZONES, default=32): cv.int_, 
     cv.Optional(CONF_USERCODES, default=""): cv.string, 
-    cv.Optional(CONF_DEFAULTPARTITION, default=""): cv.int_, 
-    cv.Optional(CONF_DEBUGLEVEL, default=""): cv.int_, 
+    cv.Optional(CONF_DEFAULTPARTITION, default=1): cv.int_, 
+    cv.Optional(CONF_DEBUGLEVEL, default=0): cv.int_, 
     cv.Optional(CONF_READPIN, default="255"): _validate_pins_for_chip(rx_pin=True),
     cv.Optional(CONF_WRITEPIN, default="255"): _validate_pins_for_chip(rx_pin=False), 
     cv.Optional(CONF_CLOCKPIN, default="255"):  _validate_pins_for_chip(rx_pin=True),
     cv.Optional(CONF_INVERT_WRITE, default='true'): cv.boolean,
-    cv.Optional(CONF_EXPANDER1, default=0): cv.int_, 
-    cv.Optional(CONF_EXPANDER2, default=0): cv.int_, 
+    cv.Optional(CONF_EXPANDER1, default=0): cv.one_of(0, 9, 10, 11, 12, 13, 14, 16, int=True), 
+    cv.Optional(CONF_EXPANDER2, default=0): cv.one_of(0, 9, 10, 11, 12, 13, 14, 16, int=True), 
     cv.Optional(CONF_REFRESHTIME):cv.int_,
     cv.Optional(CONF_TROUBLEFETCHCMD):cv.string,
     cv.Optional(CONF_TROUBLEFETCH):cv.boolean,

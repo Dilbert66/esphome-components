@@ -90,10 +90,10 @@ const byte dscReadSize = 16;
 
 #if defined(ESP32) 
 const byte maxModules = 4;
-const byte writeQueueSize=20; //zone pending update queue
+const byte writeQueueSize=64; //zone pending update queue
 #else
 const byte maxModules = 4;
-const byte writeQueueSize=20; //zone pending update queue
+const byte writeQueueSize=64; //zone pending update queue
 #endif
 
 const byte partitionToBits[]={0,9,17,57,65,9,17,57,65};
@@ -260,8 +260,8 @@ class dscKeybusInterface {
     //start expander
     void setZoneFault(byte zone,bool fault) ;
     void setDateTime(unsigned int year,byte month,byte day,byte hour, byte minute);
-    void setLCDReceive(byte len,byte partition=-1);
-    void setLCDSend(byte partition=-1,bool sendhash=false);    
+    void setLCDReceive(byte len,byte partition=0);
+    void setLCDSend(byte partition=0,bool sendhash=false);    
     void addEmulatedZone(byte address);
     void removeEmulatedZone(byte address);
     void addModule(byte address); //add zone expanders
@@ -517,6 +517,7 @@ class dscKeybusInterface {
     volatile  bool writeDataPending;
      writeQueueType writeQueue[writeQueueSize];
      void writeCharsToQueue(byte* keys,byte partition=1,byte len=1,bool alarm=false);
+    bool queueHasRoom(size_t keys) { return (inIdx + writeQueueSize - outIdx) % writeQueueSize + keys < writeQueueSize; }
     byte getWriteBitFromPartition(byte partition);
     //end new command handling    
 

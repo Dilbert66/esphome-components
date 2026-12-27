@@ -86,16 +86,16 @@ const char om0[] PROGMEM = "Press # to exit";
 const char om1[] PROGMEM = "O/P 1";
 const char om2[] PROGMEM = "O/P 2";
 
-// *2 trouble menu. The items marked with * have a submenu.
+// *2 trouble menu, with the key that opens each item. The items marked with * have a submenu.
 const char tm0[] PROGMEM = "Press # to exit";
-const char tm1[] PROGMEM = "Service Required *";
-const char tm2[] PROGMEM = "AC Failure";
-const char tm3[] PROGMEM = "Tel Line Trouble";
-const char tm4[] PROGMEM = "Comm Failure";
-const char tm5[] PROGMEM = "Zone Fault *";
-const char tm6[] PROGMEM = "Zone Tamper *";
-const char tm7[] PROGMEM = "Low Battery *";
-const char tm8[] PROGMEM = "System Time";
+const char tm1[] PROGMEM = "1 Service Req *";
+const char tm2[] PROGMEM = "2 AC Failure";
+const char tm3[] PROGMEM = "3 Tel Line Trbl";
+const char tm4[] PROGMEM = "4 Comm Failure";
+const char tm5[] PROGMEM = "5 Zone Fault *";
+const char tm6[] PROGMEM = "6 Zone Tamper *";
+const char tm7[] PROGMEM = "7 Low Battery *";
+const char tm8[] PROGMEM = "8 System Time";
 
 // *2 1 service required menu
 const char sm0[] PROGMEM = "Press # to exit";
@@ -394,7 +394,7 @@ private:
   const char *userCodes = nullptr;              // names of the access codes, "1:Bob,2:Alice"
   uint32_t refreshTimeSetting = 10 * 60 * 1000; // milliseconds - 10 minutes
   bool troubleFetch = false;                    // read the trouble menus when the trouble light changes
-  const char *fetchCmd = "*21#7#5#6##";         // keys that do that
+  const char *fetchCmd = "*21#7#5#6#777###";    // keys that do that; 777 = low battery zones, keypads, keyfobs
   uint8_t expanderAddr1 = 0;
   uint8_t expanderAddr2 = 0;
 
@@ -429,6 +429,10 @@ private:
   byte previousSystem0 = 0, previousSystem1 = 0;
   bool system0Changed = false, system1Changed = false;
   unsigned long lastTroubleLightTime = 0;
+  std::string lastKeyfobBattery = "-"; // last published low battery keyfob list ("-" = never published)
+  unsigned long keypressTime = 0;      // when the last key was published to kp_1
+  byte keypressLastKey = 0;            // for the debounce
+  bool keypressPending = false;        // kp_1 holds a key that has to be reset
   bool relayStatus[16] = {}, previousRelayStatus[16] = {};
   bool extendedBufferFlag = false; // the panel sends extended (0xEB/0xEC) events
   std::string eventStatusMsg;      // event message being built
@@ -489,6 +493,7 @@ private:
 
   void resetBeepsAfterTimeout();
   void refreshPeriodically();
+  void clearKeypressAfterTimeout();
   bool canFetchTroubles();
   void fetchTroubles(const char *keys);
   bool processPanelCommand();
@@ -501,6 +506,9 @@ private:
   void publishZoneSummary();
   void publishTroubleSummary();
   void processModuleCommand();
+  void processModuleKeys();
+  void publishLowBatteryKeyfobs();
+  void clearStaleTroubleFlags(byte troubles);
   void logPanelCommand();
   void printPacket(const char *label, char cmd, volatile byte cbuf[], int len, bool hideData);
 

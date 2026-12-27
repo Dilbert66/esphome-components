@@ -90,9 +90,12 @@ constexpr byte KP_USER_MENU = 0xA9;
 constexpr byte KP_ENTER_DATE_TIME = 0xAA;
 constexpr byte KP_ENTER_AUTO_ARM_TIME = 0xAB;
 constexpr byte KP_OUTPUT_MENU = 0xB2;
+constexpr byte KP_TAMPERED_ZONES = 0xB9;
 constexpr byte KP_LOW_BATTERY_ZONES = 0xBA;
 constexpr byte KP_FAULTED_ZONES = 0xC6;
 constexpr byte KP_SERVICE_MENU = 0xC8;
+constexpr byte KP_LOW_BATTERY_KEYPADS = 0xD0;
+constexpr byte KP_LOW_BATTERY_KEYFOBS = 0xD1;
 constexpr byte KP_ZONE_OPTIONS = 0xEE;
 
 // partitionType::responseStatus value: '#' was sent, so ignore the first menu response that follows
@@ -122,6 +125,14 @@ constexpr unsigned long CONNECT_TIMEOUT = 15000;     // report the panel as offl
 constexpr unsigned long FIRST_REFRESH_DELAY = 10000; // after start: publish everything
 constexpr unsigned long FIRST_TROUBLE_FETCH_DELAY = 20000; // after start: ask the panel for its troubles
 constexpr unsigned long TROUBLE_FETCH_INTERVAL = 20000;    // minimum time between fetches when the light changes
+constexpr unsigned long TROUBLE_DETAIL_INTERVAL = 900000;  // refresh the zone/keyfob lists while troubles 5-7 are on
+constexpr unsigned long KEYPRESS_CLEAR_TIME = 2000;        // reset the keypress sensor to ""
+constexpr unsigned long KEYPRESS_DEBOUNCE = 1500;          // the same key repeated within this time is ignored
+
+// Trouble menu (*2) bits in system0
+constexpr byte TROUBLE_ZONE_FAULT = 0x10;
+constexpr byte TROUBLE_ZONE_TAMPER = 0x20;
+constexpr byte TROUBLE_LOW_BATTERY = 0x40;
 
 // Lets other tasks run, so that long processing doesn't trip the watchdog.
 void yieldToSystem()
@@ -928,6 +939,9 @@ void DSCkeybushome::processMenu(byte key, byte partition)
   case KP_ALARM_MEMORY:
   case KP_LOW_BATTERY_ZONES:
   case KP_FAULTED_ZONES:
+  case KP_TAMPERED_ZONES:
+  case KP_LOW_BATTERY_KEYPADS:
+  case KP_LOW_BATTERY_KEYFOBS:
     if (key == '>')
       selection = getNextOption(selection);
     else if (key == '<')
@@ -1380,6 +1394,7 @@ void DSCkeybushome::update()
     startKeybus();
 
   resetBeepsAfterTimeout();
+  clearKeypressAfterTimeout();
   refreshPeriodically();
 
   if (dsc.loop() || forceRefresh) // a valid Keybus command has been read, or everything has to be published
@@ -1415,8 +1430,28 @@ void DSCkeybushome::refreshPeriodically()
   forceRefresh = true;
   if (dsc.trouble && !dsc.alarm[defaultPartition - 1] && canFetchTroubles())
   {
-    ESP_LOGD(TAG, "Periodic trouble flag fetch...");
-    fetchTroubles("*2##");
+    static byte lastFetchedSystem0 = 0;
+    static unsigned long lastDetailFetch = 0;
+    if (system0 != 0 && system0 != lastFetchedSystem0)
+    {
+      // The trouble list changed while the trouble light was already on, so troubleChanged didn't fetch it
+      lastFetchedSystem0 = system0;
+      lastDetailFetch = millis();
+      ESP_LOGD(TAG, "Trouble list changed (%02X), fetching details...", system0);
+      fetchTroubles(fetchCmd);
+    }
+    else if ((system0 & (TROUBLE_ZONE_FAULT | TROUBLE_ZONE_TAMPER | TROUBLE_LOW_BATTERY)) &&
+             millis() - lastDetailFetch > TROUBLE_DETAIL_INTERVAL)
+    {
+      lastDetailFetch = millis();
+      ESP_LOGD(TAG, "Refreshing trouble details...");
+      fetchTroubles(fetchCmd);
+    }
+    else
+    {
+      ESP_LOGD(TAG, "Periodic trouble flag fetch...");
+      fetchTroubles("*2##");
+    }
   }
 }
 
@@ -1548,6 +1583,9 @@ void DSCkeybushome::publishPowerAndTrouble()
   {
     dsc.troubleChanged = false;
     publishPanelStatus(FC(TRSTATUS), dsc.trouble, 0);
+    // The library only reads the trouble light while partition 1 is disarmed and in no menu (status 01-03)
+    if (!dsc.trouble && dsc.status[0] <= 0x03)
+      clearStaleTroubleFlags(0); // no troubles at all
 
     if (!forceRefresh && !dsc.alarm[defaultPartition - 1] && canFetchTroubles() &&
         millis() - lastTroubleLightTime > TROUBLE_FETCH_INTERVAL)
@@ -1731,7 +1769,9 @@ void DSCkeybushome::publishTroubleSummary()
 // Processes a message that a module (keypad, expander, wireless receiver) sent to the panel.
 void DSCkeybushome::processModuleCommand()
 {
-  if (dsc.panelData[0] == 0x41) // battery status of wireless zones 1-32: a 0 bit marks a change
+  processModuleKeys();
+
+  if (dsc.moduleCmd == 0x41) // battery status of wireless zones 1-32: a 0 bit marks a change
   {
     for (byte group = 0; group < 4; group++)
     {
@@ -1755,6 +1795,57 @@ void DSCkeybushome::processModuleCommand()
     const bool hasKeys = dsc.moduleCmd == 0x05 || dsc.moduleCmd == 0x70 || dsc.moduleCmd == 0x0A;
     printPacket("Module", dsc.moduleCmd, dsc.moduleData, 16, debug < 4 && hasKeys);
   }
+}
+
+// Publishes the arm/disarm and alarm keys that keypads and wireless keys send to the panel, to the kp_1 sensor.
+// Only partition 1 is covered. The arm and alarm keys that this component sends itself can show up here too.
+// The panel sends no event for an arm attempt that it refuses (zone open), so this is the only way to see it.
+void DSCkeybushome::processModuleKeys()
+{
+  const char *name = nullptr;
+  byte key = dsc.moduleData[0];
+  switch (key) // keypad alarm keys are sent in the first byte
+  {
+  case 0xBB: name = "fire"; break;
+  case 0xDD: name = "aux"; break;
+  case 0xEE: name = "panic"; break;
+  }
+
+  if (!name && (dsc.moduleCmd == 0x05 || dsc.moduleCmd == 0x0A || dsc.moduleCmd == 0x0F || dsc.moduleCmd == 0x27 ||
+                dsc.moduleCmd == 0x2D || dsc.moduleCmd == 0x3E))
+  {
+    key = dsc.moduleData[2]; // partition 1 key
+    switch (key)
+    {
+    case 0xAF: name = "stay"; break;
+    case 0xB1: name = "away"; break;
+    case 0xB6: name = "night"; break;
+    case 0xDF: name = "global_stay"; break;
+    case 0x6E: name = "global_away"; break;
+    case 0x46: name = "wireless_disarm"; break;
+    case 0xF2: name = "global_disarm"; break;
+    }
+  }
+
+  if (!name || (key == keypressLastKey && millis() - keypressTime < KEYPRESS_DEBOUNCE))
+    return;
+  std::string text = name;
+  publishTextState("kp", 1, &text);
+  ESP_LOGI(TAG, "Keypress detected: %s (%02X)", name, key);
+  keypressLastKey = key;
+  keypressTime = millis();
+  keypressPending = true;
+}
+
+// Resets the keypress sensor, so that the same key pressed again is a new state change.
+void DSCkeybushome::clearKeypressAfterTimeout()
+{
+  if (!keypressPending || millis() - keypressTime <= KEYPRESS_CLEAR_TIME)
+    return;
+  std::string empty;
+  publishTextState("kp", 1, &empty);
+  keypressPending = false;
+  keypressLastKey = 0;
 }
 
 void DSCkeybushome::logPanelCommand()
@@ -2128,18 +2219,44 @@ bool DSCkeybushome::showMenuPage(byte partition, bool statusChanged, bool force,
 
   case KP_LOW_BATTERY_ZONES:
   case KP_FAULTED_ZONES:
+  case KP_TAMPERED_ZONES:
     if (selection == SELECTION_NONE ||
-        (ps.responseStatus != KP_LOW_BATTERY_ZONES && ps.responseStatus != KP_FAULTED_ZONES))
+        (ps.responseStatus != KP_LOW_BATTERY_ZONES && ps.responseStatus != KP_FAULTED_ZONES &&
+         ps.responseStatus != KP_TAMPERED_ZONES))
       return false;
     if (selection == 0 || statusChanged)
       selection = getNextOption(0);
     if (selection > 0 && selection <= maxZones)
       lcd.line2 = zoneLabel(selection, "%02d (%s)", "%02d");
     else if (status == KP_LOW_BATTERY_ZONES)
-      lcd.set(FCS("There are no"), FCS("low battery zones"));
+      lcd.set(FCS("No low bat zones"), FCS("7=next  #=exit")); // 7 again opens the keypads, then the keyfobs
+    else if (status == KP_TAMPERED_ZONES)
+      lcd.set(FCS("There are no"), FCS("zone tampers"));
     else
       lcd.set(FCS("There are no"), FCS("zone faults"));
     break;
+
+  case KP_LOW_BATTERY_KEYPADS: // the keypad lights are the device numbers, like the zones in the menus above
+  case KP_LOW_BATTERY_KEYFOBS:
+  {
+    if (selection == SELECTION_NONE || ps.responseStatus != status)
+      return false; // wait for the lights of this menu, not the previous one
+    const bool fobs = status == KP_LOW_BATTERY_KEYFOBS;
+    if (selection == 0 || statusChanged)
+      selection = getNextOption(0);
+    if (selection > 0 && selection <= 16)
+    {
+      char s[20];
+      snprintf(s, sizeof(s), "%s %02d", fobs ? "Keyfob" : "Keypad", selection);
+      lcd.line1 = fobs ? FCS("Keyfobs low bat <>") : FCS("Keypads low bat <>");
+      lcd.line2 = s;
+    }
+    else if (fobs)
+      lcd.set(FCS("No low bat fobs"), FCS("# = exit"));
+    else
+      lcd.set(FCS("No low bat kpads"), FCS("7=next  #=exit"));
+    break;
+  }
 
   case KP_MAIN_MENU:
     if (selection == 0 || statusChanged)
@@ -2253,6 +2370,7 @@ void DSCkeybushome::processStatus()
     {
       system0 = dsc.panelData[4];
       system0Changed = true;
+      clearStaleTroubleFlags(system0);
     }
     if (dsc.panelData[3] == KP_SERVICE_MENU)
     {
@@ -2370,6 +2488,8 @@ void DSCkeybushome::processExtendedStatus()
 // startByte the first of the 4 bytes in dsc.panelData and group the first byte to fill in programZones.
 void DSCkeybushome::processMenuResponse(byte partition, byte status, byte startByte, byte group)
 {
+  if (partition > dscPartitions)
+    return;
   byte &responseStatus = partitionStatus[partition - 1].responseStatus;
   if (responseStatus == RESPONSE_SKIP_NEXT)
     status = 0;
@@ -2384,6 +2504,64 @@ void DSCkeybushome::processMenuResponse(byte partition, byte status, byte startB
   case KP_LOW_BATTERY_ZONES:
     forEachMenuZone(partition, [](sensorObjType &z, bool listed) { z.battery_low = listed; });
     break;
+  case KP_TAMPERED_ZONES: forEachMenuZone(partition, [](sensorObjType &z, bool listed) { z.tamper = listed; }); break;
+  case KP_LOW_BATTERY_KEYFOBS: publishLowBatteryKeyfobs(); break;
+  }
+}
+
+// Publishes the wireless keys (keyfobs 1-16) listed in the low battery keyfobs menu, as "2" or "2,5".
+void DSCkeybushome::publishLowBatteryKeyfobs()
+{
+  std::string list;
+  for (byte key = 0; key < 16; key++)
+  {
+    if (bitRead(programZones[key / 8], key % 8))
+    {
+      if (!list.empty())
+        list += ",";
+      list += std::to_string(key + 1);
+    }
+  }
+  if (list == lastKeyfobBattery)
+    return;
+  lastKeyfobBattery = list;
+  publishTextState("kb", 0, &list);
+  ESP_LOGI(TAG, "Low battery wireless keys: %s", list.empty() ? "none" : list.c_str());
+}
+
+// Clears the zone fault, tamper and low battery flags (and the keyfob list) whose trouble is no longer reported
+// in the trouble menu bits. The menus are only read while their trouble is on, so they can't clear the last one.
+void DSCkeybushome::clearStaleTroubleFlags(byte troubles)
+{
+  bool changed = false;
+  for (auto &z : zoneStatus)
+  {
+    if (!(troubles & TROUBLE_ZONE_FAULT) && z.fault)
+    {
+      z.fault = false;
+      changed = true;
+    }
+    if (!(troubles & TROUBLE_ZONE_TAMPER) && z.tamper)
+    {
+      z.tamper = false;
+      changed = true;
+    }
+    if (!(troubles & TROUBLE_LOW_BATTERY) && z.battery_low)
+    {
+      z.battery_low = false;
+      changed = true;
+    }
+  }
+  if (!(troubles & TROUBLE_LOW_BATTERY) && !lastKeyfobBattery.empty())
+  {
+    lastKeyfobBattery.clear();
+    publishTextState("kb", 0, &lastKeyfobBattery);
+    changed = true;
+  }
+  if (changed)
+  {
+    dsc.statusChanged = true;
+    ESP_LOGI(TAG, "Cleared resolved trouble flags (troubles=%02X)", troubles);
   }
 }
 
@@ -2487,7 +2665,7 @@ void DSCkeybushome::processBeeps19(byte beepByte, byte partitionByte)
   dsc.pending70 = false;
   dsc.statusChanged = true;
   beeps = dsc.panelData[beepByte] / 2;
-  for (byte partition = 0; partition <= 7; partition++)
+  for (byte partition = 0; partition < dscPartitions; partition++)
   {
     if (bitRead(dsc.panelData[partitionByte], partition))
       publishBeepsAndReload(partition);
@@ -2602,7 +2780,8 @@ void DSCkeybushome::publishEvent(byte partition, bool showEvent)
     return;
 
   std::string state;
-  getPartitionStatus(partition - 1, state);
+  if (partition <= dscPartitions)
+    getPartitionStatus(partition - 1, state);
 #ifdef USE_JSON_EVENT
   eventStatusMsg.append(",\"status\":").append(jsonString(state));
   eventStatusMsg.append(",\"partition\":").append(std::to_string(partition)).append("}");

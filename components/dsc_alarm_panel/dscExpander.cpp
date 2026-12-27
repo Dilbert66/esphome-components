@@ -83,7 +83,7 @@ zoneMaskType dscKeybusInterface::getUpdateMask(byte address) {
   //11111111 1 11111111 11111111 10111111 11111111 version 2 zone 9 -16
   //11111111 1 11111111 11111111 11101111 11111111  version 2 system zone 27-32
 
-  zoneMaskType zm;
+  zoneMaskType zm = {0, 0};
   switch (address) {
   case 9:
     zm.idx = 2;
