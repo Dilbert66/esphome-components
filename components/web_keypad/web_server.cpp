@@ -482,24 +482,24 @@ void WebServer::reply_status_(mg_connection *c, bool ok) {
 }
 
 void WebServer::reply_json_(mg_connection *c, const char *json, size_t len) {
+  const ProgmemStr headers = ESPHOME_F("HTTP/1.1 200 OK\r\n"
+                                       "Content-Type: application/json\r\n"
+                                       "Access-Control-Allow-Origin: *\r\n");
 #ifdef USE_WEBKEYPAD_ENCRYPTION
-  std::string encrypted;
   if (this->credentials_.crypt) {
     if (c->is_authenticated) {
       // This is an event stream, it does not take requests.
       reply_status_(c, false);
       return;
     }
-    encrypted = this->encrypt_(json, len);
-    json = encrypted.data();
-    len = encrypted.size();
+    send_headers(c, headers, encrypted_size(len));
+    if (!this->send_encrypted_(c, json, len))
+      c->is_closing = 1;
+    c->is_resp = 0;
+    return;
   }
 #endif
-  send_headers(c,
-               ESPHOME_F("HTTP/1.1 200 OK\r\n"
-                         "Content-Type: application/json\r\n"
-                         "Access-Control-Allow-Origin: *\r\n"),
-               len);
+  send_headers(c, headers, len);
   send_data(c, json, len);
   c->is_resp = 0;
 }

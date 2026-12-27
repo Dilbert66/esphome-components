@@ -70,8 +70,9 @@ void WebServer::send_config_event_(mg_connection *c, const char *name, const cha
                                    uint32_t id, uint32_t retry) const {
 #ifdef USE_WEBKEYPAD_ENCRYPTION
   if (encrypt && this->credentials_.crypt) {
-    const std::string encrypted = this->encrypt_(data, len);
-    send_event(c, name, encrypted.data(), encrypted.size(), id, retry);
+    if (!reserve_send(c, event_overhead(retry) + encrypted_size(len)) || !send_event_head(c, name, id, retry) ||
+        !this->send_encrypted_(c, data, len) || !send_event_end(c))
+      c->is_closing = 1;  // see send_event()
     return;
   }
 #endif

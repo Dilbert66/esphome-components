@@ -43,13 +43,21 @@ static_assert(sizeof(ConnectionState) <= MG_DATA_SIZE, "mongoose user data area 
 
 inline ConnectionState &connection_state(mg_connection *c) { return *reinterpret_cast<ConnectionState *>(c->data); }
 
+/// Make room for `len` more bytes to send. Without this the buffer grows with each part, and for a moment there are two
+/// copies of it each time. Returns false when there is not enough memory.
+bool reserve_send(mg_connection *c, size_t len);
 /// Send a block. `data` may point to flash.
 bool send_data(mg_connection *c, const void *data, size_t len);
 /// Send a text that is in flash.
 bool send_flash(mg_connection *c, ProgmemStr text);
 /// Send a status line with headers, followed by the common headers and the empty line.
 void send_headers(mg_connection *c, ProgmemStr headers, size_t content_length);
-/// Send one server-sent event. `data` may point to flash. The id and retry fields are left out when `retry` is 0.
+/// Room that an event needs besides its data: up to 50 bytes for the id and retry fields, and 32 for the others.
+static constexpr size_t event_overhead(uint32_t retry) { return retry != 0 ? 82 : 32; }
+/// Send the parts of a server-sent event around its data. The id and retry fields are left out when `retry` is 0.
+bool send_event_head(mg_connection *c, const char *name, uint32_t id, uint32_t retry);
+bool send_event_end(mg_connection *c);
+/// Send one server-sent event. `data` may point to flash.
 void send_event(mg_connection *c, const char *name, const char *data, size_t len, uint32_t id = 0, uint32_t retry = 0);
 
 #ifdef MG_MAX_CONNECTIONS

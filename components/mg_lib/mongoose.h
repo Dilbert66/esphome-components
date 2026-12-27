@@ -2781,7 +2781,7 @@ int mg_rsa_crt_sign(const uint8_t *em, size_t em_len,
 
 struct mg_tls_ctx {
   int dummy;
-#ifdef MBEDTLS_SSL_SESSION_TICKETS
+#if defined(MBEDTLS_SSL_SESSION_TICKETS) && defined(MBEDTLS_SSL_SRV_C)  //dilbert66: server only
   mbedtls_ssl_ticket_context tickets;
 #endif
 };
@@ -2792,7 +2792,7 @@ struct mg_tls {
   mbedtls_pk_context pk;    // Private key context
   mbedtls_ssl_context ssl;  // SSL/TLS context
   mbedtls_ssl_config conf;  // SSL-TLS config
-#ifdef MBEDTLS_SSL_SESSION_TICKETS
+#if defined(MBEDTLS_SSL_SESSION_TICKETS) && defined(MBEDTLS_SSL_SRV_C)  //dilbert66: server only
   mbedtls_ssl_ticket_context ticket;  // Session tickets context
 #endif
   // https://github.com/Mbed-TLS/mbedtls/blob/3b3c652d/include/mbedtls/ssl.h#L5071C18-L5076C29

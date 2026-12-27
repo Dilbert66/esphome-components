@@ -33,8 +33,13 @@
 
 static const char *const TAG = "mg_lib.tls";
 
-/// Largest encrypted block that a server may send. TLS has no way to refuse one that is smaller than this.
+/// Largest encrypted block that a server may send.
 static constexpr size_t RECV_BUFFER_SIZE = BR_SSL_BUFSIZE_INPUT;
+/// Enough for blocks of 512 bytes. BearSSL always asks the server for these, because of the size of our send buffer,
+/// but a server may ignore that (RFC 6066, max_fragment_length). Therefore this is only used for a server that is known
+/// to respect it.
+static constexpr size_t SMALL_RECV_BUFFER_SIZE = 512 + 325;
+static constexpr const char *SMALL_BLOCKS_SERVER = "api.telegram.org";
 /// Encrypted blocks of 512 bytes and their overhead.
 static constexpr size_t SEND_BUFFER_SIZE = 512 + 85;
 /// The handshake takes several steps of tens of milliseconds. Let ESPHome's main loop continue after this time.
@@ -394,6 +399,13 @@ static const char *error_text(int err) {
   }
 }
 
+/// Checks the certificate of the server against the trusted ones. Only needed during the handshake.
+struct CertificateCheck {
+  br_x509_minimal_context context;
+  std::vector<TrustedCertificate> trusted;
+  std::vector<br_x509_trust_anchor> anchors;  // the same, as the array that BearSSL needs
+};
+
 class TlsClient final : public MgTlsSession {
  public:
   ~TlsClient() override {
@@ -421,20 +433,26 @@ class TlsClient final : public MgTlsSession {
   bool write_app_data_(mg_connection *c);
 
   br_ssl_client_context client_;
-  br_x509_minimal_context checker_;
-  UncheckedCertificate unchecked_;
-  std::vector<TrustedCertificate> trusted_;
-  std::vector<br_x509_trust_anchor> anchors_;  // the same, as the array that BearSSL needs
+  // One of these exists during the handshake, and none after it.
+  std::unique_ptr<CertificateCheck> check_;
+  std::unique_ptr<UncheckedCertificate> unchecked_;
   std::unique_ptr<uint8_t[]> recv_buffer_;
+  size_t recv_buffer_size_{RECV_BUFFER_SIZE};
   uint8_t send_buffer_[SEND_BUFFER_SIZE];
   bool has_stack_{false};
+  /// Set when the server sent a larger block after all. The next connections then use the full buffer.
+  static bool small_blocks_ignored;
 };
+
+bool TlsClient::small_blocks_ignored = false;
 
 const char *TlsClient::init(const mg_tls_opts &opts) {
   if (opts.cert.len > 0 || opts.key.len > 0)
     return "client certificates are not supported";
 
-  this->recv_buffer_.reset(new (std::nothrow) uint8_t[RECV_BUFFER_SIZE]);
+  if (!small_blocks_ignored && mg_strcasecmp(opts.name, mg_str(SMALL_BLOCKS_SERVER)) == 0)
+    this->recv_buffer_size_ = SMALL_RECV_BUFFER_SIZE;
+  this->recv_buffer_.reset(new (std::nothrow) uint8_t[this->recv_buffer_size_]);
   if (this->recv_buffer_ == nullptr || !reserve_stack())
     return "out of memory";
   this->has_stack_ = true;
@@ -469,33 +487,40 @@ const char *TlsClient::init(const mg_tls_opts &opts) {
 
   if (opts.skip_verification || opts.ca.len == 0 || mg_strcmp(opts.ca, mg_str("*")) == 0) {
     ESP_LOGW(TAG, "The certificate of the server is not checked");
-    this->unchecked_.vtable = &UNCHECKED_CERTIFICATE_CLASS;
-    br_ssl_engine_set_x509(engine, &this->unchecked_.vtable);
+    this->unchecked_.reset(new (std::nothrow) UncheckedCertificate());
+    if (this->unchecked_ == nullptr)
+      return "out of memory";
+    this->unchecked_->vtable = &UNCHECKED_CERTIFICATE_CLASS;
+    br_ssl_engine_set_x509(engine, &this->unchecked_->vtable);
   } else {
+    this->check_.reset(new (std::nothrow) CertificateCheck());
+    if (this->check_ == nullptr)
+      return "out of memory";
+    CertificateCheck &check = *this->check_;
     const auto *ca = reinterpret_cast<const uint8_t *>(opts.ca.buf);
     bool ok;
     if (mg_strcmp(opts.ca, mg_str(MG_TLS_CA_ESP_BUNDLE)) == 0) {
-      ok = add_certificate(GO_DADDY_ROOT_G2, sizeof(GO_DADDY_ROOT_G2), this->trusted_) &&
-           add_certificate(GO_DADDY_TLS_ROOT_R1, sizeof(GO_DADDY_TLS_ROOT_R1), this->trusted_);
+      ok = add_certificate(GO_DADDY_ROOT_G2, sizeof(GO_DADDY_ROOT_G2), check.trusted) &&
+           add_certificate(GO_DADDY_TLS_ROOT_R1, sizeof(GO_DADDY_TLS_ROOT_R1), check.trusted);
     } else if (ca[0] == 0x30) {  // DER starts with this byte, PEM is text
-      ok = add_certificate(ca, opts.ca.len, this->trusted_);
+      ok = add_certificate(ca, opts.ca.len, check.trusted);
     } else {
-      ok = add_pem_certificates(opts.ca.buf, opts.ca.len, this->trusted_);
+      ok = add_pem_certificates(opts.ca.buf, opts.ca.len, check.trusted);
     }
     if (!ok)
       return "cannot read the CA certificate";
-    for (const auto &cert : this->trusted_)
-      this->anchors_.push_back(cert.anchor);
-    br_x509_minimal_init(&this->checker_, &br_sha256_vtable, this->anchors_.data(), this->anchors_.size());
-    br_x509_minimal_set_rsa(&this->checker_, br_rsa_pkcs1_vrfy_get_default());
-    br_x509_minimal_set_ecdsa(&this->checker_, br_ec_get_default(), br_ecdsa_vrfy_asn1_get_default());
+    for (const auto &cert : check.trusted)
+      check.anchors.push_back(cert.anchor);
+    br_x509_minimal_init(&check.context, &br_sha256_vtable, check.anchors.data(), check.anchors.size());
+    br_x509_minimal_set_rsa(&check.context, br_rsa_pkcs1_vrfy_get_default());
+    br_x509_minimal_set_ecdsa(&check.context, br_ec_get_default(), br_ecdsa_vrfy_asn1_get_default());
     for (const auto &hash : HASHES)
-      br_x509_minimal_set_hash(&this->checker_, hash.id, hash.hash);
-    br_x509_minimal_set_time_callback(&this->checker_, nullptr, check_dates);
-    br_ssl_engine_set_x509(engine, &this->checker_.vtable);
+      br_x509_minimal_set_hash(&check.context, hash.id, hash.hash);
+    br_x509_minimal_set_time_callback(&check.context, nullptr, check_dates);
+    br_ssl_engine_set_x509(engine, &check.context.vtable);
   }
 
-  br_ssl_engine_set_buffers_bidi(engine, this->recv_buffer_.get(), RECV_BUFFER_SIZE, this->send_buffer_,
+  br_ssl_engine_set_buffers_bidi(engine, this->recv_buffer_.get(), this->recv_buffer_size_, this->send_buffer_,
                                  sizeof(this->send_buffer_));
   uint8_t seed[32];
   if (!esphome::random_bytes(seed, sizeof(seed)))
@@ -588,6 +613,8 @@ void TlsClient::run(mg_connection *c) {
       if (err == BR_ERR_OK) {
         c->is_closing = 1;  // closed by the server
       } else {
+        if (err == BR_ERR_TOO_LARGE && this->recv_buffer_size_ < RECV_BUFFER_SIZE)
+          small_blocks_ignored = true;
         ESP_LOGW(TAG, "%s (BearSSL error %d)", error_text(err), err);
         mg_error(c, "TLS: %s (%d)", error_text(err), err);
       }
@@ -595,6 +622,9 @@ void TlsClient::run(mg_connection *c) {
     }
     if (c->is_tls_hs && this->has_state_(BR_SSL_SENDAPP)) {
       c->is_tls_hs = 0;
+      br_ssl_engine_set_x509(&this->client_.eng, nullptr);  // a new handshake is not possible: BR_OPT_NO_RENEGOTIATION
+      this->check_.reset();
+      this->unchecked_.reset();
       mg_call(c, MG_EV_TLS_HS, nullptr);
       continue;
     }

@@ -25,6 +25,29 @@ namespace esphome
   {
     static const char *const TAG = "telegram";
 
+    // Allocator of the JSON documents: PSRAM when there is any, like the json component does
+    static ArduinoJson::Allocator *jsonAllocator()
+    {
+    #ifdef USE_PSRAM
+      static json::SpiRamAllocator allocator;
+      return &allocator;
+    #else
+      return ArduinoJson::detail::DefaultAllocator::instance();
+    #endif
+    }
+
+    // Stores the string by reference, so it has to outlive the document
+    static JsonString linked(const std::string &s) { return JsonString(s.c_str(), s.length(), true); }
+
+    // Parses only the fields that are present in filter
+    static bool parseResponse(JsonDocument &doc, JsonDocument &filter, const char *data, size_t len)
+    {
+      filter.shrinkToFit();
+      DeserializationError err = deserializeJson(doc, data, len, DeserializationOption::Filter(filter));
+      if (err)
+        ESP_LOGE(TAG, "JSON parse error: %s", err.c_str());
+      return !err;
+    }
 
     WebNotify::WebNotify()
     {
@@ -51,19 +74,20 @@ namespace esphome
         return;
       }
 
-    json::JsonBuilder builder;
-    JsonObject root = builder.root(); 
-    
+    // The strings are linked, not copied: out outlives the document
+    JsonDocument doc(jsonAllocator());
+    JsonObject root = doc.to<JsonObject>();
+
     if (out.callback_id.length()>0) {
-      root["callback_query_id"]=out.callback_id;
+      root["callback_query_id"]=linked(out.callback_id);
       root["cache_time"]=0;
     }
     if (out.message_id.length() > 0) 
-      root["message_id"]=out.message_id;
+      root["message_id"]=linked(out.message_id);
     if (out.chat_id.length() > 0)
-      root["chat_id"] = out.chat_id;
+      root["chat_id"] = linked(out.chat_id);
     if (out.parse_mode.length()>0)
-      root["parse_mode"] = out.parse_mode;
+      root["parse_mode"] = linked(out.parse_mode);
     if(out.disable_notification)
       root["disable_notification"]=out.disable_notification;
     if(out.disable_web_page_preview)
@@ -73,40 +97,87 @@ namespace esphome
     if(out.one_time_keyboard)
       root["one_time_keyboard"]=out.one_time_keyboard;
     if (out.text.length()>0)
-      root["text"] = out.text;
+      root["text"] = linked(out.text);
     if(out.url.length() > 0)
-      root["url"]=out.url;
+      root["url"]=linked(out.url);
+    if(out.show_alert)
+      root["show_alert"]=out.show_alert;
     if (out.cache_time)
       root["cache_time"]=out.cache_time;
     if(out.selective)
       root["selective"]=out.selective; 
     if (out.inline_message_id.length() > 0)
-      root["inline_message_id"]=out.inline_message_id;
+      root["inline_message_id"]=linked(out.inline_message_id);
 
     if (out.reply_markup.length() > 0 ) {
-     //ESP_LOGE("test","keyboard=%s\n",out.reply_markup.c_str());
-      JsonDocument doc=json::parse_json((const uint8_t*)out.reply_markup.c_str(),out.reply_markup.length());
-      JsonObject x = doc.as<JsonObject>();
-      root["reply_markup"]=x;
-    }   
+      // Parsed because it may be written with single quotes or without quotes around the keys
+      DeserializationError err = deserializeJson(root["reply_markup"].to<JsonVariant>(), out.reply_markup);
+      if (err || !root["reply_markup"].is<JsonObject>())
+      {
+        ESP_LOGW(TAG, "No valid reply_markup, left out: %s", err.c_str());
+        root.remove("reply_markup");
+      }
+    }
 
+      if (doc.overflowed())
+      {
+        ESP_LOGE(TAG, "Not enough memory for the message");
+        return;
+      }
 
       outMessage omsg;
-      omsg.msg = builder.serialize();
-      //printf("out=%s\n",omsg.msg.c_str());
+      omsg.msg.reserve(measureJson(doc));
+      serializeJson(doc, omsg.msg);
       omsg.type = out.type;
       omsg.tag = out.tag;
-      messages_.push(omsg);
+      enqueue(std::move(omsg));
 
     }
 
-    bool WebNotify::isAllowed(std::string chat_id)
+    void WebNotify::enqueue(outMessage &&msg)
     {
-      if (std::find(allowed_chat_ids_.begin(), allowed_chat_ids_.end(), "*") != allowed_chat_ids_.end())
-        return true;
+      if (messages_.size() >= MAX_QUEUE)
+        dropOldest();
+      messages_.push_back(std::move(msg));
+    }
 
-      if (std::find(allowed_chat_ids_.begin(), allowed_chat_ids_.end(), chat_id) != allowed_chat_ids_.end())
-        return true;
+    // Drops the oldest message that can be dropped. Not the one waiting for its response, which is
+    // matched to the front of the queue, and not the internal entries.
+    void WebNotify::dropOldest()
+    {
+      bool inFlight = send_.busy && !send_.ping;
+      auto it = messages_.begin() + (inFlight ? 1 : 0);
+      while (it != messages_.end() && (it->type == mtSwitch || it->type == mtGetMe))
+        ++it;
+      if (it == messages_.end())
+        return;
+
+      ESP_LOGW(TAG, "Send queue full, dropped the oldest message");
+      std::string tag;
+      if (it->type == mtSendMessage)
+        tag = std::move(it->tag);
+      it = messages_.erase(it);
+      if (tag == "")
+        return;
+
+      // Do not let edits of the dropped message change an older one with the same tag
+      tags_.erase(tag);
+      if (inFlight && messages_.front().type == mtSendMessage && messages_.front().tag == tag)
+        messages_.front().tag.clear();
+      while (it != messages_.end() && !(it->type == mtSendMessage && it->tag == tag))
+      {
+        if (it->tag == tag)
+          it = messages_.erase(it);
+        else
+          ++it;
+      }
+    }
+
+    bool WebNotify::isAllowed(const std::string &chat_id)
+    {
+      for (const auto &id : allowed_chat_ids_)
+        if (id == "*" || id == chat_id)
+          return true;
 
       return false;
     }
@@ -115,8 +186,11 @@ namespace esphome
     {
       if (x.text[0] != '/')
         return;
-      size_t n = x.text.find("@");
-      size_t n1 = x.text.find(" ");
+      size_t n1 = x.text.find(' ');
+      size_t n = x.text.find('@');
+      // An @ after the command is part of the arguments
+      if (n != std::string::npos && n > n1)
+        n = std::string::npos;
       if (n != std::string::npos)
       {
         x.cmd = x.text.substr(0, n);
@@ -138,168 +212,133 @@ namespace esphome
     //  ESP_LOGD(TAG, " parse args: cmd=%s,to=%s,args=%s", x.cmd.c_str(), x.to.c_str(), x.args.c_str());
     }
 
-    bool WebNotify::processMessage(const char *payload)
+    void WebNotify::processMessage(const char *payload, size_t len)
     {
+        // On the heap to keep the stack of the main loop small
+        std::unique_ptr<RemoteData> x;
+        bool skip = false;
 
-
-        JsonDocument doc=json::parse_json((const uint8_t*) payload,strlen(payload));
-        JsonObject root = doc.as<JsonObject>();
-        if (root["result"][0]["callback_query"]["id"])
+        // The document is freed before the automations run
         {
-          int update_id = root["result"][0]["update_id"];
-          // we ignore the first message on initial start to avoid a reboot loop if ignore_first flag is set
-          if (skipFirst_ && lastMsgReceived_ == 0) {
-              std::string to=root["result"][0]["callback_query"]["message"]["chat"]["id"].as<std::string>();
-              publish(to,"First cmd to bot ignored after restart",1);
-              lastMsgReceived_ = update_id;
-          }
-          update_id = update_id + 1;
-          if (lastMsgReceived_ != update_id)
+          JsonDocument filter(jsonAllocator());
+          filter["ok"] = true;
+          JsonObject update = filter["result"][0].to<JsonObject>();
+          update["update_id"] = true;
+          update["callback_query"]["id"] = true;
+          update["callback_query"]["data"] = true;
+          update["callback_query"]["from"]["username"] = true;
+          JsonObject fields = update["callback_query"]["message"].to<JsonObject>();
+          for (int i = 0; i < 2; i++)
           {
+            fields["message_id"] = true;
+            fields["date"] = true;
+            fields["chat"]["id"] = true;
+            fields["from"]["username"] = true;
+            if (i == 0)
+              fields = update["message"].to<JsonObject>();
+          }
+          fields["text"] = true;
 
-            RemoteData * x = new RemoteData;
-            if (lastMsgReceived_ == 0)
-              x->is_first_cmd = true;
-            else
-              x->is_first_cmd = false;
-            lastMsgReceived_ = update_id;
-            x->sender = root["result"][0]["callback_query"]["message"]["from"]["username"].as<std::string>();
-            x->text = root["result"][0]["callback_query"]["data"].as<std::string>();
-            x->chat_id = root["result"][0]["callback_query"]["message"]["chat"]["id"].as<std::string>();
-            x->date = root["result"][0]["callback_query"]["message"]["date"].as<std::string>();
-            x->message_id = root["result"][0]["callback_query"]["message"]["message_id"].as<std::string>();
-            x->callback_id = root["result"][0]["callback_query"]["id"].as<std::string>();
-            x->is_callback = true;
-            x->cmd = "";
-            x->args = "";
-            if (!isAllowed(x->chat_id))
+          JsonDocument doc(jsonAllocator());
+          bool ok = parseResponse(doc, filter, payload, len) && doc["ok"];
+          JsonObject result = doc["result"][0];
+          if (!result["update_id"])
+          {
+            if (!ok)
             {
-              ESP_LOGE(TAG,"Chat id %s not allowed to send to bot", x->chat_id.c_str());
-              return true;
+              delay(poll_, RETRY_DELAY);
+              ESP_LOGE(TAG, "Error response from server: %.*s", (int)len, payload);
             }
-            parseArgs(*x);
-            on_message_.call(*x);
-            delete x;
+            return;
           }
-          /*
-              } else if (root["result"][0]["channel_post"]["id"]) {
-                int update_id = root["result"][0]["update_id"];
-                update_id = update_id + 1;
-                //we ignore the first message on initial start to avoid a reboot loop
-                if (lastMsgReceived_ == 0) lastMsgReceived_ = update_id;
 
-                if (lastMsgReceived_ != update_id) {
-                  std::string sender = root["result"][0]["channel_post"]["message"]["from"]["username"];
-                  std::string text = root["result"][0]["channel_post"]["message"]["text"];
-                  std::string chat_id = root["result"][0]["channel_post"]["message"]["chat"]["id"];
-                  std::string date = root["result"][0]["channel_post"]["message"]["date"];
+          // Confirmed by the offset of the next request
+          int next = result["update_id"].as<int>() + 1;
+          if (lastMsgReceived_ == next)
+            return;
+          bool first = lastMsgReceived_ == 0;
+          lastMsgReceived_ = next;
 
-                  // m.sender = sender;
-                  // m.text = text;
-                  // m.chat_id = chat_id;
-                  //m.date = date;
-                  // m.is_callback=false;
-                  lastMsgReceived_ = update_id;
-                }
-          */
+          JsonObject query = result["callback_query"];
+          bool is_callback = query["id"];
+          JsonObject message = is_callback ? query["message"] : result["message"];
+          if (!is_callback && !message["text"])
+            return;
+
+          x = std::make_unique<RemoteData>();
+          x->is_first_cmd = first;
+          x->is_callback = is_callback;
+          // The message of a button press was sent by the bot, the query by the person who pressed it
+          x->sender = (is_callback ? query : message)["from"]["username"].as<std::string>();
+          x->text = (is_callback ? query["data"] : message["text"]).as<std::string>();
+          x->chat_id = message["chat"]["id"].as<std::string>();
+          x->date = message["date"].as<std::string>();
+          x->message_id = message["message_id"].as<std::string>();
+          if (is_callback)
+            x->callback_id = query["id"].as<std::string>();
+          // Avoids a reboot loop when a command restarts the device before it was confirmed
+          skip = skipFirst_ && first;
         }
-        //{"ok":true,"result":true}
 
-        else if (root["result"][0]["message"]["text"])
+        if (!isAllowed(x->chat_id))
         {
-          int update_id = root["result"][0]["update_id"];
-          update_id = update_id + 1;
-                        
-          if (skipFirst_ && lastMsgReceived_ == 0) {
-              std::string to=root["result"][0]["message"]["chat"]["id"].as<std::string>();
-            //  publish(to,"First cmd to bot ignored after restart",1);
-          }
-          
-
-          if (lastMsgReceived_ != update_id)
-          {
-
-            RemoteData * x = new RemoteData;
-            if (lastMsgReceived_ == 0)
-              x->is_first_cmd = true;
-            else
-              x->is_first_cmd = false;
-            lastMsgReceived_ = update_id;
-            x->sender = root["result"][0]["message"]["from"]["username"].as<std::string>();
-            x->text = root["result"][0]["message"]["text"].as<std::string>();
-            x->chat_id = root["result"][0]["message"]["chat"]["id"].as<std::string>();
-            x->date = root["result"][0]["message"]["date"].as<std::string>();
-            x->message_id = root["result"][0]["message"]["message_id"].as<std::string>();
-            x->is_callback = false;
-            x->cmd = "";
-            x->args = "";
-            if (!isAllowed(x->chat_id))
-            {
-              ESP_LOGE(TAG, "Chat id %s not allowed to send to bot", x->chat_id.c_str());
-              return true;
-            }
-            parseArgs(*x);
-            on_message_.call(*x);
-            delete x;
-          }
+          ESP_LOGE(TAG, "Chat id %s not allowed to send to bot", x->chat_id.c_str());
+          return;
         }
-        else if (root["result"][0]["update_id"])
+        if (skip)
         {
-          int update_id = root["result"][0]["update_id"];
-          lastMsgReceived_ = update_id + 1;
+          ESP_LOGW(TAG, "First cmd after restart ignored");
+          publish(x->chat_id, "First cmd to bot ignored after restart", true);
+          return;
         }
-        else
-        {
-          bool ok = root["ok"];
-          if (!ok)
-          {
-            delay(poll_, RETRY_DELAY);
-            ESP_LOGE(TAG, "Error response from server: %s", payload);
-          }
-        }
-        return true;
+        parseArgs(*x);
+        on_message_.call(*x);
     }
 
     // Response to the message at the front of the queue. Returns false if it has to be sent again.
-    bool WebNotify::processResponse(const char *payload)
+    bool WebNotify::processResponse(const char *payload, size_t len)
     {
-      JsonDocument doc = json::parse_json((const uint8_t *)payload, strlen(payload));
-      JsonObject root = doc.as<JsonObject>();
-      if (!root["ok"].is<bool>())
+      JsonDocument filter(jsonAllocator());
+      filter["ok"] = true;
+      filter["result"]["username"] = true;
+      filter["result"]["message_id"] = true;
+      JsonDocument doc(jsonAllocator());
+      if (!parseResponse(doc, filter, payload, len) || !doc["ok"].is<bool>())
       {
-        ESP_LOGE(TAG, "Unexpected response from server: %s", payload);
+        ESP_LOGE(TAG, "Unexpected response from server: %.*s", (int)len, payload);
         return false;
       }
       if (messages_.empty())
         return true;
 
       const outMessage &msg = messages_.front();
-      bool ok = root["ok"];
+      bool ok = doc["ok"];
+      JsonVariant result = doc["result"];
       if (msg.type == mtGetMe)
       {
         botRequest_ = false;
-        if (ok && root["result"]["username"])
+        if (ok && result["username"])
         {
-          set_bot_name(root["result"]["username"].as<std::string>());
+          set_bot_name(result["username"].as<std::string>());
           ESP_LOGD(TAG, "Set bot name to %s", botName_.c_str());
         }
       }
       if (!ok)
       {
-        ESP_LOGE(TAG, "Error response from server: %s", payload);
+        ESP_LOGE(TAG, "Error response from server: %.*s", (int)len, payload);
         ESP_LOGD(TAG, "Removed errored message %s", msg.msg.c_str());
       }
       if (msg.type == mtSendMessage && msg.tag != "")
       {
         // Do not let later edits change an older message if this one was not sent
         if (ok)
-          tags_[msg.tag] = root["result"]["message_id"].as<int>();
+          tags_[msg.tag] = result["message_id"].as<int>();
         else
           tags_.erase(msg.tag);
       }
       else if (msg.type == mtDeleteMessage && ok)
         tags_.erase(msg.tag);
-      messages_.pop();
+      messages_.pop_front();
       return true;
     }
 
@@ -364,15 +403,14 @@ namespace esphome
         if (!x.busy)
           return;
         struct mg_http_message *hm = (struct mg_http_message *)ev_data;
-        std::string payload = std::string(hm->body.buf, hm->body.len);
         bool ping = x.ping;
         x.busy = false;
         x.ping = false;
         x.responses++;
         x.since = millis();
         if (&x == &poll_)
-          processMessage(payload.c_str());
-        else if (!ping && !processResponse(payload.c_str()))
+          processMessage(hm->body.buf, hm->body.len);
+        else if (!ping && !processResponse(hm->body.buf, hm->body.len))
           delay(x, RETRY_DELAY);
         // The connection stays open for the next request
       }
@@ -436,17 +474,25 @@ namespace esphome
       if (pending && send_.c == nullptr && poll_.c != nullptr)
       {
         if (isIdle(poll_))
+        {
+          pollStopped_ = millis();
           handOver(poll_, send_);
+        }
         else if (poll_.busy && !poll_.c->is_closing)
         {
           // getUpdates can not be cancelled in any other way. Nothing is lost: an update
           // is sent again until it is confirmed by the next request.
+          pollStopped_ = millis();
           poll_.dropped = true;
           poll_.c->is_closing = 1;
         }
       }
       else if (!pending && enableBot_ && poll_.c == nullptr && isIdle(send_))
-        handOver(send_, poll_);
+      {
+        // Stay ready for a moment: a message that interrupts getUpdates costs a TLS handshake
+        if (millis() - send_.since >= POLL_PAUSE || millis() - pollStopped_ >= POLL_PAUSE_MAX)
+          handOver(send_, poll_);
+      }
     }
 
     // Opens the connection if it is wanted, closes it if it is not or if it hangs
@@ -478,7 +524,7 @@ namespace esphome
       {
         outMessage out;
         out.type = mtGetMe;
-        messages_.push(out);
+        enqueue(std::move(out));
         botRequest_ = true;
       }
 
@@ -499,14 +545,16 @@ namespace esphome
     {
       struct mg_str host = mg_url_host(apiHost_.c_str());
       mg_printf(poll_.c, "GET /bot%s", botId_.c_str());
-      mg_printf(poll_.c, "/getUpdates?limit=1&timeout=%d&offset=%d HTTP/1.1\r\n", (int)POLL_TIMEOUT, lastMsgReceived_);
+      mg_printf(poll_.c, "/getUpdates?limit=1&timeout=%d&offset=%d", (int)POLL_TIMEOUT, lastMsgReceived_);
+      // allowed_updates=["message","callback_query"]
+      mg_printf(poll_.c, "&allowed_updates=%s HTTP/1.1\r\n", "%5B%22message%22,%22callback_query%22%5D");
       mg_printf(poll_.c, "Host: %.*s\r\n", host.len, host.buf);
       mg_printf(poll_.c, "Accept: application/json\r\n");
       mg_printf(poll_.c, "Cache-Control: no-cache\r\n\r\n");
       setBusy(poll_, (POLL_TIMEOUT + 15) * 1000);
     }
 
-    void WebNotify::sendPost(struct mg_connection *c, msgtype type, const std::string &body)
+    void WebNotify::sendPost(struct mg_connection *c, msgtype type, const std::string &body, const std::string &prefix)
     {
       struct mg_str host = mg_url_host(apiHost_.c_str());
       const char *method = "sendMessage";
@@ -520,12 +568,15 @@ namespace esphome
         method = "deleteMessage";
       else if (type == mtGetMe)
         method = "getMe";
+      // The prefix replaces the opening brace of the body
+      size_t skip = prefix.empty() ? 0 : 1;
       mg_printf(c, "POST /bot%s", botId_.c_str());
       mg_printf(c, "/%s HTTP/1.1\r\n", method);
       mg_printf(c, "Host: %.*s\r\n", host.len, host.buf);
       mg_printf(c, "Content-Type: application/json\r\n");
-      mg_printf(c, "Content-Length: %d\r\n\r\n", (int)body.length());
-      mg_send(c, body.data(), body.length());
+      mg_printf(c, "Content-Length: %d\r\n\r\n", (int)(prefix.length() + body.length() - skip));
+      mg_send(c, prefix.data(), prefix.length());
+      mg_send(c, body.data() + skip, body.length() - skip);
     }
 
     void WebNotify::sendNextMessage()
@@ -534,21 +585,25 @@ namespace esphome
       // refers to by tag has already been answered and its message_id is known.
       while (!messages_.empty())
       {
-        outMessage outmsg = messages_.front();
-        if (outmsg.type != mtSwitch)
+        const outMessage &msg = messages_.front();
+        if (msg.type != mtSwitch)
         {
-          if (outmsg.tag == "" || outmsg.type == mtSendMessage || tags_.count(outmsg.tag))
+          if (msg.tag == "" || msg.type == mtSendMessage || tags_.count(msg.tag))
             break;
-          ESP_LOGW(TAG, "No message with tag '%s', skipped", outmsg.tag.c_str());
-          messages_.pop();
+          ESP_LOGW(TAG, "No message with tag '%s', skipped", msg.tag.c_str());
+          messages_.pop_front();
           continue;
         }
-        messages_.pop();
         #if defined(USE_ESP32)
-        if (outmsg.state)
-          static_cast<switch_::Switch *>(outmsg.f)->turn_on();
+        auto *sw = static_cast<switch_::Switch *>(msg.f);
+        bool state = msg.state;
+        #endif
+        messages_.pop_front();
+        #if defined(USE_ESP32)
+        if (state)
+          sw->turn_on();
         else
-          static_cast<switch_::Switch *>(outmsg.f)->turn_off();
+          sw->turn_off();
         #endif
       }
 
@@ -556,10 +611,10 @@ namespace esphome
       {
         // Stays in the queue until the server responds
         const outMessage &msg = messages_.front();
-        std::string body = msg.msg;
+        std::string prefix;
         if (msg.tag != "" && msg.type != mtSendMessage)
-          body = "{\"message_id\":" + std::to_string(tags_[msg.tag]) + "," + body.substr(1);
-        sendPost(send_.c, msg.type, body);
+          prefix = "{\"message_id\":" + std::to_string(tags_[msg.tag]) + ",";
+        sendPost(send_.c, msg.type, msg.msg, prefix);
         setBusy(send_, SEND_TIMEOUT);
       }
       else if (!keepConnection_)
@@ -627,7 +682,7 @@ namespace esphome
           set_bot_id(std::string(*val));
         }
       }
-      ESP_LOGD(TAG, "chat id=[%s],bot id=[%s]", telegramUserId_.c_str(), botId_.c_str());
+      ESP_LOGD(TAG, "chat id=[%s],bot id %s", telegramUserId_.c_str(), botId_.empty() ? "not set" : "set");
       #if !defined(USETASK)
       mg_log_set(MG_LL_ERROR); //MG_LL_NONE, MG_LL_ERROR, MG_LL_INFO, MG_LL_DEBUG, MG_LL_VERBOSE
       mg_mgr_init(&mgr_);

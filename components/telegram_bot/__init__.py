@@ -23,7 +23,7 @@ import os
 import pathlib
 import logging
 from esphome.helpers import copy_file_if_changed
-from esphome.core import CORE, coroutine_with_priority
+from esphome.core import CORE, CoroPriority, coroutine_with_priority
 from esphome.components import (
     template,text
 )
@@ -67,9 +67,16 @@ CONF_SKIP_FIRST="skip_first"
 CONF_STACK_SIZE="stack_size"
 CONF_VERIFY_SSL="verify_ssl"
 CONF_KEEP_CONNECTION="keep_connection"
+CONF_TLS_DYNAMIC_BUFFER="tls_dynamic_buffer"
 KEY_ESP32 = "esp32"
 KEY_SDKCONFIG_OPTIONS = "sdkconfig_options"
 SDK_STACK_SIZE="CONFIG_ESP_MAIN_TASK_STACK_SIZE"
+SDK_TLS_DYNAMIC_BUFFER="CONFIG_MBEDTLS_DYNAMIC_BUFFER"
+# ESP-IDF does not allow the dynamic buffers together with these
+SDK_TLS_DYNAMIC_BUFFER_CONFLICTS=(
+    "CONFIG_MBEDTLS_SSL_PROTO_DTLS",
+    "CONFIG_MBEDTLS_SSL_VARIABLE_BUFFER_LENGTH",
+)
 
 
 web_notify_ns = cg.esphome_ns.namespace("web_notify")
@@ -83,6 +90,8 @@ TelegramDeleteMessageAction = web_notify_ns.class_("TelegramDeleteMessageAction"
 TelegramMessageTrigger = web_notify_ns.class_(
     "TelegramMessageTrigger", automation.Trigger.template(cg.std_string)
 )
+
+TriggerType = web_notify_ns.enum("TriggerType", is_class=True)
 
 RemoteData= web_notify_ns.namespace(f"RemoteData&")
 
@@ -115,6 +124,9 @@ CONFIG_SCHEMA = cv.All(
             # Keep a second connection for sending open: messages go out without a TLS handshake,
             # at the cost of about 27 KB of heap
             cv.Optional(CONF_KEEP_CONNECTION,default=False):cv.boolean,
+            # ESP32: allocate the TLS buffers only while data is sent or received, which
+            # saves about 21 KB of heap per connection. Applies to all TLS connections of the device
+            cv.Optional(CONF_TLS_DYNAMIC_BUFFER,default=True):cv.boolean,
             cv.Optional(CONF_ON_MESSAGE): automation.validate_automation(
                 {
                     cv.GenerateID(CONF_TRIGGER_ID): cv.declare_id(TelegramMessageTrigger),
@@ -356,6 +368,21 @@ async def telegram_edit_message_action_to_code(config, action_id, template_arg, 
     return var
 
 
+@coroutine_with_priority(CoroPriority.FINAL)
+async def _enable_tls_dynamic_buffer():
+    """Runs last, when the sdkconfig options of the user and of all other components are known."""
+    options = CORE.data[KEY_ESP32][KEY_SDKCONFIG_OPTIONS]
+    if SDK_TLS_DYNAMIC_BUFFER in options:
+        return
+    for name in SDK_TLS_DYNAMIC_BUFFER_CONFLICTS:
+        value = options.get(name)
+        # True from a component, or the text of the user's sdkconfig_options
+        if value is True or str(getattr(value, "value", value)).lower() == "y":
+            _LOGGER.info("telegram_bot: tls_dynamic_buffer is not used because of %s", name)
+            return
+    options[SDK_TLS_DYNAMIC_BUFFER] = True
+
+
 @coroutine_with_priority(40.0)
 async def to_code(config):
     # if CORE.using_arduino:
@@ -387,6 +414,9 @@ async def to_code(config):
         else:
             require_certificate_bundle()
 
+    if CORE.is_esp32 and config[CONF_TLS_DYNAMIC_BUFFER]:
+        CORE.add_job(_enable_tls_dynamic_buffer)
+
     var = cg.new_Pvariable(config[CONF_ID])
     await cg.register_component(var, config)
     if CONF_ALLOWED_IDS in config:
@@ -396,8 +426,7 @@ async def to_code(config):
         cg.add(var.set_api_host(config[CONF_API_HOST]))
     if CONF_ENABLEBOT in config and config[CONF_ENABLEBOT]:
         cg.add(var.set_bot_enable(config[CONF_ENABLEBOT]))
-    if CONF_ENABLESEND in config and config[CONF_ENABLESEND]:
-        cg.add(var.set_send_enable(config[CONF_ENABLESEND]))
+    cg.add(var.set_send_enable(config[CONF_ENABLESEND]))
     cg.add(var.set_bot_name(config[CONF_BOT_NAME]))
     cg.add(var.set_skip_first(config[CONF_SKIP_FIRST]))
     cg.add(var.set_verify_ssl(config[CONF_VERIFY_SSL]))
@@ -418,13 +447,13 @@ async def to_code(config):
 
     for conf in config.get(CONF_ON_MESSAGE, []):
         if CONF_CMD in conf:
-            trig = cg.new_Pvariable(conf[CONF_TRIGGER_ID],","+conf[CONF_CMD]+",","cmd",var)
+            trig = cg.new_Pvariable(conf[CONF_TRIGGER_ID],","+conf[CONF_CMD]+",",TriggerType.CMD,var)
             await automation.build_automation(trig, [(RemoteData,'x')], conf)
         if CONF_TEXT in conf:
-            trig = cg.new_Pvariable(conf[CONF_TRIGGER_ID],","+conf[CONF_TEXT]+",","text",var)
+            trig = cg.new_Pvariable(conf[CONF_TRIGGER_ID],","+conf[CONF_TEXT]+",",TriggerType.TEXT,var)
             await automation.build_automation(trig, [(RemoteData,'x')], conf)
         if CONF_CALLBACK in conf:
-            trig = cg.new_Pvariable(conf[CONF_TRIGGER_ID],","+conf[CONF_CALLBACK]+",","callback",var)
+            trig = cg.new_Pvariable(conf[CONF_TRIGGER_ID],","+conf[CONF_CALLBACK]+",",TriggerType.CALLBACK,var)
             await automation.build_automation(trig, [(RemoteData,'x')], conf)
 
     # src=os.path.join(pathlib.Path(__file__).parent.resolve(),"mongoose/mongoose.h")

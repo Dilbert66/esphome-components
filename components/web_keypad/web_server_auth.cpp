@@ -124,8 +124,15 @@ static bool digest_matches(mg_http_message *hm, const mg_str &header, mg_str rea
 
 bool WebServer::use_nonce_(mg_str nonce, mg_str count_text) {
   static constexpr uint32_t WINDOW = 32;  // bits in Nonce::seen
-  const auto it = std::find_if(this->nonces_.begin(), this->nonces_.end(), [&nonce](const Nonce &entry) {
-    return entry.text[0] != '\0' && mg_strcmp(nonce, mg_str(entry.text)) == 0;
+  Nonce received{};
+  if (nonce.len != 2 * sizeof(received.value) ||
+      parse_hex(nonce.buf, nonce.len, received.value, sizeof(received.value)) != nonce.len)
+    return false;
+  static constexpr uint8_t FREE[sizeof(received.value)] = {};
+  if (memcmp(received.value, FREE, sizeof(FREE)) == 0)
+    return false;
+  const auto it = std::find_if(this->nonces_.begin(), this->nonces_.end(), [&received](const Nonce &entry) {
+    return memcmp(entry.value, received.value, sizeof(entry.value)) == 0;
   });
   char hex[9];
   if (it == this->nonces_.end() || count_text.len >= sizeof(hex))
@@ -163,11 +170,10 @@ bool WebServer::check_digest_auth_(mg_connection *c, mg_http_message *hm) {
                            [](const Nonce &entry) { return entry.last_count == 0; });
   if (slot == this->nonces_.rend())
     slot = this->nonces_.rbegin();
-  uint8_t random[8];
-  static_assert(sizeof(slot->text) == 2 * sizeof(random) + 1, "nonce does not fit");
-  random_bytes(random, sizeof(random));
   *slot = {};
-  mg_hex(random, sizeof(random), slot->text);
+  random_bytes(slot->value, sizeof(slot->value));
+  char nonce[2 * sizeof(slot->value) + 1];
+  mg_hex(slot->value, sizeof(slot->value), nonce);
 
   // "stale" tells the browser to repeat the request with the new nonce, without asking for the password again.
   char reply[176];
@@ -175,7 +181,7 @@ bool WebServer::check_digest_auth_(mg_connection *c, mg_http_message *hm) {
                                ESPHOME_PSTR("HTTP/1.1 401 Unauthorized\r\n"
                                             "WWW-Authenticate: Digest qop=\"auth\", realm=\"%s\", nonce=\"%s\"%s\r\n"
                                             "Content-Length: 0\r\n\r\n"),
-                               REALM, slot->text, matches ? ", stale=true" : "");
+                               REALM, nonce, matches ? ", stale=true" : "");
   mg_send(c, reply, len);
   // The newest one goes to the front
   std::rotate(this->nonces_.begin(), slot.base() - 1, slot.base());
@@ -225,31 +231,42 @@ bool check_origin(mg_connection *c, mg_http_message *hm) {
 // ---------------------------------------------------------------------------------------------------------------------
 
 #ifdef USE_WEBKEYPAD_ENCRYPTION
-std::string WebServer::encrypt_(const char *data, size_t len) const {
+// {"iv":"...","data":"...","hash":"..."}, with base64 in each field
+static constexpr char ENCRYPTED_IV[] = "{\"iv\":\"";
+static constexpr char ENCRYPTED_DATA[] = "\",\"data\":\"";
+static constexpr char ENCRYPTED_HASH[] = "\",\"hash\":\"";
+static constexpr char ENCRYPTED_END[] = "\"}";
+
+/// Length of the text with a zero byte after it, padded to a whole number of blocks.
+static size_t padded_size(size_t len) { return (len + 1 + AES_BLOCKSIZE - 1) / AES_BLOCKSIZE * AES_BLOCKSIZE; }
+
+size_t encrypted_size(size_t len) {
+  return sizeof(ENCRYPTED_IV) - 1 + base64_size(AES_IV_SIZE) + sizeof(ENCRYPTED_DATA) - 1 +
+         base64_size(padded_size(len)) + sizeof(ENCRYPTED_HASH) - 1 + base64_size(SHA256HMAC_SIZE) +
+         sizeof(ENCRYPTED_END) - 1;
+}
+
+template<typename F> void WebServer::encrypt_to_(const char *data, size_t len, F &&write) const {
   // The page expects a zero byte after the text, then padding up to a whole number of blocks. Unlike PKCS#7, there is
   // no padding at all when the text and its zero byte already fill the last block.
-  const size_t padded_len = (len + 1 + AES_BLOCKSIZE - 1) / AES_BLOCKSIZE * AES_BLOCKSIZE;
+  const size_t padded_len = padded_size(len);
   const uint8_t padding = padded_len - (len + 1);
 
   uint8_t iv[AES_IV_SIZE];
   random_bytes(iv, sizeof(iv));
 
   // Three blocks at a time: a multiple of the AES block size and of the 3 bytes that make up 4 base64 characters.
-  // This way the result is the only heap allocation.
   static constexpr size_t CHUNK_SIZE = 3 * AES_BLOCKSIZE;
   uint8_t chunk[CHUNK_SIZE];
   char base64[base64_size(CHUNK_SIZE) + 1];
-
-  std::string out;
-  out.reserve(base64_size(sizeof(iv)) + base64_size(padded_len) + base64_size(SHA256HMAC_SIZE) + 32);
 
   // The hash covers the base64 text of the iv, followed by that of the data.
   SHA256HMAC hmac(reinterpret_cast<const char *>(this->credentials_.hmac_key), sizeof(this->credentials_.hmac_key));
   size_t n = base64_encode_to(iv, sizeof(iv), base64);
   hmac.doUpdate(base64, n);
-  out += "{\"iv\":\"";
-  out.append(base64, n);
-  out += "\",\"data\":\"";
+  write(ENCRYPTED_IV, sizeof(ENCRYPTED_IV) - 1);
+  write(base64, n);
+  write(ENCRYPTED_DATA, sizeof(ENCRYPTED_DATA) - 1);
 
   AES aes(this->credentials_.aes_key, iv, AES::AES_MODE_256, AES::CIPHER_ENCRYPT);
   for (size_t offset = 0; offset < padded_len; offset += CHUNK_SIZE) {
@@ -265,16 +282,29 @@ std::string WebServer::encrypt_(const char *data, size_t len) const {
     aes.process(chunk, chunk, chunk_len);
     n = base64_encode_to(chunk, chunk_len, base64);
     hmac.doUpdate(base64, n);
-    out.append(base64, n);
+    write(base64, n);
   }
 
   uint8_t hash[SHA256HMAC_SIZE];
   hmac.doFinal(hash);
   n = base64_encode_to(hash, sizeof(hash), base64);
-  out += "\",\"hash\":\"";
-  out.append(base64, n);
-  out += "\"}";
+  write(ENCRYPTED_HASH, sizeof(ENCRYPTED_HASH) - 1);
+  write(base64, n);
+  write(ENCRYPTED_END, sizeof(ENCRYPTED_END) - 1);
+}
+
+std::string WebServer::encrypt_(const char *data, size_t len) const {
+  std::string out;
+  out.reserve(encrypted_size(len));
+  this->encrypt_to_(data, len, [&out](const char *part, size_t part_len) { out.append(part, part_len); });
   return out;
+}
+
+bool WebServer::send_encrypted_(mg_connection *c, const char *data, size_t len) const {
+  if (!reserve_send(c, encrypted_size(len)))
+    return false;
+  this->encrypt_to_(data, len, [c](const char *part, size_t part_len) { send_data(c, part, part_len); });
+  return true;
 }
 
 bool WebServer::decrypt_(JsonObject doc, std::string &out) {

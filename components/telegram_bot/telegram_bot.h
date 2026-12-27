@@ -8,10 +8,14 @@
 #include "esphome/components/mg_lib/mongoose.h"
 #include <vector>
 #include <algorithm>
-#include <map>
-#include <queue>
-#ifdef USE_ESP32
 #include <deque>
+#include <map>
+#include <memory>
+#include <string>
+#include <type_traits>
+#include <cctype>
+#include <cstring>
+#ifdef USE_ESP32
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 #endif
@@ -42,6 +46,13 @@ namespace esphome
       mtSwitch
     };
 
+    enum class TriggerType
+    {
+      CMD,
+      TEXT,
+      CALLBACK
+    };
+
     struct RemoteData
     {
       std::string text;
@@ -50,11 +61,11 @@ namespace esphome
       std::string date;
       std::string cmd;
       std::string args;
-      bool is_callback;
+      bool is_callback = false;
       std::string message_id;
       std::string inline_message_id;
       std::string callback_id;
-      bool is_first_cmd;
+      bool is_first_cmd = false;
       std::string to;
     };
 
@@ -77,7 +88,7 @@ namespace esphome
       bool show_alert = false;
       bool selective = false;
       bool force = false;
-      int cache_time;
+      int cache_time = 0;
       std::string url;
     };
 
@@ -100,7 +111,11 @@ namespace esphome
       void dump_config() override;
       void publish(SendData &out);
 
-      void publish(const std::string &chat_id, const std::string &message, bool force)
+      // force takes anything that converts to bool, except text: as a plain bool it would also
+      // accept a string literal, which is meant to be a message or reply_markup
+      template <typename T>
+        requires(std::is_convertible_v<T, bool> && !std::is_convertible_v<T, std::string>)
+      void publish(const std::string &chat_id, const std::string &message, T force)
       {
         SendData out;
         out.chat_id = chat_id;
@@ -111,7 +126,11 @@ namespace esphome
         publish(out);
       }
       
-      void publish(const std::string &message, bool force = false)
+      void publish(const std::string &message) { publish(message, false); }
+
+      template <typename T>
+        requires(std::is_convertible_v<T, bool> && !std::is_convertible_v<T, std::string>)
+      void publish(const std::string &message, T force)
       {
         SendData out;
         out.chat_id=this->telegramUserId_;
@@ -142,7 +161,7 @@ namespace esphome
         out.type=mtSwitch;
         out.f=f;
         out.state=state;
-        messages_.push(out);
+        enqueue(std::move(out));
       }
 
       void turnoff_switch(void *f) {
@@ -220,7 +239,7 @@ namespace esphome
       
       uint8_t get_queue_size() { return messages_.size();}
 
-      std::string get_bot_name() { return botName_; }
+      const std::string &get_bot_name() { return botName_; }
       
       using on_message_callback_t = void(RemoteData &x);
 
@@ -250,9 +269,9 @@ namespace esphome
       struct outMessage
       {
         std::string msg;
-        void *f;
-        bool state;
-        msgtype type;
+        void *f = nullptr;
+        bool state = false;
+        msgtype type = mtSendMessage;
         std::string tag;
       };
 
@@ -295,6 +314,7 @@ namespace esphome
       Connection poll_{"poll"};
       Connection send_{"send"};
       Connection *opening_ = nullptr;
+      uint32_t pollStopped_ = 0;     // when sending took over the connection, millis
 
       static const uint32_t RETRY_DELAY = 15000;     // ms, after an error
       static const uint32_t RECONNECT_DELAY = 1000;  // ms, after the server closed an idle connection
@@ -302,6 +322,9 @@ namespace esphome
       static const uint32_t SEND_TIMEOUT = 8000;     // ms, response to a message
       static const uint32_t PING_INTERVAL = 50000;   // ms, keeps the idle send connection open
       static const uint32_t IDLE_CLOSE = 2000;       // ms, send connection without keep_connection
+      static const uint32_t POLL_PAUSE = 1000;       // ms, wait for more messages before getUpdates
+      static const uint32_t POLL_PAUSE_MAX = 5000;   // ms, the most that messages can hold up getUpdates
+      static const size_t MAX_QUEUE = 20;            // messages, then the oldest one is dropped
       static const uint32_t POLL_TIMEOUT = 50;       // seconds, the most Telegram waits in getUpdates
 
       void maintain(Connection &x, const Connection &other, bool wanted);
@@ -314,14 +337,16 @@ namespace esphome
       void delay(Connection &x, uint32_t ms);
       void sendUpdatesRequest();
       void sendNextMessage();
-      void sendPost(struct mg_connection *c, msgtype type, const std::string &body);
-      bool processResponse(const char *payload);
-      std::queue<outMessage> messages_;
+      void sendPost(struct mg_connection *c, msgtype type, const std::string &body, const std::string &prefix = "");
+      bool processResponse(const char *payload, size_t len);
+      void enqueue(outMessage &&msg);
+      void dropOldest();
+      std::deque<outMessage> messages_;
       std::map<std::string, int> tags_; // message_id of the last message published with each tag
       std::vector<std::string> allowed_chat_ids_;
-      bool isAllowed(std::string chat_id);
+      bool isAllowed(const std::string &chat_id);
       void parseArgs(RemoteData &x);
-      bool processMessage(const char *payload);
+      void processMessage(const char *payload, size_t len);
 
       optional<std::function<optional<std::string>()>> chat_id_f_{};
       optional<std::function<optional<std::string>()>> bot_id_f_{};
@@ -352,43 +377,41 @@ namespace esphome
   void play(Ts... x) override
 #endif
       {
-        //SendData y;
-         SendData * y = new SendData;
+         auto y = std::make_unique<SendData>();
 
-        if (this->keyboard_.value(x...) != "")
-          if (this->keyboard_.value(x...) == "none" || this->keyboard_.value(x...) == "false")
+        y->reply_markup = this->reply_markup_.value(x...);
+        if (y->reply_markup == "")
+        {
+          std::string keyboard = this->keyboard_.value(x...);
+          if (keyboard == "none" || keyboard == "false")
             y->reply_markup = "{remove_keyboard: true}";
+          else if (keyboard != "")
+            y->reply_markup = "{'keyboard':" + keyboard + "}";
           else
-            y->reply_markup = "{'keyboard':" + std::move(this->keyboard_.value(x...)) + "}";
-        else if (this->inline_keyboard_.value(x...) != "")
-          y->reply_markup = "{'inline_keyboard':" + std::move(this->inline_keyboard_.value(x...)) + "}";
-        if (this->reply_markup_.value(x...) != "")
-          y->reply_markup = this->reply_markup_.value(x...);
-        if (this->parse_mode_.value(x...) != "")
-          y->parse_mode = this->parse_mode_.value(x...);
-        if (this->to_.value(x...) != "")
-          y->chat_id = this->to_.value(x...);
-        else
+          {
+            keyboard = this->inline_keyboard_.value(x...);
+            if (keyboard != "")
+              y->reply_markup = "{'inline_keyboard':" + keyboard + "}";
+          }
+        }
+        y->parse_mode = this->parse_mode_.value(x...);
+        y->chat_id = this->to_.value(x...);
+        if (y->chat_id == "")
           y->chat_id = this->parent_->telegramUserId_;
 
-        if (this->disable_notification_.value(x...))
-          y->disable_notification = this->disable_notification_.value(x...);
-        if (this->disable_web_page_preview_.value(x...))
-          y->disable_web_page_preview = this->disable_web_page_preview_.value(x...);
-        if (this->resize_keyboard_.value(x...))
-          y->resize_keyboard = this->resize_keyboard_.value(x...);
-        if (this->one_time_keyboard_.value(x...))
-          y->one_time_keyboard = this->one_time_keyboard_.value(x...);
+        y->disable_notification = this->disable_notification_.value(x...);
+        y->disable_web_page_preview = this->disable_web_page_preview_.value(x...);
+        y->resize_keyboard = this->resize_keyboard_.value(x...);
+        y->one_time_keyboard = this->one_time_keyboard_.value(x...);
 
         y->text = this->message_.value(x...);
-        if (this->title_.value(x...) != "")
-          y->text = this->title_.value(x...) + "\n" + y->text;
-        if (this->force_.value(x...))
-          y->force = this->force_.value(x...);
+        std::string title = this->title_.value(x...);
+        if (title != "")
+          y->text.insert(0, title + "\n");
+        y->force = this->force_.value(x...);
         y->tag = this->tag_.value(x...);
         y->type = mtSendMessage;
         this->parent_->publish(*y);
-        delete y;
       }
 
     protected:
@@ -412,17 +435,14 @@ namespace esphome
   void play(Ts... x) override
 #endif
       {
-        //SendData y;
-         SendData * y = new SendData;
+         auto y = std::make_unique<SendData>();
         y->callback_id = this->callback_id_.value(x...);
-        if (this->show_alert_.value(x...))
-          y->show_alert = this->show_alert_.value(x...);
+        y->show_alert = this->show_alert_.value(x...);
         y->text = this->message_.value(x...);
         y->url = this->url_.value(x...);
         y->cache_time = this->cache_time_.value(x...);
         y->type = mtAnswerCallbackQuery;
         this->parent_->publish(*y);
-        delete y;
       }
 
     protected:
@@ -443,15 +463,13 @@ namespace esphome
   void play(Ts... x) override
 #endif
       {
-        //SendData y;
-         SendData * y = new SendData;
+         auto y = std::make_unique<SendData>();
         y->chat_id = this->chat_id_.value(x...);
         y->message_id = this->message_id_.value(x...);
         y->tag = this->tag_.value(x...);
 
         y->type = mtDeleteMessage;
         this->parent_->publish(*y);
-        delete y;
       }
 
     protected:
@@ -479,25 +497,25 @@ namespace esphome
   void play(Ts... x) override
 #endif
       {
-        //SendData y;
-         SendData * y = new SendData;
+         auto y = std::make_unique<SendData>();
         y->chat_id = this->chat_id_.value(x...);
-        if (this->inline_keyboard_.value(x...) != "")
-          y->reply_markup = "{'inline_keyboard':" + std::move(this->inline_keyboard_.value(x...)) + "}";
-        if (this->reply_markup_.value(x...) != "")
-          y->reply_markup = this->reply_markup_.value(x...);
-        if (this->parse_mode_.value(x...) != "")
-          y->parse_mode = this->parse_mode_.value(x...);
-        if (this->disable_web_page_preview_.value(x...))
-          y->disable_web_page_preview = this->disable_web_page_preview_.value(x...);
+        y->reply_markup = this->reply_markup_.value(x...);
+        if (y->reply_markup == "")
+        {
+          std::string keyboard = this->inline_keyboard_.value(x...);
+          if (keyboard != "")
+            y->reply_markup = "{'inline_keyboard':" + keyboard + "}";
+        }
+        y->parse_mode = this->parse_mode_.value(x...);
+        y->disable_web_page_preview = this->disable_web_page_preview_.value(x...);
         y->text = this->message_.value(x...);
         y->message_id = this->message_id_.value(x...);
         y->tag = this->tag_.value(x...);
-        if (this->title_.value(x...) != "")
-          y->text = this->title_.value(x...) + "\n" + y->text;
+        std::string title = this->title_.value(x...);
+        if (title != "")
+          y->text.insert(0, title + "\n");
         y->type = mtEditMessageText;
         this->parent_->publish(*y);
-        delete y;
       }
 
     protected:
@@ -523,22 +541,22 @@ namespace esphome
 #endif
       {
 
-        //SendData y;
-         SendData * y = new SendData;
+         auto y = std::make_unique<SendData>();
         y->chat_id = this->chat_id_.value(x...);
         if (y->chat_id == "")
           y->chat_id = this->parent_->telegramUserId_;
-        if (this->inline_keyboard_.value(x...) != "")
-          y->reply_markup = "{'inline_keyboard':" + std::move(this->inline_keyboard_.value(x...)) + "}";
-        if (this->reply_markup_.value(x...) != "")
-          y->reply_markup = this->reply_markup_.value(x...);
-        if (this->disable_web_page_preview_.value(x...))
-          y->disable_web_page_preview = this->disable_web_page_preview_.value(x...);
+        y->reply_markup = this->reply_markup_.value(x...);
+        if (y->reply_markup == "")
+        {
+          std::string keyboard = this->inline_keyboard_.value(x...);
+          if (keyboard != "")
+            y->reply_markup = "{'inline_keyboard':" + keyboard + "}";
+        }
+        y->disable_web_page_preview = this->disable_web_page_preview_.value(x...);
         y->message_id = this->message_id_.value(x...);
         y->tag = this->tag_.value(x...);
         y->type = mtEditMessageReplyMarkup;
         this->parent_->publish(*y);
-        delete y;
       }
 
     protected:
@@ -548,67 +566,43 @@ namespace esphome
     class TelegramMessageTrigger : public Trigger<RemoteData&>
     {
     public:
-      bool stringsEqual(std::string &str1, std::string &str2)
+      TelegramMessageTrigger(const char *cmd, TriggerType type, WebNotify *parent) : cmd_(cmd), type_(type), parent_(parent)
       {
-        if (str1.length() != str2.length())
-          return false;
-
-        for (int i = 0; i < str1.length(); ++i)
-        {
-          if (tolower(str1[i]) != tolower(str2[i]))
-            return false;
-        }
-
-        return true;
+        parent->set_on_message([this](RemoteData &x) { this->processMessage(x); });
       }
 
-      void processMessage(const std::string &cmd, const std::string &type,WebNotify * parent, RemoteData &x)
+    protected:
+      static bool stringsEqual(const std::string &str1, const std::string &str2)
       {
-          std::string s = x.cmd;
-          std::string bn=parent->get_bot_name();
-         // printf("Processing cmd %s, type %s, s %s\n",cmd.c_str(),type.c_str(),s.c_str());
-          if (x.to !="" && !stringsEqual(x.to,bn) )
-            return;
+        return str1.length() == str2.length() &&
+               std::equal(str1.begin(), str1.end(), str2.begin(), [](unsigned char a, unsigned char b) { return tolower(a) == tolower(b); });
+      }
 
-          if (type == "callback")
-          {
-            if (!x.is_callback)
-              return;
-              //printf("Answering callback to id %s\n",x.callback_id.c_str());
-              //parent->answerCallbackQuery("", x.callback_id);
-            s = x.text;
-          }
-          if (type == "cmd")
-          {
-            if (x.cmd == "" || x.is_callback)
-              return;
-          }
-
-          if (type == "text")
-          {
-            if (x.cmd != "" || x.is_callback)
-              return;
-            s = x.text;
-          }
-          
-
-          if (cmd.find("," + s + ",") != std::string::npos)
-           this->trigger(x);
-
-          if (cmd.find(",*,") != std::string::npos)
-           this->trigger(x) ;
-
-      
-        }
-
-      explicit TelegramMessageTrigger(const std::string &cmd, const std::string &type,WebNotify * parent)
+      // cmd_ is a list with a comma before and after each entry
+      bool listed(const std::string &s) const
       {
-        parent->set_on_message([cmd, type, this, parent](RemoteData &x)
-        {
-            processMessage(cmd,type,parent,x);
-          
-        });
-      };
+        for (const char *p = strchr(cmd_, ','); p != nullptr; p = strchr(p + 1, ','))
+          if (strncmp(p + 1, s.c_str(), s.length()) == 0 && p[1 + s.length()] == ',')
+            return true;
+        return false;
+      }
+
+      void processMessage(RemoteData &x)
+      {
+        if (x.to != "" && !stringsEqual(x.to, parent_->get_bot_name()))
+          return;
+        if (x.is_callback != (type_ == TriggerType::CALLBACK))
+          return;
+        if (type_ != TriggerType::CALLBACK && (x.cmd != "") != (type_ == TriggerType::CMD))
+          return;
+
+        if (strstr(cmd_, ",*,") != nullptr || listed(type_ == TriggerType::CMD ? x.cmd : x.text))
+          this->trigger(x);
+      }
+
+      const char *cmd_;  // string literal, stays in flash
+      TriggerType type_;
+      WebNotify *parent_;
     };
 
   } // namespace web_notify

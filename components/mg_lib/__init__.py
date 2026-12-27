@@ -2,7 +2,7 @@
 import esphome.codegen as cg
 import esphome.config_validation as cv
 from esphome.const import __version__ as ESPHOME_VERSION
-from esphome.core import CORE, Version
+from esphome.core import CORE
 from esphome.types import ConfigType
 
 
@@ -29,7 +29,8 @@ def _has_client() -> bool:
     TLS.
     ESPHome's sockets can connect to a server and receive UDP packets on the RP2040 since 2026.11.
     """
-    return CORE.is_rp2 and Version.parse(ESPHOME_VERSION) >= Version.parse("2026.11.0")
+    # The version first: CORE.is_rp2 does not exist in older ones
+    return cv.Version.parse(ESPHOME_VERSION) >= cv.Version.parse("2026.11.0") and CORE.is_rp2
 
 
 def _consume_sockets(config: ConfigType) -> ConfigType:
@@ -62,7 +63,7 @@ async def to_code(config: ConfigType) -> None:
         cg.add_build_flag("-DMG_TLS=MG_TLS_MBED")
         cg.add_build_flag("-DMG_IO_SIZE=512")
         cg.add_build_flag(f"-DMG_MAX_RECV_SIZE={MAX_RECV_SIZE_ESP32}")
-        if Version.parse(ESPHOME_VERSION) >= Version.parse("2026.10.0"):
+        if cv.Version.parse(ESPHOME_VERSION) >= cv.Version.parse("2026.10.0"):
             from esphome.components.esp32 import require_mbedtls_tls
 
             require_mbedtls_tls()

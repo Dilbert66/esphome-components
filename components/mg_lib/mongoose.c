@@ -16509,7 +16509,7 @@ void mg_tls_free(struct mg_connection *c) {
     mbedtls_x509_crt_free(&tls->ca);
     mbedtls_x509_crt_free(&tls->cert);
     mbedtls_ssl_config_free(&tls->conf);
-#ifdef MBEDTLS_SSL_SESSION_TICKETS
+#if defined(MBEDTLS_SSL_SESSION_TICKETS) && defined(MBEDTLS_SSL_SRV_C)  //dilbert66: server only
     mbedtls_ssl_ticket_free(&tls->ticket);
 #endif
     // PSA has global data. Do not call mbedtls_psa_crypto_free() here,
@@ -16530,9 +16530,16 @@ static int mg_net_send(void *ctx, const unsigned char *buf, size_t len) {
 }
 
 static int mg_net_recv(void *ctx, unsigned char *buf, size_t len) {
-  long n = mg_io_recv((struct mg_connection *) ctx, buf, len);
-  MG_VERBOSE(("%lu n=%ld", ((struct mg_connection *) ctx)->id, n));
-  if (n == MG_IO_WAIT) return MBEDTLS_ERR_SSL_WANT_WRITE;
+  //dilbert66
+  // Wait until a record header (5 bytes) is complete: with CONFIG_MBEDTLS_DYNAMIC_BUFFER
+  // the ESP-IDF loses the first part of a header that it gets in two parts
+  struct mg_connection *c = (struct mg_connection *) ctx;
+  long n;
+  if (len <= 5 && c->rtls.len < len) return MBEDTLS_ERR_SSL_WANT_READ;
+  n = mg_io_recv(c, buf, len);
+  MG_VERBOSE(("%lu n=%ld", c->id, n));
+  if (n == MG_IO_WAIT) return MBEDTLS_ERR_SSL_WANT_READ;
+  //end dilbert66
   if (n == MG_IO_RESET) return MBEDTLS_ERR_NET_CONN_RESET;
   if (n == MG_IO_ERR) return MBEDTLS_ERR_NET_RECV_FAILED;
   return (int) n;
@@ -16635,7 +16642,7 @@ void mg_tls_init(struct mg_connection *c, const struct mg_tls_opts *opts) {
     goto fail;
   }
 
-#ifdef MBEDTLS_SSL_SESSION_TICKETS
+#if defined(MBEDTLS_SSL_SESSION_TICKETS) && defined(MBEDTLS_SSL_SRV_C)  //dilbert66: server only
   mbedtls_ssl_conf_session_tickets_cb(
       &tls->conf, mbedtls_ssl_ticket_write, mbedtls_ssl_ticket_parse,
       &((struct mg_tls_ctx *) c->mgr->tls_ctx)->tickets);
@@ -16710,7 +16717,7 @@ void mg_tls_ctx_init(struct mg_mgr *mgr) {
   if (ctx == NULL) {
     MG_ERROR(("TLS context init OOM"));
   } else {
-#ifdef MBEDTLS_SSL_SESSION_TICKETS
+#if defined(MBEDTLS_SSL_SESSION_TICKETS) && defined(MBEDTLS_SSL_SRV_C)  //dilbert66: server only
     int rc;
     mbedtls_ssl_ticket_init(&ctx->tickets);
 #if defined(MBEDTLS_VERSION_NUMBER) && MBEDTLS_VERSION_NUMBER >= 0x04000000
@@ -16731,7 +16738,7 @@ void mg_tls_ctx_init(struct mg_mgr *mgr) {
 void mg_tls_ctx_free(struct mg_mgr *mgr) {
   struct mg_tls_ctx *ctx = (struct mg_tls_ctx *) mgr->tls_ctx;
   if (ctx != NULL) {
-#ifdef MBEDTLS_SSL_SESSION_TICKETS
+#if defined(MBEDTLS_SSL_SESSION_TICKETS) && defined(MBEDTLS_SSL_SRV_C)  //dilbert66: server only
     mbedtls_ssl_ticket_free(&ctx->tickets);
 #endif
     mg_free(ctx);

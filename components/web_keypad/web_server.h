@@ -320,7 +320,7 @@ class WebServer : public Component {
   /// A random number given to a browser for its login. The browser counts the requests in which it uses it, so that a
   /// recorded request can't be sent again.
   struct Nonce {
-    char text[17];
+    uint8_t value[8];     // sent as 16 hex digits; all zero: this entry is free
     uint32_t last_count;  // highest count received, 0: not used yet
     uint32_t seen;        // bit n: (last_count - n) was received; parallel requests can arrive in another order
   };
@@ -338,6 +338,10 @@ class WebServer : public Component {
 #ifdef USE_WEBKEYPAD_ENCRYPTION
   /// Encrypt `len` bytes at `data`, which may point to flash, into a {"iv", "data", "hash"} JSON object.
   std::string encrypt_(const char *data, size_t len) const;
+  /// The same, straight into the send buffer of a connection. Returns false when there is not enough memory.
+  bool send_encrypted_(mg_connection *c, const char *data, size_t len) const;
+  /// Encrypt and pass the result to `write(const char *, size_t)` in small pieces.
+  template<typename F> void encrypt_to_(const char *data, size_t len, F &&write) const;
   /// Check and decrypt a message made by the page. Returns false when it is not authentic.
   bool decrypt_(JsonObject doc, std::string &out);
 #endif
@@ -395,6 +399,11 @@ class WebServer : public Component {
   bool expose_log_{false};
   bool started_{false};
 };
+
+#ifdef USE_WEBKEYPAD_ENCRYPTION
+/// Length of a text of `len` bytes after encryption.
+size_t encrypted_size(size_t len);
+#endif
 
 /// Refuses requests that a page of another website makes. Sends the 403 reply and returns false in that case.
 bool check_origin(mg_connection *c, mg_http_message *hm);
