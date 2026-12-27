@@ -18,6 +18,9 @@ namespace web_keypad {
 static const char *const TAG = "web_keypad.ota";
 
 static constexpr uint32_t PROGRESS_INTERVAL_MS = 1000;
+#if MG_ENABLE_SOCKET
+static constexpr size_t OTA_BUFFER_SIZE = 4096;
+#endif
 /// Leaves the page enough time to receive the last messages.
 static constexpr uint32_t REBOOT_DELAY_MS = 2000;
 
@@ -28,7 +31,12 @@ void WebServer::handle_ota_event_(mg_connection *c, int ev, void *ev_data) {
     auto *hm = static_cast<mg_http_message *>(ev_data);
     if (ev != MG_EV_HTTP_HDRS || hm == nullptr || !mg_match(hm->uri, mg_str("/update*"), nullptr))
       return;
-    if (this->credentials_.has_password() && !check_digest_auth(c, hm, this->credentials_)) {
+    if (!check_origin(c, hm)) {
+      c->recv.len = 0;
+      c->is_draining = 1;
+      return;
+    }
+    if (this->credentials_.has_password() && !this->check_digest_auth_(c, hm)) {
       c->is_draining = 1;  // mongoose no longer handles requests on this connection, so the retry needs a new one
       return;
     }
@@ -46,6 +54,10 @@ void WebServer::handle_ota_event_(mg_connection *c, int ev, void *ev_data) {
     c->is_ota = 1;
     c->pfn = nullptr;                         // from now on the received data is ours, not mongoose's
     mg_iobuf_del(&c->recv, 0, hm->head.len);  // leaves the first part of the image
+#if MG_ENABLE_SOCKET
+    // mongoose reads once per loop with its own sockets (ESP32), as much as fits.
+    mg_iobuf_resize(&c->recv, std::max(c->recv.len, OTA_BUFFER_SIZE));
+#endif
     this->ota_.failed = !this->ota_begin_();
   }
 
@@ -62,6 +74,7 @@ void WebServer::handle_ota_event_(mg_connection *c, int ev, void *ev_data) {
       this->ota_.failed = !this->ota_write_(c->recv.buf, len);
     this->ota_.received += len;
     c->recv.len = 0;
+    this->on_transfer_progress_();
   }
   if (this->ota_.received < this->ota_.expected)
     return;
@@ -80,8 +93,8 @@ void WebServer::handle_ota_event_(mg_connection *c, int ev, void *ev_data) {
 bool WebServer::ota_begin_() {
   ESP_LOGI(TAG, "Update started: %s, %zu bytes", this->ota_.filename.c_str(), this->ota_.expected);
   char message[100];
-  int len = ESPHOME_snprintf_P(message, sizeof(message), ESPHOME_PSTR("OTA Update Started: %s"),
-                               this->ota_.filename.c_str());
+  int len =
+      ESPHOME_snprintf_P(message, sizeof(message), ESPHOME_PSTR("OTA Update Started: %s"), this->ota_.filename.c_str());
   this->push_(EventType::OTA, message, std::min<size_t>(len, sizeof(message) - 1));
 
   this->ota_backend_ = ota::make_ota_backend();
@@ -110,9 +123,9 @@ bool WebServer::ota_write_(uint8_t *data, size_t len) {
   if (now - this->ota_.last_progress > PROGRESS_INTERVAL_MS) {
     this->ota_.last_progress = now;
     char message[100];
-    int message_len = ESPHOME_snprintf_P(message, sizeof(message),
-                                         ESPHOME_PSTR("OTA in progress: %zu bytes written of %zu"),
-                                         this->ota_.received + len, this->ota_.expected);
+    int message_len =
+        ESPHOME_snprintf_P(message, sizeof(message), ESPHOME_PSTR("OTA in progress: %zu bytes written of %zu"),
+                           this->ota_.received + len, this->ota_.expected);
     ESP_LOGD(TAG, "%s", message);
     this->push_(EventType::OTA, message, message_len);
   }

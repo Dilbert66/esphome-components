@@ -1,9 +1,11 @@
 """Web server with an alarm keypad page, for the DSC and Vista alarm panel components."""
 
 import gzip
+import hashlib
 import json
 import logging
 import os
+import re
 
 import requests
 import yaml
@@ -39,11 +41,13 @@ _LOGGER = logging.getLogger(__name__)
 DEPENDENCIES = ["network"]
 AUTO_LOAD = ["json", "mg_lib"]
 
+CONF_ALLOWED_ORIGINS = "allowed_origins"
 CONF_CERTIFICATE = "certificate"
 CONF_CERTIFICATE_KEY = "certificate_key"
 CONF_CONFIG_LOCAL = "config_local"
 CONF_CONFIG_URL = "config_url"
 CONF_ENCRYPTION = "encryption"
+CONF_IDLE_TIMEOUT = "idle_timeout"
 CONF_JS_LOCAL = "js_local"
 CONF_PARTITIONS = "partitions"
 CONF_SERVICE_LAMBDA = "service_lambda"
@@ -57,6 +61,7 @@ CONF_WEB_KEYPAD_ID = "web_keypad_id"
 
 DEFAULT_SORTING_WEIGHT = 50
 DOWNLOAD_TIMEOUT_SECONDS = 30
+MAX_IDLE_TIMEOUT_SECONDS = 60
 
 # Still accepted, so that existing configurations keep working, but the server does not use them.
 OPTIONS_WITHOUT_EFFECT = (CONF_CERTIFICATE, CONF_CERTIFICATE_KEY, CONF_STACK_SIZE)
@@ -91,6 +96,16 @@ def _validate_sorting_groups(config: ConfigType) -> ConfigType:
             f"'{CONF_SORTING_GROUPS}' is only supported in 'web_keypad' version 3"
         )
     return config
+
+
+def _validate_origin(value) -> str:
+    """An address as browsers send it, `scheme://host[:port]`, or * for any website."""
+    value = cv.string_strict(value)
+    if value != "*" and not re.fullmatch(r"https?://[^/\s\"\\]+", value, re.IGNORECASE):
+        raise cv.Invalid(
+            f"'{value}' must look like 'https://example.com', without a path or slash at the end, or be '*'"
+        )
+    return value
 
 
 def _validate_ota(config: ConfigType) -> ConfigType:
@@ -155,6 +170,13 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional(CONF_PORT, default=80): cv.port,
             cv.Optional(CONF_VERSION, default=2): cv.one_of(2, 3, int=True),
             cv.Optional(CONF_AUTH): AUTH_SCHEMA,
+            # Other websites that may send requests to the device. All others are refused.
+            cv.Optional(CONF_ALLOWED_ORIGINS): cv.ensure_list(_validate_origin),
+            # Close a connection after this time without use; 0s: never. The default depends on the chip.
+            cv.Optional(CONF_IDLE_TIMEOUT): cv.All(
+                cv.positive_time_period_milliseconds,
+                cv.Range(max=cv.TimePeriod(seconds=MAX_IDLE_TIMEOUT_SECONDS)),
+            ),
             # Page: js_local replaces the page that is otherwise downloaded from js_url while compiling. With
             # `local: false` the browser loads it from js_url instead.
             cv.Optional(CONF_CSS_URL): cv.string,
@@ -265,15 +287,22 @@ def _get_keypad_config(config: ConfigType) -> str | None:
     return None
 
 
-def _build_index_html(config: ConfigType, has_embedded_js: bool) -> str:
+def _resource_url(path: str, content: str) -> str:
+    """URL that changes with the content, because browsers keep the file as long as the URL stays the same."""
+    return f"{path}?v={hashlib.sha256(content.encode('utf-8')).hexdigest()[:12]}"
+
+
+def _build_index_html(
+    config: ConfigType, embedded_js: str | None, embedded_css: str | None
+) -> str:
     html = "<!DOCTYPE html><html><head><meta charset=UTF-8><link rel=icon href=data:>"
-    if CONF_CSS_INCLUDE in config:
-        html += "<link rel=stylesheet href=/0.css>"
+    if embedded_css is not None:
+        html += f'<link rel=stylesheet href="{_resource_url("/0.css", embedded_css)}">'
     if config[CONF_CSS_URL]:
         html += f'<link rel=stylesheet href="{config[CONF_CSS_URL]}">'
     html += "</head><body><esp-app></esp-app>"
-    if has_embedded_js:
-        html += "<script src=/0.js></script>"
+    if embedded_js is not None:
+        html += f'<script src="{_resource_url("/0.js", embedded_js)}"></script>'
     if config[CONF_JS_URL] and not config[CONF_LOCAL] and not config[CONF_JS_LOCAL]:
         html += f'<script src="{config[CONF_JS_URL]}"></script>'
     html += "</body></html>"
@@ -321,6 +350,20 @@ async def to_code(config: ConfigType) -> None:
     if config[CONF_ENABLE_PRIVATE_NETWORK_ACCESS]:
         cg.add_define("USE_WEBKEYPAD_PRIVATE_NETWORK_ACCESS")
 
+    if CONF_IDLE_TIMEOUT in config:
+        cg.add_define(
+            "WEB_KEYPAD_IDLE_TIMEOUT_MS", config[CONF_IDLE_TIMEOUT].total_milliseconds
+        )
+    if origins := config.get(CONF_ALLOWED_ORIGINS):
+        if "*" in origins:
+            cg.add_define("USE_WEBKEYPAD_ALLOW_ANY_ORIGIN")
+        else:
+            # The items of a C++ list
+            cg.add_define(
+                "USE_WEBKEYPAD_ALLOWED_ORIGINS",
+                cg.RawExpression(", ".join(f'"{origin}"' for origin in origins)),
+            )
+
     if (lambda_config := config.get(CONF_SERVICE_LAMBDA)) is not None:
         lambda_ = await cg.process_lambda(
             lambda_config,
@@ -339,16 +382,21 @@ async def to_code(config: ConfigType) -> None:
         )
 
     embedded_js = _get_embedded_js(config)
+    embedded_css = (
+        _read_file(config[CONF_CSS_INCLUDE]) if CONF_CSS_INCLUDE in config else None
+    )
     # The index page is so short that compressing it gains nothing.
     _add_resource(
-        "INDEX_HTML", _build_index_html(config, embedded_js is not None), compress=False
+        "INDEX_HTML",
+        _build_index_html(config, embedded_js, embedded_css),
+        compress=False,
     )
     if embedded_js is not None:
         cg.add_define("USE_WEBKEYPAD_JS_INCLUDE")
         _add_resource("JS_INCLUDE", embedded_js)
-    if CONF_CSS_INCLUDE in config:
+    if embedded_css is not None:
         cg.add_define("USE_WEBKEYPAD_CSS_INCLUDE")
-        _add_resource("CSS_INCLUDE", _read_file(config[CONF_CSS_INCLUDE]))
+        _add_resource("CSS_INCLUDE", embedded_css)
     if (keypad_config := _get_keypad_config(config)) is not None:
         cg.add_define("USE_WEBKEYPAD_CONFIG_INCLUDE")
         # Sent as part of an event, so it can't be compressed.

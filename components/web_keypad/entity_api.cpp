@@ -102,8 +102,7 @@ void WebServer::set_json_sorting_(JsonObject root, EntityBase *entity) const {
 // ---------------------------------------------------------------------------------------------------------------------
 
 /// Call `apply` with the value of a numeric parameter, if it is present and valid.
-template<typename T, typename F>
-[[maybe_unused]] static void with_number(JsonObject doc, ProgmemStr name, F &&apply) {
+template<typename T, typename F> [[maybe_unused]] static void with_number(JsonObject doc, ProgmemStr name, F &&apply) {
   const JsonVariant param = doc[name];
   if (param.isNull())
     return;
@@ -709,8 +708,8 @@ JsonText WebServer::entity_json(datetime::DateTimeEntity *obj, JsonDetail detail
   JsonObject root = builder.root();
 
   char value[32];
-  snprintf(value, sizeof(value), "%d-%02d-%02d %02d:%02d:%02d", obj->year, obj->month, obj->day, obj->hour,
-           obj->minute, obj->second);
+  snprintf(value, sizeof(value), "%d-%02d-%02d %02d:%02d:%02d", obj->year, obj->month, obj->day, obj->hour, obj->minute,
+           obj->second);
   set_json_state<const char *, const char *>(root, obj, "datetime", value, value, detail);
   if (detail == DETAIL_ALL)
     this->set_json_sorting_(root, obj);

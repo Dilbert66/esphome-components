@@ -1,16 +1,12 @@
 #pragma once
 
-#if not defined(USE_ESP_IDF)
+#if !defined(USE_ESP_IDF)
 #include "Arduino.h"
-#else
-#define ESP32
 #endif
 
+#include <atomic>
 #include <queue>
 #include "ECPSoftwareSerial.h"
-
-
-// #define DEBUG
 
 #define MONITORTX
 
@@ -19,30 +15,31 @@
 #ifdef ESP32
 #define CMDQUEUESIZE 5
 #else
-#define CMDQUEUESIZE 2
+#define CMDQUEUESIZE 4
 #endif
 #define FAULTQUEUESIZE 5
+#define MAXFAULTPOLLS 10  // times we ask the panel to read a pending fault before we drop it
 #define LRRADDR 3
 
 // Used to read bits on F7 message
 #define BIT_MASK_BYTE1_BEEP 0x07
 #define BIT_MASK_BYTE1_NIGHT 0x10
-//F7 00 00 51 10 21 00 - 50 28 - 02 00 00 4C //fault lowbat
-//F7 00 00 07 10 16 00 - 12 28 - 02 00 00 20 //check co
-//F7 00 00 07 10 03 00 - 00 28 - 02 00 00 46 //fault open
-//F7 00 00 40 00 08 00 - 5C 28 - 02 00 00 33 //system ready low bat
-//F7 00 00 20 00 08 00 - 4C 28 - 02 00 00 53 /system not ready low bat
-//F7 00 00 03 10 08 00 - CC 28 - 02 00 00 31 // system arming stay
-//F7 00 00 03 10 08 00 - CC 28 - 02 00 00 31 // system armed stay
-//F7 00 00 40 00 BF 00 - 12 28 - 02 00 00 43 //system check 103 ready
-//F7 00 00 20 00 BF 04 - 02 28 - 02 00 00 43 //system check 103 not ready
-//F7 00 00 20 00 04 01 - 50 38 - 02 00 00 42 // zone bypass
-//F7 00 00 03 10 17 00 - 80 2B - 02 00 00 41 // alarm zone 17 , in alarm
-//F7 00 00 02 00 08 00 - 8C 28 - 02 00 00 44 //entry when armed
-//F7 00 00 03 10 17 00 - 00 2A - 02 00 00 41 // alarm zone 17 , cleared, disarmed
-//F7 00 00 03 10 EA 00 - 00 2A - 02 00 00 45 // exit alarm
-//F7 00 00 03 10 EA 00 - 00 2A - 02 00 00 45 //alarm cancelled
-//F7 00 00 07 10 12 00 - 80 08 - 02 00 00 41  //armed stay countdown
+//F7 00 00 51 10 21 00 - 50 28 - 02 00 00 4C // fault lowbat
+//F7 00 00 07 10 16 00 - 12 28 - 02 00 00 20 // check co
+//F7 00 00 07 10 03 00 - 00 28 - 02 00 00 46 // fault open
+//F7 00 00 40 00 08 00 - 5C 28 - 02 00 00 33 // system ready low bat
+//F7 00 00 20 00 08 00 - 4C 28 - 02 00 00 53 // system not ready low bat
+// F7 00 00 03 10 08 00 - CC 28 - 02 00 00 31 // system arming stay
+// F7 00 00 03 10 08 00 - CC 28 - 02 00 00 31 // system armed stay
+//F7 00 00 40 00 BF 00 - 12 28 - 02 00 00 43 // system check 103 ready
+//F7 00 00 20 00 BF 04 - 02 28 - 02 00 00 43 // system check 103 not ready
+// F7 00 00 20 00 04 01 - 50 38 - 02 00 00 42 // zone bypass
+// F7 00 00 03 10 17 00 - 80 2B - 02 00 00 41 // alarm zone 17 , in alarm
+//F7 00 00 02 00 08 00 - 8C 28 - 02 00 00 44 // entry when armed
+// F7 00 00 03 10 17 00 - 00 2A - 02 00 00 41 // alarm zone 17 , cleared, disarmed
+// F7 00 00 03 10 EA 00 - 00 2A - 02 00 00 45 // exit alarm
+//F7 00 00 03 10 EA 00 - 00 2A - 02 00 00 45 // alarm cancelled
+//F7 00 00 07 10 12 00 - 80 08 - 02 00 00 41  // armed stay countdown
 #define BIT_MASK_BYTE2_ARMED_HOME 0x80
 #define BIT_MASK_BYTE2_LOW_BAT 0x40
 #define BIT_MASK_BYTE2_ZONE_FIRE 0x20
@@ -66,7 +63,6 @@
 
 #define MAX_MODULES 9
 
-// enum ecpState { sPulse, sNormal, sAckf7,sSendkpaddr,sPolling };
 #define sPulse 1
 #define sNormal 2
 #define sAckf7 3
@@ -76,274 +72,261 @@
 
 struct statusFlagType
 {
-    char beeps : 3;
-    uint8_t armedStay : 1;
-    uint8_t armedAway : 1;
-    uint8_t night : 1;
-    uint8_t instant : 1;
-    uint8_t chime : 1;
-    uint8_t acPower : 1;
-    uint8_t acLoss : 1;
-    uint8_t ready : 1;
-    uint8_t entryDelay : 1;
-    uint8_t programMode : 1;
-    uint8_t zoneBypass : 1;
-    uint8_t zoneAlarm : 1;
-    uint8_t alarm : 1;
-    uint8_t check : 1;
-    uint8_t systemFlag : 1;
-    uint8_t lowBattery : 1;
-    uint8_t systemTrouble : 1;
-    uint8_t fire : 1;
-    uint8_t fireZone : 1;
-    uint8_t backlight : 1;
-    uint8_t armed : 1;
-    uint8_t away : 1;
-    uint8_t bypass : 1;
-    uint8_t inAlarm : 1;
-    uint8_t noAlarm : 1;
-    uint8_t exitDelay : 1;
-    uint8_t cancel : 1;
-    uint8_t fault : 1;
-    uint8_t panicAlarm : 1;
-    char keypad[4];
-    int zone;
-    char prompt1[18];
-    char prompt2[18];
-    char promptPos;
-    uint8_t attempts = 10;
-    struct
-    {
-        int code;
-        uint8_t qual;
-        int data;
-        uint8_t partition;
-    } lrr;
+  char beeps : 3;
+  uint8_t armedStay : 1;
+  uint8_t armedAway : 1;
+  uint8_t night : 1;
+  uint8_t instant : 1;
+  uint8_t chime : 1;
+  uint8_t acPower : 1;
+  uint8_t acLoss : 1;
+  uint8_t ready : 1;
+  uint8_t entryDelay : 1;
+  uint8_t programMode : 1;
+  uint8_t zoneBypass : 1;
+  uint8_t zoneAlarm : 1;
+  uint8_t alarm : 1;
+  uint8_t check : 1;
+  uint8_t systemFlag : 1;
+  uint8_t lowBattery : 1;
+  uint8_t systemTrouble : 1;
+  uint8_t fire : 1;
+  uint8_t fireZone : 1;
+  uint8_t backlight : 1;
+  uint8_t armed : 1;
+  uint8_t away : 1;
+  uint8_t bypass : 1;
+  uint8_t inAlarm : 1;
+  uint8_t noAlarm : 1;
+  uint8_t exitDelay : 1;
+  uint8_t cancel : 1;
+  uint8_t fault : 1;
+  uint8_t panicAlarm : 1;
+  char keypad[4];
+  int zone;
+  char prompt1[18];
+  char prompt2[18];
+  char promptPos;
+  uint8_t attempts = 10;
+  struct
+  {
+    int code;
+    uint8_t qual;
+    int data;
+    uint8_t partition;
+  } lrr;
 };
 
 struct expanderType
 {
-    char expansionAddr;
-    char expFault;
-    char expFaultBits;
-    char relayState;
-    uint8_t idx;
+  char expansionAddr;
+  char expFault;
+  char expFaultBits;
+  char relayState;
+  uint8_t idx;
 };
-const expanderType expanderType_INIT = {.expansionAddr = 0xFF,.expFault = 0, .expFaultBits = 0, .relayState = 0, .idx = 0};
+const expanderType expanderType_INIT = {
+    .expansionAddr = 0xFF, .expFault = 0, .expFaultBits = 0, .relayState = 0, .idx = 0};
 
 struct keyType
 {
-    char key;
-    uint8_t kpaddr;
-    bool direct;
-    uint8_t count;
-    uint8_t seq;
+  char key;
+  uint8_t kpaddr;
+  bool direct;
+  uint8_t count;
+  uint8_t seq;
 };
 const keyType keyType_INIT = {.key = 0, .kpaddr = 0, .direct = false, .count = 0, .seq = 0};
 
 struct cmdQueueItem
 {
-    char cbuf[CMDBUFSIZE];
-    char extbuf[CMDBUFSIZE];
-    bool newCmd;
-    bool newExtCmd;
-    size_t size;
-    size_t rawsize;
-    struct statusFlagType statusFlags;
+  char cbuf[CMDBUFSIZE];
+  char extbuf[CMDBUFSIZE];
+  bool newCmd;
+  bool newExtCmd;
+  size_t size;
+  size_t rawsize;
+  struct statusFlagType statusFlags;
 };
 struct rfSerialQueueItem
 {
   uint8_t fault;
-  uint32_t serial; 
-  uint8_t idx; 
+  uint32_t serial;
+  uint8_t idx;
 };
-//const cmdQueueItem cmdQueueItem_INIT = {.newCmd = false, .newExtCmd = false,.size=0,.rawsize=0};
 
 class Vista
 {
 
-public:
-    Vista();
-    ~Vista();
-    void begin(int receivePin, int transmitPin, char keypadAddr, int monitorTxPin, bool invertRx = true, bool invertTx = true, bool invertMon = true, uint8_t inputRx = INPUT, uint8_t inputMon = INPUT);
-    void stop();
-    bool handle();
-    void printStatus();
-    void printTrouble();
-    void decodeBeeps();
-    void decodeKeypads();
-    void printPacket(char *, int);
-    void write(const char *);
-    void write(const char);
-    void write(const char *, uint8_t addr);
-    void write(const char, uint8_t addr);
-    void writeDirect(const char *keys, uint8_t addr, size_t len,bool auiFlag=false);
-    statusFlagType statusFlags;
-    void setKpAddr(char keypadAddr)
-    {
-        if (keypadAddr > 0)
-            _kpAddr = keypadAddr;
-    }
-    void addModule(uint8_t addr);
-    void gpioISRHandler();
-    void rxHandleISR();
-    void startPollRequest(uint8_t addr);
+ public:
+  Vista();
+  ~Vista();
+  void begin(int receivePin, int transmitPin, char keypadAddr, int monitorTxPin, bool invertRx = true,
+             bool invertTx = true, bool invertMon = true, uint8_t inputRx = INPUT, uint8_t inputMon = INPUT);
+  void stop();
+  bool handle();
+  void write(const char *);
+  void write(const char);
+  void write(const char *, uint8_t addr);
+  void write(const char, uint8_t addr);
+  void writeDirect(const char *keys, uint8_t addr, size_t len, bool auiFlag = false);
+  statusFlagType statusFlags;
+  void setKpAddr(char keypadAddr)
+  {
+    if (keypadAddr > 0)
+      _kpAddr = keypadAddr;
+  }
+  void addModule(uint8_t addr);
+  void rxHandleISR();
+  void startPollRequest(uint8_t addr);
 
-    void txHandleISR();
-    bool areEqual(char *, char *, uint8_t);
-    bool keybusConnected, connected;
-    int toDec(int);
-    void resetStatus();
-    void initSerialHandlers(int, int, int);
+  void txHandleISR();
+  bool keybusConnected, connected;
+  int toDec(int);
 
+  bool lrrSupervisor;
+  void setExpFault(int, bool);
+  void setRFFault(uint8_t fault, uint32_t serial);
+  bool charAvail();
+  bool cmdAvail();
+  cmdQueueItem *getNextCmd();
+  bool sendPending();
+  void set_rf_emulation(bool emulate);
+  void set_rf_addr(uint8_t addr);
+  bool get_rf_emulation();
 
-    bool lrrSupervisor;
-    void setExpFault(int, bool);
-    void setRFFault(uint8_t fault,uint32_t serial);
-    bool charAvail();
-    bool cmdAvail();
-    cmdQueueItem * getNextCmd();
-    bool sendPending();
-    void set_rf_emulation(bool emulate);
-    void set_rf_addr(uint8_t addr);
-    bool get_rf_emulation();
-
-    // std::queue<struct cmdQueueItem> cmdQueue;
-
-private:
+ private:
 #ifndef ESP32
-    static uint32_t m_savedPS;
+  static uint32_t m_savedPS;
 #else
-    static portMUX_TYPE m_interruptsMux;
+  static portMUX_TYPE m_interruptsMux;
 #endif
-    static void disableInterrupts();
-    static void restoreInterrupts();
-    SoftwareSerial *vistaSerial, *vistaSerialMonitor;
-    bool _newExtCmd, _newCmd;
-    bool _filterOwnTx;
-    expanderType _zoneExpanders[MAX_MODULES];
-    uint8_t _moduleIdx;
-    char *_cbuf, *_extbuf, *_extcmd;
-    char _lcbuf[14];
-    uint8_t _lcbuflen;
-    uint8_t _retriesf9;
-    char _expectCmd;
-    keyType *_outbuf;
-    char *_tmpOutBuf;
-    cmdQueueItem *_cmdQueue;
-    volatile uint8_t _outbufIdx, _inbufIdx;
-    uint8_t _outcmdIdx, _incmdIdx;
-    int _rxPin, _txPin;
-    volatile char _kpAddr;
-    char _monitorPin;
-    volatile char _rxState;
-    volatile unsigned long _lowTime, _highTime;
-    volatile bool _pendingAck;
-    uint8_t *_faultQueue;
-    rfSerialQueueItem *_rfSerialQueue;
-    char _expectByte;
-    volatile uint8_t _retries;
-    volatile uint8_t _retryAddr;
-    //volatile bool sending;
-    bool _emulate_rf_receiver=false;
-    uint8_t _rf_addr=0;
-    volatile uint8_t _markPulse;
-    volatile int _extIdx;
-    uint8_t _writeSeq;
-    char _expFault;
-    char _expFaultBits;
-    bool _invertRead;
-    uint8_t _outFaultIdx, _inFaultIdx,_outRfSerialIdx,_inRfSerialIdx;
-    volatile bool _is2400;
-    // poll window request bytes, one per panel pulse: [0] addresses 0-7 go out at the end of the
-   // sync, [1] 8-15 at the end of the panel's first short low pulse, [2] 16-23 at the end of the second
-    char _pollMask[3];
-    volatile uint8_t _pollBytes = 0;  // how many of _pollMask we send this window
-    volatile uint8_t _pollSlot = 0;   // next _pollMask index to send, 0 = none pending
+  static void disableInterrupts();
+  static void restoreInterrupts();
+  SoftwareSerial *vistaSerial, *vistaSerialMonitor;
+  bool _newExtCmd, _newCmd;
+  bool _filterOwnTx;
+  expanderType _zoneExpanders[MAX_MODULES];
+  uint8_t _moduleIdx;
+  char *_cbuf, *_extbuf, *_extcmd;
+  char _lcbuf[14];
+  uint8_t _lcbuflen;
+  uint8_t _retriesf9;
+  char _expectCmd;
+  keyType *_outbuf;
+  char *_tmpOutBuf;
+  cmdQueueItem *_cmdQueue;
+  volatile uint8_t _outbufIdx, _inbufIdx;
+  // Written by the panel task and read by the main loop, which can run on different cores
+  std::atomic<uint8_t> _outcmdIdx, _incmdIdx;
+  int _rxPin, _txPin;
+  volatile char _kpAddr;
+  int _monitorPin;
+  volatile char _rxState;
+  volatile unsigned long _lowTime, _highTime;
+  volatile bool _pendingAck;
+  expanderType *_faultQueue;  // each entry keeps the fault as it was when it happened
+  rfSerialQueueItem *_rfSerialQueue;
+  char _expectByte;
+  volatile uint8_t _retries;
+  volatile uint8_t _retryAddr;
+  bool _emulate_rf_receiver = false;
+  uint8_t _rf_addr = 0;
+  volatile uint8_t _markPulse;
+  volatile int _extIdx;
+  uint8_t _writeSeq;
+  bool _invertRead;
+  uint8_t _outFaultIdx, _inFaultIdx, _outRfSerialIdx, _inRfSerialIdx;
+  volatile bool _is2400;
+  // poll window request bytes, one per panel pulse: [0] addresses 0-7 go out at the end of the
+  // sync, [1] 8-15 at the end of the panel's first short low pulse, [2] 16-23 at the end of the second
+  char _pollMask[3];
+  volatile uint8_t _pollBytes = 0;  // how many of _pollMask we send this window
+  volatile uint8_t _pollSlot = 0;   // next _pollMask index to send, 0 = none pending
 
-    void setNextFault(uint8_t);
-    void setNextRfSerial(uint8_t fault,uint32_t serial);
-    expanderType peekNextFault();
-    expanderType getNextFault();
-    rfSerialQueueItem peekNextRfSerial();
-    rfSerialQueueItem getNextRfSerial();
+  // These return false and change nothing when the queue is full
+  bool setNextFault(uint8_t);
+  bool setNextRfSerial(uint8_t fault, uint32_t serial);
+  bool pushKey(const keyType &kt);
+  size_t keySpace();
+  expanderType peekNextFault();
+  expanderType getNextFault();
+  rfSerialQueueItem peekNextRfSerial();
+  rfSerialQueueItem getNextRfSerial();
 
+  void onAUI(char *, int *);
+  void onDisplay(char *, int *);
+  void writeChars();
+  void readChars(int, char *, int *);
+  bool validChksum(char *, int, int);
+  void readChar(char *, int *);
+  void onLrr(char *, int *);
+  void onExp(char *);
+  void onRF(char *);
+  keyType getChar();
+  keyType peekNextChar();
+  size_t decodePacket();
+  uint8_t getExtBytes();
+  void pushExtBuffer();
+  void sendBuffer(char *lcbuf, uint8_t lcbuflen);
+  void ckSumSendBuffer(char *lcbuf, uint8_t lcbuflen);
 
-    void onAUI(char *, int *);
-    void onDisplay(char *, int *);
-    void writeChars();
-    void readChars(int, char *, int *);
-    bool validChksum(char *, int, int);
-    void readChar(char *, int *);
-    void onLrr(char *, int *);
-    void onExp(char *);
-    void onRF(char *);
-    keyType getChar();
-    keyType peekNextChar();
-    size_t decodePacket();
-    uint8_t getExtBytes();
-    void pushExtBuffer();
-    void sendBuffer(char *lcbuf,uint8_t lcbuflen);
-    void ckSumSendBuffer(char *lcbuf,uint8_t lcbuflen);
+  void pushCmdQueueItem(size_t cmdsize = 0, size_t rawsize = 0);
 
-    void pushCmdQueueItem(size_t cmdsize=0,size_t rawsize=0);
+  char IRAM_ATTR addrToBitmask1(char addr)
+  {
+    if (addr > 7)
+      return 0xFF;
+    else
+      return 0xFF ^ (0x01 << (addr));
+  }
+  char IRAM_ATTR addrToBitmask2(char addr)
+  {
+    if (addr < 8)
+      return 0;
+    else if (addr > 16)
+      return 0xFF;
+    else
+      return 0xFF ^ (0x01 << (addr - 8));
+  }
+  char IRAM_ATTR addrToBitmask3(char addr)
+  {
+    if (addr < 16)
+      return 0;
+    else
+      return 0xFF ^ (0x01 << (addr - 16));
+  }
 
+  void hw_wdt_disable();
+  void hw_wdt_enable();
 
-    char IRAM_ATTR addrToBitmask1(char addr)
-    {
-        if (addr > 7)
-            return 0xFF;
-        else
-            return 0xFF ^ (0x01 << (addr));
-    }
-    char IRAM_ATTR addrToBitmask2(char addr)
-    {
-        if (addr < 8)
-            return 0;
-        else if (addr > 16)
-            return 0xFF;
-        else
-            return 0xFF ^ (0x01 << (addr - 8));
-    }
-    char IRAM_ATTR addrToBitmask3(char addr)
-    {
-        if (addr < 16)
-            return 0;
-        else
-            return 0xFF ^ (0x01 << (addr - 16));
-    }
+#if defined(USE_ESP_IDF)
 
-    void hw_wdt_disable();
-    void hw_wdt_enable();
+  unsigned long IRAM_ATTR micros() { return (unsigned long) (esp_timer_get_time()); }
 
+  unsigned long millis() { return (unsigned long) (esp_timer_get_time() / 1000ULL); }
 
-
-#if defined (USE_ESP_IDF)
-
-unsigned long IRAM_ATTR micros() {
-  return (unsigned long)(esp_timer_get_time());
-}
-
-unsigned long millis() {
-    return (unsigned long)(esp_timer_get_time() / 1000ULL);
- }
-
-#if not defined(NOP)
-#define NOP __asm__ __volatile__ ("nop\n\t")
+#if !defined(NOP)
+#define NOP __asm__ __volatile__("nop\n\t")
 #endif
-void IRAM_ATTR delayMicroseconds(uint32_t us) {
-  uint64_t m = (uint64_t)esp_timer_get_time();
-  if (us) {
-    uint64_t e = (m + us);
-    if (m > e) {  //overflow
-      while ((uint64_t)esp_timer_get_time() > e) {
+  void IRAM_ATTR delayMicroseconds(uint32_t us)
+  {
+    uint64_t m = (uint64_t) esp_timer_get_time();
+    if (us)
+    {
+      uint64_t e = (m + us);
+      if (m > e)
+      {  // overflow
+        while ((uint64_t) esp_timer_get_time() > e)
+        {
+          NOP;
+        }
+      }
+      while ((uint64_t) esp_timer_get_time() < e)
+      {
         NOP;
       }
     }
-    while ((uint64_t)esp_timer_get_time() < e) {
-      NOP;
-    }
   }
-}
- #endif
+#endif
 };

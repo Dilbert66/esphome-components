@@ -11,11 +11,15 @@ def AUTO_LOAD() -> list[str]:
     return [] if CORE.is_esp32 else ["socket"]
 
 
-# MG_MAX_CONNECTIONS in mongoose_config.h
+# Connections to the device at the same time. Not for the ESP32, where the system sets the limit.
 MAX_CONNECTIONS = 5
 
 # Connections that the device itself opens, for example to Telegram
 MAX_OUTGOING_CONNECTIONS = 2
+
+# Largest request, or response from a server, on the ESP32. The default of mongoose is 3 MB, more than its whole memory.
+# mongoose_config.h has the values for the other chips.
+MAX_RECV_SIZE_ESP32 = 32768
 
 
 def _has_client() -> bool:
@@ -57,6 +61,7 @@ async def to_code(config: ConfigType) -> None:
         cg.add_build_flag("-DMG_ARCH=MG_ARCH_ESP32")
         cg.add_build_flag("-DMG_TLS=MG_TLS_MBED")
         cg.add_build_flag("-DMG_IO_SIZE=512")
+        cg.add_build_flag(f"-DMG_MAX_RECV_SIZE={MAX_RECV_SIZE_ESP32}")
         if Version.parse(ESPHOME_VERSION) >= Version.parse("2026.10.0"):
             from esphome.components.esp32 import require_mbedtls_tls
 
@@ -64,5 +69,6 @@ async def to_code(config: ConfigType) -> None:
     else:
         # Settings in mongoose_config.h, network code in mongoose_esphome.cpp
         cg.add_build_flag("-DMG_ARCH=MG_ARCH_CUSTOM")
+        cg.add_build_flag(f"-DMG_LIB_MAX_CONNECTIONS={MAX_CONNECTIONS}")
         if _has_client():
             cg.add_build_flag("-DMG_LIB_CLIENT=1")

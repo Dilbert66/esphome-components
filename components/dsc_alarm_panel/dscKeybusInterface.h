@@ -20,13 +20,7 @@
 #ifndef dscKeybusInterface_h
 #define dscKeybusInterface_h
 
-// // DSC Classic Series
-// #if defined dscClassicSeries
-// #include "dscClassic.h" //not supported
-
 // DSC PowerSeries
-//#else
 #include "dscKeybus.h"
 
-//#endif  // dscClassicSeries, dscKeypadInterface
-#endif  // dscKeybusInterface_h
+#endif // dscKeybusInterface_h

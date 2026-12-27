@@ -261,7 +261,7 @@ static jmp_buf regexp_error_return;
 typedef unsigned char byte;
 
 // error codes raised during regexp processing
-static byte error (const char err)
+static byte error (const signed char err)
 {
   // does not return
   longjmp (regexp_error_return, err);
@@ -524,10 +524,10 @@ init: /* using goto's to optimize tail recursion */
 
 // functions below written by Nick Gammon ...
 
-char MatchState::Match (const char * volatile pattern, unsigned int volatile index)
+signed char MatchState::Match (const char * volatile pattern, unsigned int volatile index)
 {
   // set up for throwing errors
-  char rtn = setjmp (regexp_error_return);
+  signed char rtn = setjmp (regexp_error_return);
   
   // error return
   if (rtn)

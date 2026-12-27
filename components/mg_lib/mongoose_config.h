@@ -57,7 +57,7 @@
 
 // Open connections, without the listening socket. When all are in use, an idle one makes room for the next.
 #ifndef MG_MAX_CONNECTIONS
-#define MG_MAX_CONNECTIONS 5
+#define MG_MAX_CONNECTIONS MG_LIB_MAX_CONNECTIONS  // set by __init__.py
 #endif
 
 // The ESP8266 keeps string constants in RAM, so the log messages of mongoose cost too much there.

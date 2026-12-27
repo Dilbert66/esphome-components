@@ -280,7 +280,7 @@ void DSCkeybushome::set_defaultPartition(uint8_t dp)
 
 void DSCkeybushome::set_expanderAddr(uint8_t addr)
 {
-#if not defined(DISABLE_EXPANDER)
+#if !defined(DISABLE_EXPANDER)
   dsc.addModule(addr);
 #endif
 }
@@ -519,7 +519,7 @@ void DSCkeybushome::setup()
 #endif
 
 #if defined(USE_API)
-#if defined(USE_API_CUSTOM_SERVICES) or defined(USE_API_SERVICES)
+#if defined(USE_API_CUSTOM_SERVICES) || defined(USE_API_SERVICES)
   register_service(&DSCkeybushome::set_alarm_state, "set_alarm_state", {"state", "code", "partition"});
   register_service(&DSCkeybushome::alarm_disarm, "alarm_disarm", {"code"});
 #if defined(USE_TIME)
@@ -546,7 +546,7 @@ void DSCkeybushome::setup()
 #ifdef MODULESUPERVISION
   dsc.enableModuleSupervision = true;
 #endif
-#if not defined(DISABLE_EXPANDER)
+#if !defined(DISABLE_EXPANDER)
   dsc.addModule(expanderAddr1);
   dsc.addModule(expanderAddr2);
 #endif
@@ -635,7 +635,7 @@ void DSCkeybushome::set_panel_time_manual(int32_t year, int32_t month, int32_t d
 // Opens or closes a zone of the emulated zone expander.
 void DSCkeybushome::set_zone_fault(int32_t zone, bool fault)
 {
-#if not defined(DISABLE_EXPANDER)
+#if !defined(DISABLE_EXPANDER)
   ESP_LOGI(TAG, "Setting Zone Fault: %ld,%d", (long)zone, fault);
   dsc.setZoneFault(zone, fault);
 #endif

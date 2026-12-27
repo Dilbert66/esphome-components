@@ -1,5 +1,6 @@
 #include "web_server.h"
 
+#include <algorithm>
 #include <cinttypes>
 #include <cstring>
 
@@ -34,97 +35,16 @@ namespace web_keypad {
 
 static const char *const TAG = "web_keypad";
 
-static constexpr uint32_t PING_INTERVAL_MS = 10000;
-/// Reconnect delay the browser uses after losing the event stream, or when it got none because all are taken.
-static constexpr uint32_t EVENT_RETRY_MS = 20000;
-#ifdef MG_MAX_CONNECTIONS
-/// Event streams at the same time. One connection stays free, so that the open pages can always send commands.
-/// The ESP32 has no fixed number of connections, so MG_MAX_CONNECTIONS does not exist there.
-static constexpr int MAX_EVENT_STREAMS = MG_MAX_CONNECTIONS > 1 ? MG_MAX_CONNECTIONS - 1 : 1;
-#endif
-/// An event stream with this much unsent data is considered dead.
-static constexpr size_t MAX_UNSENT_BYTES = 10000;
-
-/// Per connection state, kept in the user data area of the mongoose connection. Starts zeroed.
-struct ConnectionState {
-  uint32_t js_offset;          // next byte of the script to send
-  uint16_t last_used;          // lower half of millis() when the connection was last busy
-  bool keypad_config_pending;  // event stream that is still waiting for the keypad layout
-};
-static_assert(sizeof(ConnectionState) <= MG_DATA_SIZE, "mongoose user data area is too small");
-
-static ConnectionState &connection_state(mg_connection *c) { return *reinterpret_cast<ConnectionState *>(c->data); }
-
-static const char *event_name(EventType type) {
-  switch (type) {
-    case EventType::STATE:
-      return "state";
-    case EventType::LOG:
-      return "log";
-    case EventType::OTA:
-      return "ota";
-    default:
-      return "ping";
-  }
-}
+/// Time between two attempts to open the port.
+static constexpr uint32_t LISTEN_RETRY_MS = 10000;
+/// The main loop runs without pauses until a transfer has been still for this long.
+static constexpr uint32_t TRANSFER_PAUSE_MS = 500;
 
 static void log_heap() {
 #ifdef USE_ESP32
   ESP_LOGD(TAG, "Heap: free %" PRIu32 ", minimum free %" PRIu32 ", largest block %u", esp_get_free_heap_size(),
            esp_get_minimum_free_heap_size(), (unsigned) heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
 #endif
-}
-
-// ---------------------------------------------------------------------------------------------------------------------
-// Sending helpers
-//
-// mg_send() reserves the space for a block at once and can read from flash on the ESP8266. mg_printf() can do neither:
-// it adds one character at a time and copies the whole buffer whenever it has grown by MG_IO_SIZE.
-// ---------------------------------------------------------------------------------------------------------------------
-
-static bool send_data(mg_connection *c, const void *data, size_t len) { return len == 0 || mg_send(c, data, len); }
-
-static bool send_flash(mg_connection *c, ProgmemStr text) {
-  const char *ptr = reinterpret_cast<const char *>(text);
-#ifdef USE_ESP8266
-  return send_data(c, ptr, strlen_P(ptr));
-#else
-  return send_data(c, ptr, strlen(ptr));
-#endif
-}
-
-/// Send a status line with headers, followed by the common headers and the empty line.
-static void send_headers(mg_connection *c, ProgmemStr headers, size_t content_length) {
-  char buf[40];
-  int len = ESPHOME_snprintf_P(buf, sizeof(buf), ESPHOME_PSTR("Content-Length: %u\r\n\r\n"), (unsigned) content_length);
-  send_flash(c, headers);
-#if WEB_KEYPAD_IDLE_TIMEOUT_MS > 0
-  // Announce 3/5 of the real time: a browser that respects it stops using the connection before we close it, so that a
-  // command is not sent on a connection that is just being closed.
-  char keep_alive[36];
-  int keep_alive_len = ESPHOME_snprintf_P(keep_alive, sizeof(keep_alive), ESPHOME_PSTR("Keep-Alive: timeout=%u\r\n"),
-                                          (unsigned) (WEB_KEYPAD_IDLE_TIMEOUT_MS * 3 / 5000));
-  send_data(c, keep_alive, keep_alive_len);
-#endif
-  send_data(c, buf, len);
-}
-
-/// Send one server-sent event. `data` may point to flash. The id and retry fields are left out when `retry` is 0.
-static void send_event(mg_connection *c, const char *name, const char *data, size_t len, uint32_t id = 0,
-                       uint32_t retry = 0) {
-  char head[80];
-  int head_len;
-  if (retry != 0) {
-    head_len = ESPHOME_snprintf_P(head, sizeof(head),
-                                  ESPHOME_PSTR("id: %" PRIu32 "\r\nretry: %" PRIu32 "\r\nevent: %s\r\ndata: "), id,
-                                  retry, name);
-  } else {
-    head_len = ESPHOME_snprintf_P(head, sizeof(head), ESPHOME_PSTR("event: %s\r\ndata: "), name);
-  }
-  if (!send_data(c, head, head_len) || !send_data(c, data, len) || !send_flash(c, ESPHOME_F("\r\n\r\n"))) {
-    // Out of memory. A partial event would corrupt the stream; the browser reconnects by itself.
-    c->is_closing = 1;
-  }
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -171,9 +91,7 @@ void WebServer::setup() {
   }
 #endif
 
-  // Keeps the event streams alive and detects the dead ones.
-  this->set_interval(PING_INTERVAL_MS,
-                     [this]() { this->push_(EventType::PING, "", 0, millis(), EVENT_RETRY_MS); });
+  this->start_ping_();
 }
 
 void WebServer::loop() {
@@ -191,16 +109,28 @@ void WebServer::loop() {
 #if defined(USE_WIFI) && !defined(USE_CAPTIVE_PORTAL)
     has_network = has_network || wifi::global_wifi_component->is_ap_active();
 #endif
-    if (has_network) {
+    if (has_network && (this->last_listen_attempt_ == 0 || millis() - this->last_listen_attempt_ >= LISTEN_RETRY_MS)) {
+      this->last_listen_attempt_ = std::max<uint32_t>(millis(), 1);  // 0 means never
       char addr[30];
       snprintf(addr, sizeof(addr), "http://0.0.0.0:%u", this->port_);
-      if (mg_http_listen(&this->mgr_, addr, &WebServer::event_handler, this) == nullptr)
-        ESP_LOGE(TAG, "Cannot listen on port %u", this->port_);
-      this->started_ = true;
+      this->started_ = mg_http_listen(&this->mgr_, addr, &WebServer::event_handler, this) != nullptr;
+      if (!this->started_)
+        ESP_LOGE(TAG, "Cannot listen on port %u, trying again in %u seconds", this->port_,
+                 (unsigned) (LISTEN_RETRY_MS / 1000));
     }
   }
 
   mg_mgr_poll(&this->mgr_, 0);
+
+  if (millis() - this->last_transfer_ >= TRANSFER_PAUSE_MS)
+    this->high_frequency_loop_.stop();
+}
+
+/// Called for each block of a large transfer. Only one block is handled per loop, so the usual pause between two loops
+/// would be most of the transfer time.
+void WebServer::on_transfer_progress_() {
+  this->last_transfer_ = millis();
+  this->high_frequency_loop_.start();
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -280,9 +210,10 @@ void WebServer::on_poll_(mg_connection *c) {
 }
 
 void WebServer::on_http_message_(mg_connection *c, mg_http_message *hm) {
+  if (!check_origin(c, hm))
+    return;
   // With encryption the password never leaves the browser: the payloads are encrypted instead.
-  if (this->credentials_.has_password() && !this->credentials_.crypt &&
-      !check_digest_auth(c, hm, this->credentials_))
+  if (this->credentials_.has_password() && !this->credentials_.crypt && !this->check_digest_auth_(c, hm))
     return;
 
   if (mg_match(hm->uri, mg_str("/events"), nullptr)) {
@@ -295,13 +226,13 @@ void WebServer::on_http_message_(mg_connection *c, mg_http_message *hm) {
   }
 #ifdef USE_WEBKEYPAD_CSS_INCLUDE
   if (mg_match(hm->uri, mg_str("/0.css"), nullptr)) {
-    this->handle_css_request_(c);
+    this->handle_css_request_(c, hm);
     return;
   }
 #endif
 #ifdef USE_WEBKEYPAD_JS_INCLUDE
   if (mg_match(hm->uri, mg_str("/0.js"), nullptr)) {
-    this->handle_js_request_(c);
+    this->handle_js_request_(c, hm);
     return;
   }
 #endif
@@ -319,17 +250,21 @@ void WebServer::on_http_message_(mg_connection *c, mg_http_message *hm) {
 // Static resources
 // ---------------------------------------------------------------------------------------------------------------------
 
-#ifdef MG_MAX_CONNECTIONS
-/// Whether as many pages as possible have an event stream.
-static bool all_streams_taken(const mg_connection *conns) {
-  int streams = 0;
-  for (const mg_connection *c = conns; c != nullptr; c = c->next) {
-    if (c->is_event && !c->is_closing)
-      streams++;
-  }
-  return streams >= MAX_EVENT_STREAMS;
+/// Headers of a resource that never changes without its URL changing: the index page adds a hash of the content to it.
+/// The browser keeps it, so the script only has to be sent again after an update.
+[[maybe_unused]] static void send_resource_headers(mg_connection *c, const mg_http_message *hm, ProgmemStr content_type,
+                                                   size_t len) {
+  send_flash(c, ESPHOME_F("HTTP/1.1 200 OK\r\n"
+                          "Content-Encoding: gzip\r\n"
+                          "Access-Control-Allow-Origin: *\r\n"));
+  send_flash(c, content_type);
+  send_headers(c,
+               hm->query.len > 0 ? ESPHOME_F("Cache-Control: private, max-age=31536000, immutable\r\n")
+                                 : ESPHOME_F("Cache-Control: no-cache\r\n"),
+               len);
 }
 
+#ifdef MG_MAX_CONNECTIONS
 /// Sent instead of the page when there is no event stream left for it. It opens the real page as soon as there is one.
 /// A page that is being reloaded gets this too, because the browser only closes the old stream once it has an answer.
 /// That is why the first try comes quickly, and the text is not shown before it has failed.
@@ -368,6 +303,7 @@ void WebServer::handle_index_request_(mg_connection *c) {
   send_headers(c,
                ESPHOME_F("HTTP/1.1 200 OK\r\n"
                          "Content-Type: text/html\r\n"
+                         "Cache-Control: no-cache\r\n"
                          "Access-Control-Allow-Origin: *\r\n"),
                ESPHOME_WEBKEYPAD_INDEX_HTML_SIZE);
   send_data(c, ESPHOME_WEBKEYPAD_INDEX_HTML, ESPHOME_WEBKEYPAD_INDEX_HTML_SIZE);
@@ -375,26 +311,18 @@ void WebServer::handle_index_request_(mg_connection *c) {
 }
 
 #ifdef USE_WEBKEYPAD_CSS_INCLUDE
-void WebServer::handle_css_request_(mg_connection *c) {
-  send_headers(c,
-               ESPHOME_F("HTTP/1.1 200 OK\r\n"
-                         "Content-Type: text/css; charset=utf-8\r\n"
-                         "Content-Encoding: gzip\r\n"
-                         "Access-Control-Allow-Origin: *\r\n"),
-               ESPHOME_WEBKEYPAD_CSS_INCLUDE_SIZE);
+void WebServer::handle_css_request_(mg_connection *c, mg_http_message *hm) {
+  send_resource_headers(c, hm, ESPHOME_F("Content-Type: text/css; charset=utf-8\r\n"),
+                        ESPHOME_WEBKEYPAD_CSS_INCLUDE_SIZE);
   send_data(c, ESPHOME_WEBKEYPAD_CSS_INCLUDE, ESPHOME_WEBKEYPAD_CSS_INCLUDE_SIZE);
   c->is_resp = 0;
 }
 #endif
 
 #ifdef USE_WEBKEYPAD_JS_INCLUDE
-void WebServer::handle_js_request_(mg_connection *c) {
-  send_headers(c,
-               ESPHOME_F("HTTP/1.1 200 OK\r\n"
-                         "Content-Type: text/javascript; charset=utf-8\r\n"
-                         "Content-Encoding: gzip\r\n"
-                         "Access-Control-Allow-Origin: *\r\n"),
-               ESPHOME_WEBKEYPAD_JS_INCLUDE_SIZE);
+void WebServer::handle_js_request_(mg_connection *c, mg_http_message *hm) {
+  send_resource_headers(c, hm, ESPHOME_F("Content-Type: text/javascript; charset=utf-8\r\n"),
+                        ESPHOME_WEBKEYPAD_JS_INCLUDE_SIZE);
   connection_state(c).js_offset = 0;
   c->is_sending = 1;
   this->send_js_block_(c);
@@ -407,8 +335,10 @@ void WebServer::send_js_block_(mg_connection *c) {
   const size_t len = std::min<size_t>(BLOCK_SIZE, ESPHOME_WEBKEYPAD_JS_INCLUDE_SIZE - offset);
 
   // Wait while a previous block is still in the buffer.
-  if (c->send.len < len && send_data(c, ESPHOME_WEBKEYPAD_JS_INCLUDE + offset, len))
+  if (c->send.len < len && send_data(c, ESPHOME_WEBKEYPAD_JS_INCLUDE + offset, len)) {
     offset += len;
+    this->on_transfer_progress_();
+  }
 
   if (offset >= ESPHOME_WEBKEYPAD_JS_INCLUDE_SIZE) {
     c->is_sending = 0;
@@ -496,6 +426,16 @@ static void parse_url(mg_http_message *hm, JsonObject doc) {
   }
 }
 
+#ifndef USE_WEBKEYPAD_ALLOW_ANY_ORIGIN
+/// Whether a request from parse_url() changes nothing.
+static bool is_read_request(JsonObject doc) {
+  if (doc[ESPHOME_F("domain")] == ESPHOME_F("wifisave"))
+    return false;  // has no action
+  const JsonVariant action = doc[ESPHOME_F("action")];
+  return action.isNull() || action == ESPHOME_F("") || action == ESPHOME_F("get") || action == ESPHOME_F("getconfig");
+}
+#endif
+
 void WebServer::handle_api_request_(mg_connection *c, mg_http_message *hm) {
   const bool is_api = mg_match(hm->uri, mg_str("/api"), nullptr);
   JsonDocument doc;
@@ -517,8 +457,17 @@ void WebServer::handle_api_request_(mg_connection *c, mg_http_message *hm) {
   }
 #endif
 
-  if (!is_api)
+  if (!is_api) {
     parse_url(hm, doc.to<JsonObject>());
+#ifndef USE_WEBKEYPAD_ALLOW_ANY_ORIGIN
+    if (mg_strcasecmp(hm->method, mg_str("POST")) != 0 && !is_read_request(doc.as<JsonObject>())) {
+      // Another website can send these with a simple link or picture, and the browser does not say where they come
+      // from.
+      mg_http_reply(c, 405, "Allow: POST\r\n", "Commands need a POST request\n");
+      return;
+    }
+#endif
+  }
   this->handle_request_(c, doc.as<JsonObject>());
 }
 
@@ -624,198 +573,6 @@ void WebServer::handle_wifisave_request_(mg_connection *c, JsonObject doc) {
   }
 #endif
   reply_status_(c, false);
-}
-
-// ---------------------------------------------------------------------------------------------------------------------
-// Event stream
-// ---------------------------------------------------------------------------------------------------------------------
-
-void WebServer::handle_events_request_(mg_connection *c) {
-  c->pfn = nullptr;  // no more HTTP requests on this connection
-  send_flash(c, ESPHOME_F("HTTP/1.1 200 OK\r\n"
-                          "Content-Type: text/event-stream\r\n"
-                          "Cache-Control: no-cache\r\n"
-                          "Connection: keep-alive\r\n"
-                          "Access-Control-Allow-Origin: *\r\n\r\n"));
-#ifdef MG_MAX_CONNECTIONS
-  if (all_streams_taken(this->mgr_.conns)) {
-    // The page was sent before the last stream was taken, or it lost its stream to another page. An error status would
-    // make the browser give up. This way it tries again, and gets a stream once there is one.
-    char retry[24];
-    const int len =
-        ESPHOME_snprintf_P(retry, sizeof(retry), ESPHOME_PSTR("retry: %" PRIu32 "\r\n\r\n"), EVENT_RETRY_MS);
-    send_data(c, retry, len);
-    c->is_draining = 1;
-    ESP_LOGW(TAG, "Too many open pages: no live data for connection %lu", c->id);
-    return;
-  }
-#endif
-  c->is_event = 1;
-  this->send_config_events_(c);
-  connection_state(c).keypad_config_pending = true;  // continued in on_poll_()
-}
-
-/// Send one of the events that a page needs to get started. Unlike push_(), this also works before the page has
-/// authenticated. `data` may point to flash.
-void WebServer::send_config_event_(mg_connection *c, const char *name, const char *data, size_t len, bool encrypt,
-                                   uint32_t id, uint32_t retry) const {
-#ifdef USE_WEBKEYPAD_ENCRYPTION
-  if (encrypt && this->credentials_.crypt) {
-    const std::string encrypted = this->encrypt_(data, len);
-    send_event(c, name, encrypted.data(), encrypted.size(), id, retry);
-    return;
-  }
-#endif
-  send_event(c, name, data, len, id, retry);
-}
-
-/// General settings, for the first event.
-JsonText WebServer::config_json_(unsigned long cid, const char *token) const {
-  char comment[Application::ESPHOME_COMMENT_SIZE_MAX];
-  App.get_comment_string(comment);
-
-  json::JsonBuilder builder;
-  JsonObject root = builder.root();
-  root[ESPHOME_F("title")] = App.get_friendly_name().empty() ? App.get_name() : App.get_friendly_name();
-  root[ESPHOME_F("comment")] = static_cast<const char *>(comment);
-  root[ESPHOME_F("ota")] = this->allow_ota_;
-  root[ESPHOME_F("log")] = this->expose_log_;
-  root[ESPHOME_F("lang")] = "en";
-  root[ESPHOME_F("partitions")] = this->partitions_;
-  root[ESPHOME_F("keypad")] = this->show_keypad_;
-  root[ESPHOME_F("crypt")] = this->credentials_.crypt;
-  root[ESPHOME_F("cid")] = cid;
-  root[ESPHOME_F("token")] = token;
-  return builder.serialize();
-}
-
-static JsonText sorting_group_json(const char *name, float weight) {
-  json::JsonBuilder builder;
-  JsonObject root = builder.root();
-  root[ESPHOME_F("name")] = name;
-  root[ESPHOME_F("sorting_weight")] = weight;
-  return builder.serialize();
-}
-
-#ifdef USE_ESP8266
-// These events hold nothing secret, and the ESP8266 has too little memory to encrypt a large keypad layout.
-static constexpr bool ENCRYPT_LAYOUT = false;
-#else
-static constexpr bool ENCRYPT_LAYOUT = true;
-#endif
-
-void WebServer::send_config_events_(mg_connection *c) {
-  const Session &session = this->create_session_(c->id);
-  const JsonText config = this->config_json_(c->id, session.token);
-  this->send_config_event_(c, "ping", config.data(), config.size(), true, millis(), EVENT_RETRY_MS);
-
-  for (const auto &group : this->sorting_groups_) {
-    const JsonText json = sorting_group_json(group.name, group.weight);
-    this->send_config_event_(c, "sorting_group", json.data(), json.size(), ENCRYPT_LAYOUT);
-  }
-}
-
-void WebServer::send_keypad_config_event_(mg_connection *c) {
-#ifdef USE_WEBKEYPAD_CONFIG_INCLUDE
-  this->send_config_event_(c, "key_config", reinterpret_cast<const char *>(ESPHOME_WEBKEYPAD_CONFIG_INCLUDE),
-                           ESPHOME_WEBKEYPAD_CONFIG_INCLUDE_SIZE, ENCRYPT_LAYOUT);
-#endif
-  // With encryption the page has to authenticate first, see handle_auth_request_().
-  if (!this->credentials_.crypt)
-    this->entities_iterator_.begin(this->include_internal_);
-}
-
-bool WebServer::is_listener_(const mg_connection *c) const {
-  return c->is_event && !c->is_closing && (!this->credentials_.crypt || c->is_authenticated);
-}
-
-bool WebServer::has_listeners_() const {
-  for (const mg_connection *c = this->mgr_.conns; c != nullptr; c = c->next) {
-    if (this->is_listener_(c))
-      return true;
-  }
-  return false;
-}
-
-/// Whether to list the next entity: only when the previous one has left, so that a long list doesn't pile up in the
-/// send buffer. One idle stream is enough, otherwise a page that no longer responds would hold up the others.
-bool WebServer::is_ready_for_listing_() const {
-  bool has_listeners = false;
-  for (const mg_connection *c = this->mgr_.conns; c != nullptr; c = c->next) {
-    if (!this->is_listener_(c))
-      continue;
-    if (c->send.len == 0)
-      return true;
-    has_listeners = true;
-  }
-  return !has_listeners;
-}
-
-void WebServer::push_(EventType type, const char *data, size_t len, uint32_t id, uint32_t retry) {
-  if (!this->has_listeners_())
-    return;
-
-#ifdef USE_WEBKEYPAD_ENCRYPTION
-  std::string encrypted;
-  if (this->credentials_.crypt && len > 0) {
-    encrypted = this->encrypt_(data, len);
-    data = encrypted.data();
-    len = encrypted.size();
-  }
-#endif
-
-  for (mg_connection *c = this->mgr_.conns; c != nullptr; c = c->next) {
-    if (!this->is_listener_(c))
-      continue;
-    send_event(c, event_name(type), data, len, id, retry);
-    if (c->send.len > MAX_UNSENT_BYTES) {
-      // Mark it before logging: the log line is itself sent to all listeners.
-      c->is_closing = 1;
-      ESP_LOGD(TAG, "Event stream %lu does not respond, closing it", c->id);
-    }
-  }
-}
-
-void WebServer::on_log_(const char *message, size_t len) {
-  if (!this->has_listeners_())
-    return;
-
-  std::string escaped;
-  escaped.reserve(len + 16);
-  for (const char *p = message; *p != '\0'; p++) {
-    char escape = 0;
-    switch (*p) {
-      case '"':
-      case '/':
-      case '\\':
-        escape = *p;
-        break;
-      case '\b':
-        escape = 'b';
-        break;
-      case '\f':
-        escape = 'f';
-        break;
-      case '\n':
-        escape = 'n';
-        break;
-      case '\r':
-        escape = 'r';
-        break;
-      case '\t':
-        escape = 't';
-        break;
-      default:
-        break;
-    }
-    if (escape != 0) {
-      escaped += '\\';
-      escaped += escape;
-    } else {
-      escaped += *p;
-    }
-  }
-  this->push_(EventType::LOG, escaped.data(), escaped.size());
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

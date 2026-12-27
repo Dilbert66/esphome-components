@@ -1,0 +1,17 @@
+# Formatting of dscAlarm.*, dscExpander.cpp, dscKeybus.h, dscKeybusInterface.* and dscKeybusProcessData.cpp.
+# Not applied to dscKeybusPrintData.cpp (debug output) and Regexp.* (third party).
+Language: Cpp
+BasedOnStyle: LLVM
+ColumnLimit: 120
+IndentWidth: 2
+BreakBeforeBraces: Allman
+AllowShortFunctionsOnASingleLine: All
+AllowShortCaseLabelsOnASingleLine: true
+AllowShortIfStatementsOnASingleLine: Never
+AlwaysBreakTemplateDeclarations: No
+SortIncludes: false
+NamespaceIndentation: None
+SpacesBeforeTrailingComments: 1
+AccessModifierOffset: -2
+ReflowComments: false
+IndentPPDirectives: None

@@ -6,20 +6,19 @@
 
 Vista *pointerToVistaClass;
 
-void IRAM_ATTR rxISRHandler(void* args)
-{             
-    Vista * ptr = reinterpret_cast<Vista *> (args);  //use class pointer passed as argument since we can
-    if (ptr != NULL)
-      ptr->rxHandleISR(); // calls class member handler
-  
+void IRAM_ATTR rxISRHandler(void *args)
+{
+  Vista *ptr = reinterpret_cast<Vista *>(args);  // use class pointer passed as argument since we can
+  if (ptr != NULL)
+    ptr->rxHandleISR();  // calls class member handler
 }
 
 #ifdef MONITORTX
-void IRAM_ATTR txISRHandler(void* args)
-{         
-    Vista * ptr = reinterpret_cast<Vista *> (args);  //use class pointer passed as argument since we can
-    if (ptr != NULL)
-      ptr->txHandleISR(); // calls class member handler
+void IRAM_ATTR txISRHandler(void *args)
+{
+  Vista *ptr = reinterpret_cast<Vista *>(args);  // use class pointer passed as argument since we can
+  if (ptr != NULL)
+    ptr->txHandleISR();  // calls class member handler
 }
 #endif
 
@@ -31,11 +30,11 @@ Vista::Vista()
   _extcmd = new char[OUTBUFSIZE];
 #endif
 
-  #ifdef VISTA_FILTER_OWN_TX
-  _filterOwnTx=true;
-  #else
-  _filterOwnTx=false;
-  #endif
+#ifdef VISTA_FILTER_OWN_TX
+  _filterOwnTx = true;
+#else
+  _filterOwnTx = false;
+#endif
   _inbufIdx = 0;
   _outbufIdx = 0;
   _incmdIdx = 0;
@@ -47,16 +46,15 @@ Vista::Vista()
   _outbuf = new keyType[CMDBUFSIZE];
   _tmpOutBuf = new char[CMDBUFSIZE];
   _cmdQueue = new cmdQueueItem[CMDQUEUESIZE];
-  _faultQueue = new uint8_t[FAULTQUEUESIZE];
+  _faultQueue = new expanderType[FAULTQUEUESIZE];
   _rfSerialQueue = new rfSerialQueueItem[FAULTQUEUESIZE];
   lrrSupervisor = false;
-
 }
 
 Vista::~Vista()
 {
-  free(vistaSerial);
-  #if defined(USE_ESP_IDF) or defined(ESP32)
+// stop the interrupts before deleting what they use
+#if defined(USE_ESP_IDF) || defined(ESP32)
   gpio_intr_disable((gpio_num_t) _rxPin);
   gpio_isr_handler_remove((gpio_num_t) _rxPin);
 #else
@@ -65,13 +63,13 @@ Vista::~Vista()
 #ifdef MONITORTX
   if (vistaSerialMonitor)
   {
-    free(vistaSerialMonitor);
-    #if defined(USE_ESP_IDF) or defined(ESP32)
-  gpio_intr_disable((gpio_num_t) _monitorPin);
-  gpio_isr_handler_remove((gpio_num_t) _monitorPin);
+#if defined(USE_ESP_IDF) || defined(ESP32)
+    gpio_intr_disable((gpio_num_t) _monitorPin);
+    gpio_isr_handler_remove((gpio_num_t) _monitorPin);
 #else
     detachInterrupt(_monitorPin);
 #endif
+    delete vistaSerialMonitor;
   }
   delete[] _extbuf;
   delete[] _extcmd;
@@ -81,7 +79,8 @@ Vista::~Vista()
   delete[] _tmpOutBuf;
   delete[] _cmdQueue;
   delete[] _faultQueue;
-  free(pointerToVistaClass);
+  delete[] _rfSerialQueue;
+  delete vistaSerial;
 }
 
 #ifndef ESP32
@@ -93,73 +92,81 @@ portMUX_TYPE Vista::m_interruptsMux = portMUX_INITIALIZER_UNLOCKED;
 ALWAYS_INLINE_ATTR inline void IRAM_ATTR Vista::disableInterrupts()
 {
 #ifndef ESP32
-   m_savedPS = xt_rsil(15);
+  m_savedPS = xt_rsil(15);
 #else
-    taskENTER_CRITICAL(&m_interruptsMux);
+  taskENTER_CRITICAL(&m_interruptsMux);
 #endif
 }
 
 ALWAYS_INLINE_ATTR inline void IRAM_ATTR Vista::restoreInterrupts()
 {
 #ifndef ESP32
-    xt_wsr_ps(m_savedPS);
+  xt_wsr_ps(m_savedPS);
 #else
-    taskEXIT_CRITICAL(&m_interruptsMux);
+  taskEXIT_CRITICAL(&m_interruptsMux);
 #endif
 }
 
 expanderType Vista::peekNextFault()
 {
   expanderType currentFault = expanderType_INIT;
-  if (_inFaultIdx != _outFaultIdx) {
-    currentFault=_zoneExpanders[_faultQueue[_outFaultIdx]];
-    currentFault.idx=_outFaultIdx;
+  if (_inFaultIdx != _outFaultIdx)
+  {
+    currentFault = _faultQueue[_outFaultIdx];
+    currentFault.idx = _outFaultIdx;
   }
   return currentFault;
 }
 
 expanderType Vista::getNextFault()
 {
-  expanderType currentFault=peekNextFault();
-  if (currentFault.expansionAddr!=0xff)
+  expanderType currentFault = peekNextFault();
+  if (currentFault.expansionAddr != 0xff)
     _outFaultIdx = (_outFaultIdx + 1) % FAULTQUEUESIZE;
   return currentFault;
-
 }
-
 
 rfSerialQueueItem Vista::peekNextRfSerial()
 {
-  rfSerialQueueItem q={0,0,0};
-  if (_inRfSerialIdx != _outRfSerialIdx) {
+  rfSerialQueueItem q = {0, 0, 0};
+  if (_inRfSerialIdx != _outRfSerialIdx)
+  {
     q = _rfSerialQueue[_outRfSerialIdx];
-    q.idx=_outRfSerialIdx;
+    q.idx = _outRfSerialIdx;
   }
-  return  q;
+  return q;
 }
-
 
 rfSerialQueueItem Vista::getNextRfSerial()
 {
   rfSerialQueueItem q = peekNextRfSerial();
   if (q.serial)
     _outRfSerialIdx = (_outRfSerialIdx + 1) % FAULTQUEUESIZE;
-  return  q;
+  return q;
 }
 
-void Vista::setNextFault(uint8_t idx)
+bool Vista::setNextFault(uint8_t idx)
 {
-  _faultQueue[_inFaultIdx] = idx;
-  _inFaultIdx = (_inFaultIdx + 1) % FAULTQUEUESIZE;
+  uint8_t next = (_inFaultIdx + 1) % FAULTQUEUESIZE;
+  if (next == _outFaultIdx)
+    return false;  // full. The panel still gets expander zone states from its regular poll
+  // a copy, so that a later change does not replace this one
+  _faultQueue[_inFaultIdx] = _zoneExpanders[idx];
+  _inFaultIdx = next;
+  return true;
 }
 
-void Vista::setNextRfSerial(uint8_t fault, uint32_t serial)
+bool Vista::setNextRfSerial(uint8_t fault, uint32_t serial)
 {
+  uint8_t next = (_inRfSerialIdx + 1) % FAULTQUEUESIZE;
+  if (next == _outRfSerialIdx)
+    return false;  // full
   rfSerialQueueItem q;
-  q.fault=fault;
-  q.serial=serial;
+  q.fault = fault;
+  q.serial = serial;
   _rfSerialQueue[_inRfSerialIdx] = q;
-  _inRfSerialIdx = (_inRfSerialIdx + 1) % FAULTQUEUESIZE;
+  _inRfSerialIdx = next;
+  return true;
 }
 
 void Vista::readChars(int ct, char buf[], int *idx)
@@ -173,15 +180,18 @@ void Vista::readChars(int ct, char buf[], int *idx)
     if (vistaSerial->available())
     {
       timeout = millis();
-      buf[idxval++] = vistaSerial->read();
+      uint8_t b = vistaSerial->read();
+      // buf is always _cbuf. Read past its end but don't store: the caller rejects messages that are too long
+      if (idxval < CMDBUFSIZE)
+        buf[idxval++] = b;
       x++;
     }
-#ifdef ESP32 
+#ifdef ESP32
     else
       vTaskDelay(5);
 #else
     else
-     delayMicroseconds(4);
+      delayMicroseconds(4);
 #endif
   }
   *idx = idxval;
@@ -194,10 +204,10 @@ void Vista::onAUI(char cbuf[], int *idx)
   // byte 3 is length of headers
   // last byte of headers is counter
   // remaining bytes are body
-  return; // no need for to process these for now until more info is gathered
+  return;  // no need for to process these for now until more info is gathered
   // F2 messages with 18 bytes or less don't seem to have
   //  any important information
-  if (18 >= (uint8_t)cbuf[1])
+  if (18 >= (uint8_t) cbuf[1])
   {
     return;
   }
@@ -255,16 +265,16 @@ void Vista::onDisplay(char cbuf[], int *idx)
   // 9th byte Programming mode = 0x01
   // 10th byte prompt position in the display message of the expected input
 
-  statusFlags.keypad[0] = cbuf[1]; // 0 to 7
+  statusFlags.keypad[0] = cbuf[1];  // 0 to 7
 
-  statusFlags.keypad[1] = cbuf[2]; // 8 to 15
+  statusFlags.keypad[1] = cbuf[2];  // 8 to 15
 
-  statusFlags.keypad[2] = cbuf[3]; // 16 - 23
+  statusFlags.keypad[2] = cbuf[3];  // 16 - 23
 
-  statusFlags.keypad[3] = cbuf[4]; // 24 - 31.
-  statusFlags.zone = (int)toDec(cbuf[5]);
-  if (cbuf[5] != 0xD1) { //if not in program mode or busy
-
+  statusFlags.keypad[3] = cbuf[4];  // 24 - 31.
+  statusFlags.zone = (int) toDec(cbuf[5]);
+  if (cbuf[5] != 0xD1)
+  {  // if not in program mode or busy
 
     statusFlags.beeps = cbuf[6] & BIT_MASK_BYTE1_BEEP;
 
@@ -276,17 +286,15 @@ void Vista::onDisplay(char cbuf[], int *idx)
     statusFlags.armedStay = ((cbuf[7] & BIT_MASK_BYTE2_ARMED_HOME) > 0);
 
     statusFlags.lowBattery = ((cbuf[7] & BIT_MASK_BYTE2_LOW_BAT) > 0);
-    // statusFlags.acLoss = ((cbuf[7] & BIT_MASK_BYTE2_UNKNOWN) > 0);
 
     statusFlags.check = ((cbuf[7] & BIT_MASK_BYTE2_CHECK_FLAG) > 0);
     statusFlags.fireZone = ((cbuf[7] & BIT_MASK_BYTE2_ZONE_FIRE) > 0);
     statusFlags.programMode = ((cbuf[8] & BIT_MASK_BYTE3_PROGRAM) > 0);
     statusFlags.inAlarm = ((cbuf[8] & BIT_MASK_BYTE3_IN_ALARM) > 0);
-    if (!statusFlags.programMode )
-      statusFlags.acPower = ((cbuf[8] & BIT_MASK_BYTE3_AC_POWER) > 0 );
+    if (!statusFlags.programMode)
+      statusFlags.acPower = ((cbuf[8] & BIT_MASK_BYTE3_AC_POWER) > 0);
     statusFlags.chime = ((cbuf[8] & BIT_MASK_BYTE3_CHIME_MODE) > 0);
     statusFlags.bypass = ((cbuf[8] & BIT_MASK_BYTE3_BYPASS) > 0);
-
 
     statusFlags.instant = ((cbuf[8] & BIT_MASK_BYTE3_INSTANT) > 0);
     statusFlags.armedAway = ((cbuf[8] & BIT_MASK_BYTE3_ARMED_AWAY) > 0);
@@ -295,12 +303,6 @@ void Vista::onDisplay(char cbuf[], int *idx)
     {
       statusFlags.alarm = ((cbuf[8] & BIT_MASK_BYTE3_ZONE_ALARM) > 0);
     }
-    /*
-    if (!statusFlags.inAlarm && (statusFlags.fireZone || statusFlags.alarm) )
-            statusFlags.cancel=true;
-    else
-        statusFlags.cancel=false;
-    */
   }
   statusFlags.promptPos = cbuf[10];
 
@@ -319,13 +321,14 @@ int Vista::toDec(int n)
   char *p;
   itoa(n, b, 16);
   long int li = strtol(b, &p, 10);
-  return (int)li;
+  return (int) li;
 }
 
-cmdQueueItem * Vista::getNextCmd() // return index instead
+cmdQueueItem *Vista::getNextCmd()  // return index instead
 {
-  cmdQueueItem* c = NULL;
-  if (_outcmdIdx != _incmdIdx) {
+  cmdQueueItem *c = NULL;
+  if (_outcmdIdx != _incmdIdx)
+  {
     c = &_cmdQueue[_outcmdIdx];
     _outcmdIdx = (_outcmdIdx + 1) % CMDQUEUESIZE;
   }
@@ -342,7 +345,10 @@ bool Vista::cmdAvail()
 
 void Vista::pushCmdQueueItem(size_t size, size_t rawsize)
 {
-  struct cmdQueueItem q;
+  uint8_t next = (_incmdIdx + 1) % CMDQUEUESIZE;
+  if (next == _outcmdIdx)
+    return;                    // full: drop this message and keep the waiting ones, and the one that is being processed
+  struct cmdQueueItem q = {};  // cleared, so that short messages have no leftover bytes
   q.statusFlags = statusFlags;
   q.newCmd = _newCmd;
   q.newExtCmd = _newExtCmd;
@@ -368,76 +374,94 @@ void Vista::pushCmdQueueItem(size_t size, size_t rawsize)
     }
   }
   _cmdQueue[_incmdIdx] = q;
-  _incmdIdx = (_incmdIdx + 1) % CMDQUEUESIZE;
+  _incmdIdx = next;
 }
-
 
 void Vista::onRF(char cbuf[])
 {
 
-  if (!_emulate_rf_receiver || _rf_addr > 30) return;
-
+  if (!_emulate_rf_receiver || _rf_addr > 30)
+    return;
 
   uint8_t req_addr;
-   switch (cbuf[1]) {
-    case 1: req_addr=7;break;
-    case 2: req_addr=0;break;
-    case 4: req_addr=1;break;
-    case 8: req_addr=2;break;
-    case 0x10: req_addr=3;break;
-    case 0x20: req_addr=4;break;
-    case 0x40: req_addr=5;break;
-    case 0x80: req_addr=6;break;
-    default: return; //unknown
+  switch (cbuf[1])
+  {
+    case 1:
+      req_addr = 7;
+      break;
+    case 2:
+      req_addr = 0;
+      break;
+    case 4:
+      req_addr = 1;
+      break;
+    case 8:
+      req_addr = 2;
+      break;
+    case 0x10:
+      req_addr = 3;
+      break;
+    case 0x20:
+      req_addr = 4;
+      break;
+    case 0x40:
+      req_addr = 5;
+      break;
+    case 0x80:
+      req_addr = 6;
+      break;
+    default:
+      return;  // unknown
   }
-  if (req_addr != _rf_addr) return; //not for this this device
+  if (req_addr != _rf_addr)
+    return;  // not for this this device
 
   char type = cbuf[3];
   char seq = cbuf[2];
   char lcbuf[8];
   uint8_t lcbuflen;
-  char expSeq = (seq == 0x20 ? 0x24 : 0x21); //get current alternating sequence number. Top nibble is byte count
+  // get current alternating sequence number. Top nibble is byte count
+  char expSeq = (seq == 0x20 ? 0x24 : 0x21);
 
   // 0xF1 - response to request
   if (type == 0xF1)
   {
-    rfSerialQueueItem rfitem=peekNextRfSerial(); 
-    if (!rfitem.serial ) return; //no pending request 
-    getNextRfSerial(); // clear this request as we are now processing it
-    expanderType currentFault = peekNextFault(); 
-    if (currentFault.expansionAddr==_rf_addr)
-      getNextFault(); //clear this request as it's from an rf request
+    rfSerialQueueItem rfitem = peekNextRfSerial();
+    if (!rfitem.serial)
+      return;           // no pending request
+    getNextRfSerial();  // clear this request as we are now processing it
+    expanderType currentFault = peekNextFault();
+    if (currentFault.expansionAddr == _rf_addr)
+      getNextFault();  // clear this request as it's from an rf request
 
     uint8_t serial[4];
-    *(uint32_t*)&serial = rfitem.serial; //convert from int to byte array
-    lcbuflen=6;
-    lcbuf[0]=_rf_addr; //address
-    lcbuf[1]=0x50 | (expSeq & 0x0f);
-    lcbuf[2]=serial[2] | 0x80; //unknown what 0x80 bit is for 
-    lcbuf[3]=serial[1];
-    lcbuf[4]=serial[0];
-    lcbuf[5]=rfitem.fault;
+    *(uint32_t *) &serial = rfitem.serial;  // convert from int to byte array
+    lcbuflen = 6;
+    lcbuf[0] = _rf_addr;  // address
+    lcbuf[1] = 0x50 | (expSeq & 0x0f);
+    lcbuf[2] = serial[2] | 0x80;  // unknown what 0x80 bit is for
+    lcbuf[3] = serial[1];
+    lcbuf[4] = serial[0];
+    lcbuf[5] = rfitem.fault;
 
-    rfitem=peekNextRfSerial();
-
-    if (rfitem.serial) 
-      setNextFault(rfitem.idx); // push to the pending queue as we have another pending fault
+    // if there are more, setRFFault() already pushed a pending fault for each of them
   }
 
-  else if (  (type == 0x81 || type==0x82 || type==0x60 || type == 0x40)) { //wireless device supervision query 
+  // wireless device supervision query
+  else if ((type == 0x81 || type == 0x82 || type == 0x60 || type == 0x40))
+  {
     lcbuflen = 3;
     lcbuf[0] = _rf_addr;
     lcbuf[1] = expSeq;
-    lcbuf[2] = type==0x82?5:0;     //5881enh id is 5 
-  } else
+    lcbuf[2] = type == 0x82 ? 5 : 0;  // 5881enh id is 5
+  }
+  else
   {
-    return; // unknown so we don't acknowledge  
+    return;  // unknown so we don't acknowledge
   }
 
-  ckSumSendBuffer(lcbuf,lcbuflen);
-
+  ckSumSendBuffer(lcbuf, lcbuflen);
 }
-
 
 /**
  * Typical packet
@@ -449,21 +473,20 @@ void Vista::onRF(char cbuf[])
  * It seems that, for trouble indicators (0x300 range) the qualifier is flipped
  * where 1 means "new" and 3 means "restored"
  * 0x48 is a startup sequence, the byte after 0x48 will be 00 01 02 03
- //1=new event or opening, 3=new restore or closing,6=previous still present
+ // 1=new event or opening, 3=new restore or closing,6=previous still present
  */
 void Vista::onLrr(char *cbuf, int *idx)
 {
-  //response to a f9 resend. Send back last message
+  // response to a f9 resend. Send back last message
   if (_retriesf9 > 0 && _retriesf9 < 4 && lrrSupervisor)
   {
     if (peekNextChar().kpaddr == LRRADDR)
-      getChar(); //remove last request
-    sendBuffer(_lcbuf,_lcbuflen);
+      getChar();  // remove last request
+    sendBuffer(_lcbuf, _lcbuflen);
     _expectByte = _lcbuf[0];
     _expectCmd = 0xf9;
     _retriesf9++;
     return;
-
   }
 
   _retriesf9 = 0;
@@ -476,40 +499,41 @@ void Vista::onLrr(char *cbuf, int *idx)
 
   // 0x52 means respond with only cycle message
   // 0x48 means same thing
-  //, i think 0x52 and and 0x48 are the same
-  if (type == (char)0x52 || type == (char)0x48)
+  // I think 0x52 and 0x48 are the same
+  if (type == (char) 0x52 || type == (char) 0x48)
   {
-    _lcbuf[0] = (char)cbuf[1];
+    _lcbuf[0] = (char) cbuf[1];
     _lcbuflen++;
   }
-  else if (type == (char)0x58)
+  else if (type == (char) 0x58)
   {
     // just respond, but 0x58s have lots of info
     int c = (((0x0f & cbuf[8]) << 8) | cbuf[9]);
-    c = toDec(c); // convert to decimal representation for correct code display
-    statusFlags.lrr.qual = (uint8_t)(0xf0 & cbuf[8]) >> 4;
+    c = toDec(c);  // convert to decimal representation for correct code display
+    statusFlags.lrr.qual = (uint8_t) (0xf0 & cbuf[8]) >> 4;
     statusFlags.lrr.code = c;
-    statusFlags.lrr.data = toDec(((uint8_t)cbuf[12] >> 4) | ((uint8_t)cbuf[11] << 4));
-    statusFlags.lrr.partition = (uint8_t)cbuf[10];
+    statusFlags.lrr.data = toDec(((uint8_t) cbuf[12] >> 4) | ((uint8_t) cbuf[11] << 4));
+    statusFlags.lrr.partition = (uint8_t) cbuf[10];
 
-    _lcbuf[0] = (char)(cbuf[1]);
+    _lcbuf[0] = (char) (cbuf[1]);
     _lcbuflen++;
   }
-  else if (type == (char)0x53)
+  else if (type == (char) 0x53)
   {
-    _lcbuf[0] = (char)((cbuf[1] + 0x40) & 0xFF);
-    _lcbuf[1] = (char)0x04;
-    _lcbuf[2] = (char)0x00;
-    _lcbuf[3] = (char)0x00;
+    _lcbuf[0] = (char) ((cbuf[1] + 0x40) & 0xFF);
+    _lcbuf[1] = (char) 0x04;
+    _lcbuf[2] = (char) 0x00;
+    _lcbuf[3] = (char) 0x00;
     // 0x08 is sent if we're in test mode
     // 0x0a after a test
     // 0x04 if you have network problems?
     // 0x06 if you have network problems?
-    _lcbuf[4] = (char)0x00;
-    if (lrrSupervisor) {
+    _lcbuf[4] = (char) 0x00;
+    if (lrrSupervisor)
+    {
       _lcbuflen = 5;
       _expectByte = _lcbuf[0];
-       _expectCmd = 0xf9;
+      _expectCmd = 0xf9;
       _retriesf9++;
     }
   }
@@ -524,36 +548,41 @@ void Vista::onLrr(char *cbuf, int *idx)
     {
       chksum += _lcbuf[x];
     }
-    chksum = (chksum -1) ^ 0xFF;
-    _lcbuf[_lcbuflen] = (char)chksum;
+    chksum = (chksum - 1) ^ 0xFF;
+    _lcbuf[_lcbuflen] = (char) chksum;
     _lcbuflen++;
   }
 
   if (lrrSupervisor)
   {
-    sendBuffer(_lcbuf,_lcbuflen);
+    sendBuffer(_lcbuf, _lcbuflen);
   }
 }
 
-  void Vista::set_rf_emulation(bool emulate){
-        _emulate_rf_receiver=emulate;
-  }
+void Vista::set_rf_emulation(bool emulate)
+{
+  _emulate_rf_receiver = emulate;
+}
 
-  void Vista::set_rf_addr(uint8_t addr){
-        _rf_addr=addr;
-  }
+void Vista::set_rf_addr(uint8_t addr)
+{
+  _rf_addr = addr;
+}
 
-  bool Vista::get_rf_emulation() {
-      return _emulate_rf_receiver;
-  }
+bool Vista::get_rf_emulation()
+{
+  return _emulate_rf_receiver;
+}
 
 // add new expander modules and init zone fields
 void Vista::addModule(uint8_t addr)
 {
   if (addr > 30)
     return;
-  for (uint8_t x=0;x < _moduleIdx;x++){
-    if (addr==_zoneExpanders[x].expansionAddr) return;
+  for (uint8_t x = 0; x < _moduleIdx; x++)
+  {
+    if (addr == _zoneExpanders[x].expansionAddr)
+      return;
   }
   if (_moduleIdx < MAX_MODULES)
   {
@@ -563,9 +592,10 @@ void Vista::addModule(uint8_t addr)
   }
 }
 
-void Vista::setRFFault(uint8_t fault,uint32_t serial)
+void Vista::setRFFault(uint8_t fault, uint32_t serial)
 {
-  if (!_emulate_rf_receiver || _rf_addr > 30) return;
+  if (!_emulate_rf_receiver || _rf_addr > 30)
+    return;
   uint8_t idx;
   for (idx = 0; idx < _moduleIdx; idx++)
   {
@@ -574,9 +604,8 @@ void Vista::setRFFault(uint8_t fault,uint32_t serial)
   }
   if (idx == _moduleIdx)
     return;
-  setNextRfSerial(fault,serial);
-  setNextFault(idx); // push to the pending queue
-                                                       
+  if (setNextRfSerial(fault, serial))
+    setNextFault(idx);  // push to the pending queue
 }
 
 void Vista::setExpFault(int zone, bool fault)
@@ -620,22 +649,27 @@ void Vista::setExpFault(int zone, bool fault)
   if (idx == _moduleIdx)
     return;
 
-  _expFaultBits = _zoneExpanders[idx].expFaultBits;
+  // Local variables, because the panel task runs onExp() at the same time
+  char expFaultBits = _zoneExpanders[idx].expFaultBits;
 
-  int z = zone & 0x07;                                                            // convert zone to range of 1 - 7,0 (last zone is 0)
-  _expFault = z << 5 | (fault ? 0x8 : 0);                                          // 0 = terminated(eol resistor), 0x08=open, 0x10 = closed (shorted)  - convert to bitfield for F1 response
-  z = (zone - 1) & 0x07;                                                          // now convert to 0 - 7 for F7 poll response
-  _expFaultBits = fault ? _expFaultBits | (0x80 >> z) : _expFaultBits & ~(0x80 >> z); // setup bit fields for return response with fault values for each zone
-  expanderType lastFault = peekNextFault();
-  if (lastFault.expansionAddr != _zoneExpanders[idx].expansionAddr || lastFault.expFault != _expFault || lastFault.expFaultBits != _expFaultBits)
+  int z = zone & 0x07;  // convert zone to range of 1 - 7,0 (last zone is 0)
+  // 0 = terminated(eol resistor), 0x08=open, 0x10 = closed (shorted)  - convert to bitfield for F1 response
+  char expFault = z << 5 | (fault ? 0x8 : 0);
+  z = (zone - 1) & 0x07;  // now convert to 0 - 7 for F7 poll response
+  // setup bit fields for return response with fault values for each zone
+  expFaultBits = fault ? expFaultBits | (0x80 >> z) : expFaultBits & ~(0x80 >> z);
+  // Skip it if the newest pending fault is already the same
+  expanderType lastFault = expanderType_INIT;
+  if (_inFaultIdx != _outFaultIdx)
+    lastFault = _faultQueue[(_inFaultIdx + FAULTQUEUESIZE - 1) % FAULTQUEUESIZE];
+  if (lastFault.expansionAddr != _zoneExpanders[idx].expansionAddr || lastFault.expFault != expFault ||
+      lastFault.expFaultBits != expFaultBits)
   {
-    _zoneExpanders[idx].expFault = _expFault;
-    _zoneExpanders[idx].expFaultBits = _expFaultBits;
-    setNextFault(idx); // push to the pending queue
+    _zoneExpanders[idx].expFault = expFault;
+    _zoneExpanders[idx].expFaultBits = expFaultBits;
+    setNextFault(idx);  // push to the pending queue
   }
 }
-
-
 
 // 98 2E 02 20 F7 EC
 // 98 2E 04 20 F7 EA
@@ -644,7 +678,9 @@ void Vista::setExpFault(int zone, bool fault)
 //  byte 3 is the binary position encoded expander addresss 02=107, 04=108,08=109, etc
 // byte 4 is a seq byte, changes from 20 to 25 every request sequence
 // byte 5 F7 for poll, F1 for a msg request, 80 for a resend request
-//  The 98 serial data has some inconsistencies with some bit durations on byte 1. Might be an issue with my panel.  Be interested to know how it looks on another panel.  The checksum does not work as a two's complement so something is off. if instead of 0x2e we use 0x63, it works.  Either way, the bytes we need work fine for our purposes.
+// The 98 serial data has some inconsistencies with some bit durations on byte 1. Might be an issue with my panel.
+// Be interested to know how it looks on another panel. The checksum does not work as a two's complement so something
+// is off. If instead of 0x2e we use 0x63, it works. Either way, the bytes we need work fine for our purposes.
 
 void Vista::onExp(char cbuf[])
 {
@@ -664,7 +700,7 @@ void Vista::onExp(char cbuf[])
     {
       expansionAddr = _zoneExpanders[idx].expansionAddr;
       if (cbuf[2] == (0x01 << (expansionAddr - 13)))
-        break; // for relay addresses 14-15
+        break;  // for relay addresses 14-15
     }
   }
   else
@@ -673,15 +709,15 @@ void Vista::onExp(char cbuf[])
     {
       expansionAddr = _zoneExpanders[idx].expansionAddr;
       if (cbuf[2] == (0x01 << (expansionAddr - 6)))
-        break; // for address range 7 -13
+        break;  // for address range 7 -13
     }
   }
 
   if (idx == _moduleIdx)
   {
-    return; // no match return
+    return;  // no match return
   }
-  _expFaultBits = _zoneExpanders[idx].expFaultBits;
+  char expFaultBits = _zoneExpanders[idx].expFaultBits;
 
   uint8_t lcbuflen = 0;
   char expSeq = (seq == 0x20 ? 0x34 : 0x31);
@@ -691,87 +727,106 @@ void Vista::onExp(char cbuf[])
   if (type == 0xF1)
   {
 
-    expanderType currentFault = peekNextFault(); // check next item. Don't pop it yet
+    expanderType currentFault = peekNextFault();  // check next item. Don't pop it yet
     if (currentFault.expansionAddr && expansionAddr == currentFault.expansionAddr)
     {
-      getNextFault(); // pop it from the queue since we are processing it now
+      getNextFault();  // pop it from the queue since we are processing it now
     }
     else
-      currentFault = _zoneExpanders[idx]; // no pending fault, use current fault data instead
+      currentFault = _zoneExpanders[idx];  // no pending fault, use current fault data instead
     lcbuflen = 4;
-    lcbuf[0] = (char)currentFault.expansionAddr;
+    lcbuf[0] = (char) currentFault.expansionAddr;
     lcbuf[1] = expSeq;
-    // lcbuf[2] = (char) currentFault.relayState;
     lcbuf[2] = 0;
-    lcbuf[3] = (char)currentFault.expFault; // we send out the current zone state
+    lcbuf[3] = (char) currentFault.expFault;  // we send out the current zone state
   }
   else if (type == 0xF7)
-  { // periodic  zone state poll (every 30 seconds) expander
+  {
+    // periodic  zone state poll (every 30 seconds) expander
     lcbuflen = 4;
-    lcbuf[0] = (char)0xF0;
+    lcbuf[0] = (char) 0xF0;
     lcbuf[1] = expSeq;
-    // lcbuf[2]= (char) _expFaultBits ^ 0xFF; //closed zones - opposite of expfaultbits. If set in byte3 we clear here. (not used )
-    lcbuf[2] = 0;                  // we simulate having a termination resistor so set to zero for all zones
-    lcbuf[3] = (char)_expFaultBits; // opens zones - we send out the list of zone states. if 0 in both fields, means terminated
+    lcbuf[2] = 0;  // we simulate having a termination resistor so set to zero for all zones
+    // opens zones - we send out the list of zone states. if 0 in both fields, means terminated
+    lcbuf[3] = (char) expFaultBits;
   }
   else if (type == 0x00 || type == 0x0D)
-  { // relay module
+  {
+    // relay module
     lcbuflen = 4;
-    lcbuf[0] = (char)expansionAddr;
+    lcbuf[0] = (char) expansionAddr;
     lcbuf[1] = expSeq;
-    lcbuf[2] = (char)0x00;
+    lcbuf[2] = (char) 0x00;
     if (cbuf[2] & 1)
-    { // address 14/15
-      _zoneExpanders[idx].relayState = cbuf[6] & 0x80 ? _zoneExpanders[idx].relayState | (cbuf[6] & 0x7f) : _zoneExpanders[idx].relayState & ((cbuf[6] & 0x7f) ^ 0xFF);
-      lcbuf[3] = (char)cbuf[6];
+    {
+      // address 14/15
+      _zoneExpanders[idx].relayState = cbuf[6] & 0x80 ? _zoneExpanders[idx].relayState | (cbuf[6] & 0x7f)
+                                                      : _zoneExpanders[idx].relayState & ((cbuf[6] & 0x7f) ^ 0xFF);
+      lcbuf[3] = (char) cbuf[6];
     }
     else
     {
-      _zoneExpanders[idx].relayState = cbuf[5] & 0x80 ? _zoneExpanders[idx].relayState | (cbuf[5] & 0x7f) : _zoneExpanders[idx].relayState & ((cbuf[5] & 0x7f) ^ 0xFF);
-      lcbuf[3] = (char)cbuf[5];
+      _zoneExpanders[idx].relayState = cbuf[5] & 0x80 ? _zoneExpanders[idx].relayState | (cbuf[5] & 0x7f)
+                                                      : _zoneExpanders[idx].relayState & ((cbuf[5] & 0x7f) ^ 0xFF);
+      lcbuf[3] = (char) cbuf[5];
     }
   }
   else
   {
-     return; // we don't acknowledge   //0x80 or 0x81
+    return;  // we don't acknowledge 0x80 or 0x81
   }
 
-  ckSumSendBuffer(lcbuf,lcbuflen);
+  ckSumSendBuffer(lcbuf, lcbuflen);
 }
 
-    // int checksum = 0;
-    // uint8_t x;
-    // for (x = 2; x < _tmpOutBuf[1] + 1; x++)
-    // {
-    //   checksum += (char)_tmpOutBuf[x];
-    // }
-    // uint32_t chksum = 0x100 - (_tmpOutBuf[0] + _tmpOutBuf[1] + checksum);
-    // _tmpOutBuf[x]=(char)chksum;
-
-void Vista::ckSumSendBuffer(char *lcbuf,uint8_t lcbuflen) {
+void Vista::ckSumSendBuffer(char *lcbuf, uint8_t lcbuflen)
+{
   uint32_t chksum = 0;
   for (uint8_t x = 0; x < lcbuflen; x++)
   {
     chksum += lcbuf[x];
   }
-  lcbuf[lcbuflen]=(char)((chksum-1) ^ 0xFF);
-  sendBuffer(lcbuf,lcbuflen+1);
- 
+  lcbuf[lcbuflen] = (char) ((chksum - 1) ^ 0xFF);
+  sendBuffer(lcbuf, lcbuflen + 1);
 }
 
-void Vista::sendBuffer(char *lcbuf,uint8_t lcbuflen) {
+void Vista::sendBuffer(char *lcbuf, uint8_t lcbuflen)
+{
   delayMicroseconds(500);
   if (_filterOwnTx)
     memset(_extbuf, 0, OUTBUFSIZE);
   for (uint8_t x = 0; x < lcbuflen; x++)
   {
-    vistaSerial->write(lcbuf[x],_filterOwnTx);
-    if (_filterOwnTx) 
-      _extbuf[x]=lcbuf[x];
+    vistaSerial->write(lcbuf[x], _filterOwnTx);
+    if (_filterOwnTx)
+      _extbuf[x] = lcbuf[x];
   }
-  if (_filterOwnTx) {
-    _extIdx=lcbuflen;
+  if (_filterOwnTx)
+  {
+    _extIdx = lcbuflen;
   }
+}
+
+// Number of keys that still fit in the key queue
+size_t Vista::keySpace()
+{
+  return (_outbufIdx + CMDBUFSIZE - _inbufIdx - 1) % CMDBUFSIZE;
+}
+
+// Both the main loop and the panel task add keys, and the rx interrupt removes them
+bool Vista::pushKey(const keyType &kt)
+{
+  bool ok = false;
+  disableInterrupts();
+  uint8_t next = (_inbufIdx + 1) % CMDBUFSIZE;
+  if (next != _outbufIdx)
+  {
+    _outbuf[_inbufIdx] = kt;
+    _inbufIdx = next;
+    ok = true;
+  }
+  restoreInterrupts();
+  return ok;
 }
 
 void Vista::write(const char key, uint8_t addr)
@@ -779,19 +834,18 @@ void Vista::write(const char key, uint8_t addr)
   if (!addr || addr > 23)
     return;
 
-  if ((key >= 0x30 && key <= 0x39) || key == 0x23 || key == 0x2a || key == '|' || (key >= 0x41 && key <= 0x44) || key == 0x46 || key == 0x4d || key == 0x50 || key == 0x47 || key == 0x74)
+  if ((key >= 0x30 && key <= 0x39) || key == 0x23 || key == 0x2a || key == '|' || (key >= 0x41 && key <= 0x44) ||
+      key == 0x46 || key == 0x4d || key == 0x50 || key == 0x47 || key == 0x74)
   {
-    keyType kt ;
+    keyType kt;
     kt.key = key;
     kt.kpaddr = addr;
     kt.direct = false;
     kt.count = 0;
     kt.seq = 0;
-    _outbuf[_inbufIdx] = kt;
-    _inbufIdx = (_inbufIdx + 1) % CMDBUFSIZE;
+    pushKey(kt);
   }
 }
-
 
 void Vista::write(const char key)
 {
@@ -800,22 +854,19 @@ void Vista::write(const char key)
 
 void Vista::write(const char *receivedKeys)
 {
-  
-  int x = 0;
-  while (receivedKeys[x] != '\0')
-  {
-    write(receivedKeys[x], _kpAddr);
-    x++;
-  }
+  write(receivedKeys, _kpAddr);
 }
 
 void Vista::writeDirect(const char *receivedKeys, uint8_t addr, size_t len, bool auiFlag)
 {
   if (!addr || addr > 23)
     return;
+  if (len > keySpace())
+    return;  // all or nothing, so that we never send part of a command
   int x = 0;
 
-  uint8_t seq = (((++_writeSeq) << 6) & 0xc0) | (addr & 0x3F); // so that we don't mix direct cmd sequences with regular keypad cmds
+  // so that we don't mix direct cmd sequences with regular keypad cmds
+  uint8_t seq = (((++_writeSeq) << 6) & 0xc0) | (addr & 0x3F);
   if (auiFlag)
     seq |= 0x20;
   while (x < len)
@@ -826,15 +877,16 @@ void Vista::writeDirect(const char *receivedKeys, uint8_t addr, size_t len, bool
     kt.direct = true;
     kt.count = 0;
     kt.seq = seq;
-    _outbuf[_inbufIdx] = kt;
-    _inbufIdx = (_inbufIdx + 1) % CMDBUFSIZE;
+    pushKey(kt);
   }
 }
 
 void Vista::write(const char *receivedKeys, uint8_t addr)
 {
   if (!addr || addr > 23)
-   return;
+    return;
+  if (strlen(receivedKeys) > keySpace())
+    return;  // all or nothing, so that we never send part of a code or command
   int x = 0;
   while (receivedKeys[x] != '\0')
   {
@@ -853,12 +905,12 @@ keyType Vista::getChar()
   return c;
 }
 
-keyType Vista::peekNextChar(){
-    if (_outbufIdx == _inbufIdx)
-      return  keyType_INIT;
-    return _outbuf[_outbufIdx];
+keyType Vista::peekNextChar()
+{
+  if (_outbufIdx == _inbufIdx)
+    return keyType_INIT;
+  return _outbuf[_outbufIdx];
 }
-
 
 bool Vista::sendPending()
 {
@@ -880,7 +932,8 @@ bool Vista::charAvail()
  * Send 0-9, # and * characters
  * 1,2,3,4,5,6,7,8,9,0,#,*,
  * 31,32,33,34,35,36,37,38,39,30,23,2A,
- * 0011-0001,0011-0010,0011-0011,0011-0100,0011-0101,0011-0110,0011-0111,0011-1000,0011-1001,0011-0000,0010-0011,0010-1010,
+ * 0011-0001,0011-0010,0011-0011,0011-0100,0011-0101,
+ * 0011-0110,0011-0111,0011-1000,0011-1001,0011-0000,0010-0011,0010-1010,
  *
  */
 
@@ -901,17 +954,14 @@ void Vista::writeChars()
     return;
   }
 
-
   int tmpIdx = 0;
   // header is the bit mask YYXX-XXXX
   //   where YY is an incrementing sequence number
   //   and XX-XXXX is the keypad address (decimal 16-31)
-  // vistaSerial->write(header);
-  // vistaSerial->write(_outbufIdx +1);
 
   // adjust characters to hex values.
   // ASCII numbers get translated to hex numbers
-  // # and * get converted to 0xA and 0xB
+  // * and # get converted to 0xA and 0xB
   //  send any other chars straight, although this will probably
   //  result in errors
   // 0xc = A (*/1), 0xd=B (*/#) , 0xe=C (3/#)
@@ -919,30 +969,39 @@ void Vista::writeChars()
   if (_retries == 0)
   {
 
-    keyType kt  = {.key = 0, .kpaddr = 0, .direct = false, .count = 0, .seq = 0};
+    keyType kt = {.key = 0, .kpaddr = 0, .direct = false, .count = 0, .seq = 0};
     char c;
     int sz = 0;
     tmpIdx = 2;
     uint8_t lastkpaddr = 0;
     uint8_t lastseq = 0;
-    _retryAddr=0;
-    while (charAvail() && sz < OUTBUFSIZE)
+    _retryAddr = 0;
+    // Leave room for the header, length and checksum: sendBuffer() copies the whole packet to _extbuf.
+    // Any remaining keys go out in the next packet.
+    while (charAvail() && sz < OUTBUFSIZE - 3)
     {
-      if (!(lastkpaddr == 0 || lastkpaddr == peekNextChar().kpaddr)) //check if next char is for current address otherswise exit and send current buffer.
+      // check if next char is for current address otherswise exit and send current buffer.
+      if (!(lastkpaddr == 0 || lastkpaddr == peekNextChar().kpaddr))
         break;
-      if (!(lastseq == 0 || lastseq == peekNextChar().seq)) //for direct cmds if the next seq is not the same, then exit and send buffer
+      // for direct cmds if the next seq is not the same, then exit and send buffer
+      if (sz > 0 && lastseq != peekNextChar().seq)
         break;
       kt = getChar();
-      if (!kt.kpaddr) break; //should not be needed - just in case
+      if (!kt.kpaddr)
+        break;  // should not be needed - just in case
       c = kt.key;
-      if (c == '|' && !kt.direct ) // break sequence and send the previous immediately
+      if (c == '|' && !kt.direct)  // break sequence and send the previous immediately
+      {
+        if (sz == 0)
+          continue;  // nothing before it to send
         break;
+      }
 
       lastkpaddr = kt.kpaddr;
       lastseq = kt.seq;
       _retryAddr = kt.kpaddr;
       sz++;
- 
+
       if (!kt.direct)
       {
         // translate digits between 0-9 to hex/decimal
@@ -950,47 +1009,40 @@ void Vista::writeChars()
         {
           c -= 0x30;
         }
-        else
-          // translate * to 0x0b
-          if (c == 0x23)
-          {
-            c = 0x0B;
-          }
-          else
-            // translate # to 0x0a
-            if (c == 0x2A)
-            {
-              c = 0x0A;
-            }
-            else if (c == 0x46)
-            { // zone 95 (F)
-              c = 0x0C;
-            }
-            else if (c == 0x4D)
-            { // zone 99 (M)
-              c = 0x0D;
-            }
-            else if (c == 0x50)
-            { // zone 96 (P)
-              c = 0x0E;
-            }
-            else if (c == 0x47)
-            { // zone 92 (G)
-              c = 0x0F;
-            }
-            else
-              // translate A to 0x1C (function key A)
-              // translate B to 0x1D (function key B)
-              // translate C to 0x1E (function key C)
-              // translate D to 0x1F (function key D)
-              if (c >= 0x41 && c <= 0x44)
-              {
-                c = c - 0x25;
-              }
+        else if (c == 0x23)  // #
+        {
+          c = 0x0B;
+        }
+        else if (c == 0x2A)  // *
+        {
+          c = 0x0A;
+        }
+        else if (c == 0x46)  // zone 95 (F)
+        {
+          c = 0x0C;
+        }
+        else if (c == 0x4D)  // zone 99 (M)
+        {
+          c = 0x0D;
+        }
+        else if (c == 0x50)  // zone 96 (P)
+        {
+          c = 0x0E;
+        }
+        else if (c == 0x47)  // zone 92 (G)
+        {
+          c = 0x0F;
+        }
+        else if (c >= 0x41 && c <= 0x44)  // function keys A to D become 0x1C to 0x1F
+        {
+          c = c - 0x25;
+        }
       }
       _tmpOutBuf[tmpIdx++] = c;
-
     }
+
+    if (sz == 0)
+      return;  // there were only separators
 
     if (kt.seq > 0)
       _tmpOutBuf[0] = kt.seq;
@@ -1003,50 +1055,15 @@ void Vista::writeChars()
     uint8_t x;
     for (x = 0; x < _tmpOutBuf[1] + 1; x++)
     {
-      checksum += (char)_tmpOutBuf[x];
+      checksum += (char) _tmpOutBuf[x];
     }
-    _tmpOutBuf[x] = (char)((checksum-1) ^ 0xFF);
+    _tmpOutBuf[x] = (char) ((checksum - 1) ^ 0xFF);
   }
-  sendBuffer(_tmpOutBuf,_tmpOutBuf[1] + 2);
+  sendBuffer(_tmpOutBuf, _tmpOutBuf[1] + 2);
   _expectByte = _tmpOutBuf[0];
   _expectCmd = 0xf6;
   _retries++;
-
 }
-
-// void Vista::gpioISRHandler()
-// {
-//   /* Calc */
-//   uint32_t gpio_num = 0;
-//     uint32_t gpio_intr_status = READ_PERI_REG(GPIO_STATUS_REG);   //read status to get interrupt status for GPIO0-31
-//     uint32_t gpio_intr_status_h = READ_PERI_REG(GPIO_STATUS1_REG);//read status1 to get interrupt status for GPIO32-39
-//     SET_PERI_REG_MASK(GPIO_STATUS_W1TC_REG, gpio_intr_status);    //Clear intr for gpio0-gpio31
-//     SET_PERI_REG_MASK(GPIO_STATUS1_W1TC_REG, gpio_intr_status_h); //Clear intr for gpio32-39
-//     do {
-//       if(gpio_num < 32) {
-		  
-		  			  
-//         if(gpio_intr_status & BIT(gpio_num)) { //gpio0-gpio31
-// 		      switch (gpio_intr_status & BIT(gpio_num)) {
-			   
-// 			    case _rxPin: rxHandleISR(); break;
-			   
-// 			    case _monitorPin: txHandleISR();break;
-					   
-// 		    } 
-
-		   
-// 		  }
-//       } else {
-//         if(gpio_intr_status_h & BIT(gpio_num - 32)) {
-//           ets_printf("2 Intr GPIO%d, val : %d\n",gpio_num,gpio_get_level(gpio_num));
-//           //This is an isr handler, you should post an event to process it in RTOS queue.
-//         }
-//       }
-//   } while(++gpio_num < GPIO_PIN_COUNT);
-  
-//   /* push_status = ; */
-//  }
 
 // Request-to-send in the poll window. After the sync the panel sends short (~1 ms) low pulses, and
 // each address group answers on its own pulse: addresses 0-7 at the end of the sync, 8-15 at the end
@@ -1063,91 +1080,116 @@ void IRAM_ATTR Vista::startPollRequest(uint8_t addr)
   _pollSlot = _pollBytes > 1 ? 1 : 0;
 }
 
- 
-
 void IRAM_ATTR Vista::rxHandleISR()
 {
   disableInterrupts();
   static uint8_t ackAddr;
-  static uint8_t ackCount=0;
-    #if defined(USE_ESP_IDF) or defined(ESP32)
-  bool level=gpio_get_level((gpio_num_t) _rxPin);
-  #else
-  bool level=digitalRead(_rxPin);
-  #endif
-    if ( level == _invertRead) // we got rising pulse
+  static uint8_t ackCount = 0;
+#if defined(USE_ESP_IDF) || defined(ESP32)
+  bool level = gpio_get_level((gpio_num_t) _rxPin);
+#else
+  bool level = digitalRead(_rxPin);
+#endif
+  if (level == _invertRead)  // we got rising pulse
   {
     if (_lowTime)
-     _lowTime = micros() - _lowTime;
+      _lowTime = micros() - _lowTime;
 
     _highTime = micros();
-
 
     if (_lowTime > 9000)
     {
       _markPulse = 2;
 
-      ackAddr = _inFaultIdx == _outFaultIdx ? 0xFF : _zoneExpanders[_faultQueue[_outFaultIdx]].expansionAddr;
+      ackAddr = _inFaultIdx == _outFaultIdx ? 0xFF : _faultQueue[_outFaultIdx].expansionAddr;
       _pollSlot = 0;
       _pollBytes = 0;
+      if (ackAddr > 0 && ackAddr < 24)
+      {
+        // Pending faults go before keys. If the panel does not ask for a fault, e.g. because the module is
+        // not enabled in the panel, drop it after a number of polls or it would block all keys.
+        static uint8_t faultPolls = 0, lastFaultIdx = 0xFF;
+        if (_outFaultIdx != lastFaultIdx)
+        {
+          lastFaultIdx = _outFaultIdx;
+          faultPolls = 0;
+        }
+        if (++faultPolls > MAXFAULTPOLLS)
+        {
+          // An RF fault also has an entry in the RF queue. Remove both to keep the queues in step.
+          if (_emulate_rf_receiver && ackAddr == _rf_addr && _inRfSerialIdx != _outRfSerialIdx)
+            _outRfSerialIdx = (_outRfSerialIdx + 1) % FAULTQUEUESIZE;
+          _outFaultIdx = (_outFaultIdx + 1) % FAULTQUEUESIZE;
+          ackAddr = 0xFF;
+        }
+      }
       if (ackAddr > 0 && ackAddr < 24)
       {
         startPollRequest(ackAddr);
       }
       else if (_outbufIdx != _inbufIdx || _retries)
       {
-        if (_pendingAck) { //we wait at least 2 cycles to wait for an F6 response and if not we cancel the pending ack and allow a new one to go through
-          if (ackCount > 1) {
-            _pendingAck=false;
-            ackCount=0;
-          } else
+        // wait at least 2 cycles for an F6 response. If there is none, cancel the pending ack and allow a new
+        // one to go through
+        if (_pendingAck)
+        {
+          if (ackCount > 1)
+          {
+            _pendingAck = false;
+            ackCount = 0;
+          }
+          else
             ackCount++;
         }
 
         if (!_retries && _outbuf[_outbufIdx].count > 2)
-        { // after x failed _retries to send, we remove this entry from the buffer
+        {
+          // after x failed _retries to send, we remove this entry from the buffer
           ackAddr = _outbuf[_outbufIdx].kpaddr;
-          _outbufIdx = (_outbufIdx + 1) % CMDBUFSIZE; // Not valid or no answer. Skip it.
+          _outbufIdx = (_outbufIdx + 1) % CMDBUFSIZE;  // Not valid or no answer. Skip it.
           while (_outbufIdx != _inbufIdx && _outbuf[_outbufIdx].kpaddr == ackAddr)
-            _outbufIdx = (_outbufIdx + 1) % CMDBUFSIZE; // skip any other entries with same address
+            _outbufIdx = (_outbufIdx + 1) % CMDBUFSIZE;  // skip any other entries with same address
         }
 
         if (!_pendingAck && (_outbufIdx != _inbufIdx || _retries))
         {
-          ackAddr = _retries ? _retryAddr : _outbuf[_outbufIdx].kpaddr; // get pending keypad address
+          ackAddr = _retries ? _retryAddr : _outbuf[_outbufIdx].kpaddr;  // get pending keypad address
           if (!_retries)
             _outbuf[_outbufIdx].count++;
-          
-          if (ackAddr > 0 && ackAddr < 24) {
-            startPollRequest(ackAddr);
-            _pendingAck=true;
 
+          if (ackAddr > 0 && ackAddr < 24)
+          {
+            startPollRequest(ackAddr);
+            _pendingAck = true;
           }
-          
         }
       }
-      _rxState = sPolling; // set flag to skip capturing pulses in the receive buffer during polling phase
-    }  
+      // set flag to skip capturing pulses in the receive buffer during polling phase
+      _rxState = sPolling;
+    }
     else if (_pollSlot && _rxState == sPolling && _lowTime < 1600)
-    { // end of one of the panel's short poll pulses: send the next group's request byte. No lower
+    {
+      // end of one of the panel's short poll pulses: send the next group's request byte. No lower
       // bound: edges are not serviced while we write a byte, so a pulse that started during our
-     // write reads short, and one that came and went entirely during it reads 0. Either way the
+      // write reads short, and one that came and went entirely during it reads 0. Either way the
       // next byte goes out now, which on a panel with tight pulse spacing is the old back-to-back
       // timing.
       vistaSerial->write(_pollMask[_pollSlot], false, 4800);
       _pollSlot = (_pollSlot + 1 < _pollBytes) ? _pollSlot + 1 : 0;
     }
     else if (_lowTime > 4600 && _rxState == sPolling)
-    { // 2400 baud cmd preamble
+    {
+      // 2400 baud cmd preamble
       _is2400 = true;
       _markPulse = 3;
       _rxState = sCmdHigh;
     }
     else if (_lowTime > 3000 && _rxState == sPolling)
-    { // 4800 baud cmd preamble
+    {
+      // 4800 baud cmd preamble
       _is2400 = false;
       _markPulse = 4;
-      _rxState = sNormal; // ok we have the message preamble. Lets start capturing receive bytes
+      _rxState = sNormal;  // ok we have the message preamble. Lets start capturing receive bytes
     }
 
     _lowTime = 0;
@@ -1155,11 +1197,12 @@ void IRAM_ATTR Vista::rxHandleISR()
   else
   {
 
-    if (_highTime && micros() - _highTime > 6000 && _rxState == sNormal) {
+    if (_highTime && micros() - _highTime > 6000 && _rxState == sNormal)
+    {
 
       _rxState = sPolling;
     }
-    if (_rxState == sCmdHigh) // end 2400 baud cmd preamble
+    if (_rxState == sCmdHigh)  // end 2400 baud cmd preamble
       _rxState = sNormal;
 
     _lowTime = micros();
@@ -1168,18 +1211,13 @@ void IRAM_ATTR Vista::rxHandleISR()
   }
   if (_rxState == sNormal || _highTime == 0)
     vistaSerial->rxRead();
-// #ifdef ESP8266
-//   else // clear pending interrupts for this pin if any occur during transmission
-//     GPIO_REG_WRITE(GPIO_STATUS_W1TC_ADDRESS, 1 << _rxPin);
-// #endif
-restoreInterrupts();
+  restoreInterrupts();
 }
 
 #ifdef MONITORTX
 void IRAM_ATTR Vista::txHandleISR()
 {
   disableInterrupts();
-  //if ((!sending || !_filterOwnTx) && _rxState == sNormal)
   if (_rxState == sNormal)
     vistaSerialMonitor->rxRead();
   restoreInterrupts();
@@ -1206,12 +1244,12 @@ size_t Vista::decodePacket()
   // format 0xFA deviceid subcommand channel on/off
 
   /*
-[I][CMD:960]: [2026-02-08 08:30] FA 01 80 25 F1 6F                              
-[I][EXT:960]: [2026-02-08 08:30] FA 0D F1 00 00 00                              
-[I][RAW:960]: [2026-02-08 08:30] 0D 31 00 00 C2                                 
-[I][CMD:960]: [2026-02-08 08:30] FA 01 01 02 20 F1 F1                           
-[I][EXT:960]: [2026-02-08 08:30] FA 0E F1 00 00 00                              
-[I][RAW:960]: [2026-02-08 08:30] 0D 34 00 00 BF   
+[I][CMD:960]: [2026-02-08 08:30] FA 01 80 25 F1 6F
+[I][EXT:960]: [2026-02-08 08:30] FA 0D F1 00 00 00
+[I][RAW:960]: [2026-02-08 08:30] 0D 31 00 00 C2
+[I][CMD:960]: [2026-02-08 08:30] FA 01 01 02 20 F1 F1
+[I][EXT:960]: [2026-02-08 08:30] FA 0E F1 00 00 00
+[I][RAW:960]: [2026-02-08 08:30] 0D 34 00 00 BF
 */
   if (_extcmd[0] == 0xFA)
   {
@@ -1225,9 +1263,9 @@ size_t Vista::decodePacket()
       _extcmd[4] = _extbuf[4];
       _extcmd[5] = _extbuf[5];
       _extcmd[6] = _extbuf[6];
-      _extcmd[12] = 0x77; // flag to identify chksum error
+      _extcmd[12] = 0x77;  // flag to identify chksum error
       _newExtCmd = true;
-      return 13; // for debugging return what was sent so we can see why the chcksum failed
+      return 13;  // for debugging return what was sent so we can see why the chcksum failed
     }
 
     char cmdtype = (_extcmd[2] & 1) ? _extcmd[5] : _extcmd[4];
@@ -1238,7 +1276,7 @@ size_t Vista::decodePacket()
       {
         if ((_extcmd[3] >> i) & 0x01)
         {
-          _extcmd[1] = i + 13; // get device id
+          _extcmd[1] = i + 13;  // get device id
           break;
         }
       }
@@ -1253,61 +1291,65 @@ size_t Vista::decodePacket()
       {
         if ((_extcmd[2] >> i) & 0x01)
         {
-          _extcmd[1] = i + 6; // get device id
+          _extcmd[1] = i + 6;  // get device id
           break;
         }
       }
     }
     if (cmdtype == 0xF1)
-    { // expander channel update
+    {
+      // expander channel update
       uint8_t channel;
       if (_extbuf[3])
-      { // if we have zone expander data
+      {
+        // if we have zone expander data
         channel = (_extbuf[3] >> 5);
         if (!channel)
           channel = 8;
-        channel = ((_extcmd[1] - 7) * 8) + 8 + channel; // calculate zone
+        channel = ((_extcmd[1] - 7) * 8) + 8 + channel;  // calculate zone
         _extcmd[4] = ((_extbuf[3] >> 3) & 3) ? 1 : 0;    // fault
       }
       else
       {
-        channel = 0; // no zone data so set to zero
+        channel = 0;  // no zone data so set to zero
         _extcmd[4] = 0;
       }
-      _extcmd[2] = cmdtype; // copy subcommand to byte 2
+      _extcmd[2] = cmdtype;  // copy subcommand to byte 2
       _extcmd[3] = channel;
-      _extcmd[5] = _extbuf[2]; // relay data
+      _extcmd[5] = _extbuf[2];  // relay data
       _newExtCmd = true;
       return 6;
     }
     else if (cmdtype == 0xf7)
-    {                      // expander poll request
-      _extcmd[2] = cmdtype; // copy subcommand to byte 2
+    {
+      // expander poll request
+      _extcmd[2] = cmdtype;  // copy subcommand to byte 2
       _extcmd[3] = 0;
-      _extcmd[4] = _extbuf[3]; // zone faults
+      _extcmd[4] = _extbuf[3];  // zone faults
       _newExtCmd = true;
       return 5;
     }
     else if (cmdtype == 0x00 || cmdtype == 0x0D)
-    {                      // relay channel update
-      _extcmd[2] = cmdtype; // copy subcommand to byte 2
+    {
+      // relay channel update
+      _extcmd[2] = cmdtype;  // copy subcommand to byte 2
       uint8_t channel;
       switch (_extbuf[3] & 0x07f)
       {
-      case 1:
-        channel = 1;
-        break;
-      case 2:
-        channel = 2;
-        break;
-      case 4:
-        channel = 3;
-        break;
-      case 8:
-        channel = 4;
-        break;
-      default:
-        channel = 0;
+        case 1:
+          channel = 1;
+          break;
+        case 2:
+          channel = 2;
+          break;
+        case 4:
+          channel = 3;
+          break;
+        case 8:
+          channel = 4;
+          break;
+        default:
+          channel = 0;
       }
       _extcmd[3] = channel;
       _extcmd[4] = _extbuf[3] & 0x80 ? 1 : 0;
@@ -1315,7 +1357,8 @@ size_t Vista::decodePacket()
       return 5;
     }
     else
-    { // unknown subcommand for FA
+    {
+      // unknown subcommand for FA
       _extcmd[0] = _extbuf[0];
       _extcmd[1] = _extbuf[1];
       _extcmd[2] = _extbuf[2];
@@ -1323,19 +1366,20 @@ size_t Vista::decodePacket()
       _extcmd[4] = _extbuf[4];
       _extcmd[5] = _extbuf[5];
       _extcmd[6] = _extbuf[6];
-      _extcmd[12] = 0x72; // flag to identify unknown subcommand
+      _extcmd[12] = 0x72;  // flag to identify unknown subcommand
       _newExtCmd = true;
-      return 13; // for debugging return what was sent so we can see why the chcksum failed
+      return 13;  // for debugging return what was sent so we can see why the chcksum failed
     }
   }
   else if (_extcmd[0] == 0xFB)
   {
-    //07 54 84 F3 5C 80 52
+    // 07 54 84 F3 5C 80 52
     // Check how many bytes are in RF message (stored in upper nibble of Byte 2)
     uint8_t n_rf_bytes = _extbuf[1] >> 4;
 
     if (n_rf_bytes == 5)
-    { // For monitoring, we only care about 5 byte messages since that contains data about sensors
+    {
+      // For monitoring, we only care about 5 byte messages since that contains data about sensors
       // Verify data
       uint16_t rf_checksum = 0;
       for (uint8_t i = 0; i < n_rf_bytes + 2; i++)
@@ -1381,14 +1425,14 @@ size_t Vista::decodePacket()
         _extcmd[4] = _extbuf[4];
         _extcmd[5] = _extbuf[5];
         _extcmd[6] = _extbuf[6];
-        _extcmd[12] = 0x77; // flag to identify cheksum failed
+        _extcmd[12] = 0x77;  // flag to identify cheksum failed
         _newExtCmd = false;
         return 13;
       }
     }
     else
-    {//uint8_t n_rf_bytes = _extbuf[1] >> 4;
-       // FB packet but with different length then 5
+    {
+      // FB packet but with different length then 5
       // we send out the packet as received for debugging
       _extcmd[0] = _extbuf[0];
       _extcmd[1] = _extbuf[1];
@@ -1397,41 +1441,41 @@ size_t Vista::decodePacket()
       _extcmd[4] = _extbuf[4];
       _extcmd[5] = _extbuf[5];
       _extcmd[6] = _extbuf[6];
-      _extcmd[12] = 0x74; // flag to identify unknown command
+      _extcmd[12] = 0x74;  // flag to identify unknown command
       _newExtCmd = true;
       return 13;
     }
-  }   
-  else if (_extcmd[0] == 0xF0) 
+  }
+  else if (_extcmd[0] == 0xF0)
   {
-    //f0 xx C8 87 00 xx xx xx 00 00 A9
-      uint16_t lp_checksum = 0;
-      for (uint8_t i = 0; i < 9; i++)
-      {
-        lp_checksum += _extbuf[i];
-        _extcmd[i+2]=_extbuf[i];
-      }
-      if (lp_checksum % 256 == 0)
-      {
-        _newExtCmd = true;
-        _extcmd[1]=9;
-        return 11;
-
-      } else {
-        _extcmd[1]=0;
-        _extcmd[12]=0x77; //cksum error
-        return 13;
-      }
+    // f0 xx C8 87 00 xx xx xx 00 00 A9
+    uint16_t lp_checksum = 0;
+    for (uint8_t i = 0; i < 9; i++)
+    {
+      lp_checksum += _extbuf[i];
+      _extcmd[i + 2] = _extbuf[i];
+    }
+    if (lp_checksum % 256 == 0)
+    {
+      _newExtCmd = true;
+      _extcmd[1] = 9;
+      return 11;
+    }
+    else
+    {
+      _extcmd[1] = 0;
+      _extcmd[12] = 0x77;  // cksum error
+      return 13;
+    }
   }
   else if (_extcmd[0] != 0 && _extcmd[0] != 0xf6)
   {
-    _extcmd[1] = 0; // no device
+    _extcmd[1] = 0;  // no device
   }
   _extIdx = _extIdx < OUTBUFSIZE - 2 ? _extIdx : _extIdx - 2;
   for (uint8_t i = 0; i < _extIdx; i++)
   {
-    _extcmd[2 + i] = _extbuf[i]; // populate  buffer 0=cmd, 1=device, rest is tx data
-    //  printf("_extcmd %02x\r\n",_extcmd[2+i]);
+    _extcmd[2 + i] = _extbuf[i];  // populate  buffer 0=cmd, 1=device, rest is tx data
   }
   _newExtCmd = true;
   return _extIdx + 2;
@@ -1450,7 +1494,7 @@ uint8_t Vista::getExtBytes()
     x = vistaSerialMonitor->read();
     if (_extIdx < OUTBUFSIZE)
       _extbuf[_extIdx++] = x;
-    _markPulse = 0; // reset pulse flag to wait for next inter msg gap
+    _markPulse = 0;  // reset pulse flag to wait for next inter msg gap
 #ifdef ESP32
     taskYIELD();
 #else
@@ -1463,7 +1507,7 @@ uint8_t Vista::getExtBytes()
     // ok, we are on the next pulse (gap) , lets decode the previous msg data
     ret = decodePacket();
     pushCmdQueueItem(ret, _extIdx);
-    memset(_extbuf, 0, OUTBUFSIZE); // clear buffer mem
+    memset(_extbuf, 0, OUTBUFSIZE);  // clear buffer mem
     _extIdx = 0;
   }
 
@@ -1471,14 +1515,15 @@ uint8_t Vista::getExtBytes()
 }
 #endif
 
-void Vista::pushExtBuffer() 
+void Vista::pushExtBuffer()
 {
-  if (_filterOwnTx && _extIdx) {
-    _newCmd=false;
-    _newExtCmd=true;
+  if (_filterOwnTx && _extIdx)
+  {
+    _newCmd = false;
+    _newExtCmd = true;
     uint8_t ret = decodePacket();
     pushCmdQueueItem(ret, _extIdx);
-    _extIdx=0;
+    _extIdx = 0;
   }
 }
 
@@ -1507,46 +1552,42 @@ bool Vista::handle()
 
   if (vistaSerial->available())
   {
-    
+
     x = vistaSerial->read();
-    if (_outbufIdx == _inbufIdx && !_retries) _pendingAck=false;
-    memset(_cbuf, 0, CMDBUFSIZE); // clear buffer mem
+    if (_outbufIdx == _inbufIdx && !_retries)
+      _pendingAck = false;
+    memset(_cbuf, 0, CMDBUFSIZE);  // clear buffer mem
     if (_expectByte && x)
     {
       if (x == _expectByte)
       {
-        
+
         _retries = 0;
         _retriesf9 = 0;
         _expectByte = 0;
         _retryAddr = 0;
-        _cbuf[0] = 0x78; // for flagging an expect byte found ok
+        _cbuf[0] = 0x78;  // for flagging an expect byte found ok
         _cbuf[1] = x;
         pushCmdQueueItem(2);
-        return 1; // 1 for logging. 0 for normal
+        return 1;  // 1 for logging. 0 for normal
       }
       else if (_expectCmd == 0xf9)
       {
-        //request an F9 resend since we did not get the ack from the panel
-        if (peekNextChar().kpaddr != LRRADDR) {
-            keyType kt;
-            kt.kpaddr = LRRADDR;
-            kt.count = 0;
-            _outbuf[_inbufIdx] = kt;
-            _inbufIdx = (_inbufIdx + 1) % CMDBUFSIZE;
+        // request an F9 resend since we did not get the ack from the panel
+        if (peekNextChar().kpaddr != LRRADDR)
+        {
+          keyType kt = keyType_INIT;
+          kt.kpaddr = LRRADDR;
+          pushKey(kt);
         }
-
       }
       // we did not get the expect byte response. So assume this byte is another cmd
       _expectByte = 0;
-      _pendingAck=false;
-      #ifdef VISTA_DISABLE_RETRIES
-         _retries = 0;
-        // _retriesf9 = 0;
-         _retryAddr = 0;
-      #endif
-    
-     
+      _pendingAck = false;
+#ifdef VISTA_DISABLE_RETRIES
+      _retries = 0;
+      _retryAddr = 0;
+#endif
     }
     // expander request command
     if (x == 0xFA)
@@ -1554,23 +1595,26 @@ bool Vista::handle()
       vistaSerial->setBaud(4800);
       gidx = 0;
       _cbuf[gidx++] = x;
-      readChars(1, _cbuf, &gidx); // 01 ?
-      readChars(1, _cbuf, &gidx); // dev id or len code if &1
-      readChars(1, _cbuf, &gidx); // seq
-      readChars(1, _cbuf, &gidx); // type
+      readChars(1, _cbuf, &gidx);  // 01 ?
+      readChars(1, _cbuf, &gidx);  // dev id or len code if &1
+      readChars(1, _cbuf, &gidx);  // seq
+      readChars(1, _cbuf, &gidx);  // type
       if ((_cbuf[2] & 1))
-      {                            // byte 2 = 01 if extended addressing for relay boards 14,15 so packet longer by 1 byte
-        readChars(1, _cbuf, &gidx); // extra byte
+      {
+        // byte 2 = 01 if extended addressing for relay boards 14,15 so packet longer by 1 byte
+        readChars(1, _cbuf, &gidx);  // extra byte
       }
       else if (_cbuf[4] == 0x00 || _cbuf[4] == 0x0D)
-      {                            // 00 cmds use an extra byte
-        readChars(1, _cbuf, &gidx); // cmd
+      {
+        // 00 cmds use an extra byte
+        readChars(1, _cbuf, &gidx);  // cmd
       }
-      readChars(1, _cbuf, &gidx); // chksum
-      #ifdef MONITORTX
-      memset(_extcmd, 0, OUTBUFSIZE); // store the previous panel sent data in _extcmd buffer for later use
+      readChars(1, _cbuf, &gidx);  // chksum
+#ifdef MONITORTX
+      // store the previous panel sent data in _extcmd buffer for later use
+      memset(_extcmd, 0, OUTBUFSIZE);
       memcpy(_extcmd, _cbuf, 7);
-      #endif
+#endif
       if (!validChksum(_cbuf, 0, gidx))
         _cbuf[12] = 0x77;
       else
@@ -1591,16 +1635,16 @@ bool Vista::handle()
       _cbuf[gidx++] = x;
       readChars(F7_MESSAGE_LENGTH - 1, _cbuf, &gidx);
 
-      if (!validChksum(_cbuf, 0, gidx) )
+      if (!validChksum(_cbuf, 0, gidx))
         _cbuf[12] = 0x77;
       else
       {
         onDisplay(_cbuf, &gidx);
-        _newCmd = true; // new valid cmd, process it
+        _newCmd = true;  // new valid cmd, process it
       }
       pushCmdQueueItem(gidx);
-      readChars(3, _cbuf, &gidx); // clear following zeros
-      return 1; // return 1 to log packet
+      readChars(3, _cbuf, &gidx);  // clear following zeros
+      return 1;                    // return 1 to log packet
     }
 
     // Long Range Radio (LRR)
@@ -1621,7 +1665,7 @@ bool Vista::handle()
       else
       {
         readChars(_cbuf[2], _cbuf, &gidx);
-        if (!validChksum(_cbuf, 0, gidx))
+        if (gidx != _cbuf[2] + 3 || !validChksum(_cbuf, 0, gidx))  // incomplete, too long or damaged
           _cbuf[12] = 0x77;
         else
         {
@@ -1630,7 +1674,8 @@ bool Vista::handle()
         }
       }
 #ifdef MONITORTX
-      memset(_extcmd, 0, OUTBUFSIZE); // store the previous panel sent data in _extcmd buffer for later use
+      // store the previous panel sent data in _extcmd buffer for later use
+      memset(_extcmd, 0, OUTBUFSIZE);
       memcpy(_extcmd, _cbuf, 6);
 #endif
       pushCmdQueueItem(gidx);
@@ -1640,7 +1685,7 @@ bool Vista::handle()
     // key ack
     if (x == 0xF6)
     {
-      
+
       vistaSerial->setBaud(4800);
       _newCmd = true;
       gidx = 0;
@@ -1649,12 +1694,12 @@ bool Vista::handle()
       uint8_t kpaddr = _retries ? _retryAddr : peekNextChar().kpaddr;
       if (_cbuf[1] == kpaddr && kpaddr > 0)
       {
-        _pendingAck=false;
+        _pendingAck = false;
         writeChars();
-
       }
 #ifdef MONITORTX
-      memset(_extcmd, 0, OUTBUFSIZE); // store the previous panel sent data in _extcmd buffer for later use
+      // store the previous panel sent data in _extcmd buffer for later use
+      memset(_extcmd, 0, OUTBUFSIZE);
       memcpy(_extcmd, _cbuf, 7);
 
 #endif
@@ -1669,9 +1714,9 @@ bool Vista::handle()
       vistaSerial->setBaud(4800);
       gidx = 0;
       _cbuf[gidx++] = x;
-      readChars(1, _cbuf, &gidx); // len
+      readChars(1, _cbuf, &gidx);  // len
       readChars(_cbuf[1], _cbuf, &gidx);
-      if (!validChksum(_cbuf, 0, gidx))
+      if (gidx != _cbuf[1] + 2 || !validChksum(_cbuf, 0, gidx))  // incomplete, too long or damaged
         _cbuf[12] = 0x77;
       else
       {
@@ -1681,16 +1726,16 @@ bool Vista::handle()
       pushCmdQueueItem(gidx);
       return 1;
     }
-    // // unknown
+    // unknown
     if (x == 0xF8)
     {
       vistaSerial->setBaud(4800);
       gidx = 0;
-      _cbuf[gidx++] = x;                // cmd byte
-      readChars(1, _cbuf, &gidx);       // header byte
-      readChars(1, _cbuf, &gidx);       // len byte
-      readChars(_cbuf[2], _cbuf, &gidx); // read len bytes
-      if (!validChksum(_cbuf, 0, gidx))
+      _cbuf[gidx++] = x;                                         // cmd byte
+      readChars(1, _cbuf, &gidx);                                // header byte
+      readChars(1, _cbuf, &gidx);                                // len byte
+      readChars(_cbuf[2], _cbuf, &gidx);                         // read len bytes
+      if (gidx != _cbuf[2] + 3 || !validChksum(_cbuf, 0, gidx))  // incomplete, too long or damaged
         _cbuf[12] = 0x77;
       else
         _newCmd = true;
@@ -1706,7 +1751,8 @@ bool Vista::handle()
       _cbuf[gidx++] = x;
       readChars(1, _cbuf, &gidx);
 #ifdef MONITORTX
-      memset(_extcmd, 0, OUTBUFSIZE); // store the previous panel sent data in _extcmd buffer for later use
+      // store the previous panel sent data in _extcmd buffer for later use
+      memset(_extcmd, 0, OUTBUFSIZE);
       memcpy(_extcmd, _cbuf, 2);
 #endif
       pushCmdQueueItem(gidx);
@@ -1723,10 +1769,13 @@ bool Vista::handle()
       if (!validChksum(_cbuf, 0, gidx))
         _cbuf[12] = 0x77;
       else
+      {
         _newCmd = true;
-      onRF(_cbuf); //if rf emulation
+        onRF(_cbuf);  // if rf emulation
+      }
 #ifdef MONITORTX
-      memset(_extcmd, 0, OUTBUFSIZE); // store the previous panel sent data in _extcmd buffer for later use
+      // store the previous panel sent data in _extcmd buffer for later use
+      memset(_extcmd, 0, OUTBUFSIZE);
       memcpy(_extcmd, _cbuf, 6);
 #endif
       pushCmdQueueItem(gidx);
@@ -1736,10 +1785,10 @@ bool Vista::handle()
 
     // capture any unknown cmd byte if exists
     if (!x)
-      return 0; // clear any stray zeros
+      return 0;  // clear any stray zeros
     gidx = 0;
     _cbuf[gidx++] = x;
-    _cbuf[12] = 0x90; // possible ack byte or new unknown cmd
+    _cbuf[12] = 0x90;  // possible ack byte or new unknown cmd
     unsigned long timeout = millis();
     uint8_t i = 0;
     int num = 12;
@@ -1769,21 +1818,20 @@ bool Vista::handle()
 void Vista::hw_wdt_disable()
 {
 #ifndef ESP32
-  *((volatile uint32_t *)0x60000900) &= ~(1); // Hardware WDT OFF
+  *((volatile uint32_t *) 0x60000900) &= ~(1);  // Hardware WDT OFF
 #endif
 }
 
 void Vista::hw_wdt_enable()
 {
 #ifndef ESP32
-  *((volatile uint32_t *)0x60000900) |= 1; // Hardware WDT ON
+  *((volatile uint32_t *) 0x60000900) |= 1;  // Hardware WDT ON
 #endif
 }
 
 void Vista::stop()
 {
-  // hw_wdt_enable(); //debugging only
-  #if defined(USE_ESP_IDF) or defined(ESP32)
+#if defined(USE_ESP_IDF) || defined(ESP32)
   gpio_intr_disable((gpio_num_t) _rxPin);
   gpio_isr_handler_remove((gpio_num_t) _rxPin);
 #else
@@ -1792,9 +1840,9 @@ void Vista::stop()
 #ifdef MONITORTX
   if (vistaSerialMonitor)
   {
-    #if defined(USE_ESP_IDF) or defined(ESP32)
-  gpio_intr_disable((gpio_num_t) _monitorPin);
-  gpio_isr_handler_remove((gpio_num_t) _monitorPin);
+#if defined(USE_ESP_IDF) || defined(ESP32)
+    gpio_intr_disable((gpio_num_t) _monitorPin);
+    gpio_isr_handler_remove((gpio_num_t) _monitorPin);
 #else
     detachInterrupt(_monitorPin);
 #endif
@@ -1804,17 +1852,13 @@ void Vista::stop()
   connected = false;
 }
 
-void Vista::begin(int receivePin, int transmitPin, char keypadAddr, int monitorTxPin, bool invertRx, bool invertTx, bool invertMon, uint8_t inputRx, uint8_t inputMon)
+void Vista::begin(int receivePin, int transmitPin, char keypadAddr, int monitorTxPin, bool invertRx, bool invertTx,
+                  bool invertMon, uint8_t inputRx, uint8_t inputMon)
 {
-#ifndef ESP32
-// hw_wdt_disable(); //debugging only
-// ESP.wdtDisable(); //debugging only
-#endif
   _expectByte = 0;
   _retries = 0;
   _is2400 = false;
-  _pendingAck=false;
-  
+  _pendingAck = false;
 
   _kpAddr = keypadAddr;
   _txPin = transmitPin;
@@ -1822,53 +1866,44 @@ void Vista::begin(int receivePin, int transmitPin, char keypadAddr, int monitorT
   _monitorPin = monitorTxPin;
   _invertRead = invertRx;
 
-// panel data rx interrupt - yellow line
-#ifdef ESP32
+  // panel data rx interrupt - yellow line
   vistaSerial = new SoftwareSerial(_rxPin, _txPin, invertRx, invertTx, 2, 60 * 10, inputRx);
-#else
-  vistaSerial = new SoftwareSerial(_rxPin, _txPin, invertRx, invertTx, 2, 60 * 10, inputRx);
-#endif
 
   if (vistaSerial->isValidGPIOpin(_rxPin))
   {
     vistaSerial->begin(4800, SWSERIAL_8E2);
-      #if defined (USE_ESP_IDF)  or defined(ESP32)
-       gpio_install_isr_service(0);
-       gpio_set_intr_type((gpio_num_t)_rxPin, GPIO_INTR_ANYEDGE);
-       gpio_isr_handler_add((gpio_num_t)_rxPin, rxISRHandler, this);
-        #else
-        attachInterruptArg(digitalPinToInterrupt(_rxPin), rxISRHandler, this, CHANGE);
-    #endif
+#if defined(USE_ESP_IDF) || defined(ESP32)
+    gpio_install_isr_service(0);
+    gpio_set_intr_type((gpio_num_t) _rxPin, GPIO_INTR_ANYEDGE);
+    gpio_isr_handler_add((gpio_num_t) _rxPin, rxISRHandler, this);
+#else
+    attachInterruptArg(digitalPinToInterrupt(_rxPin), rxISRHandler, this, CHANGE);
+#endif
     vistaSerial->processSingle = true;
   }
   else
   {
-    free(vistaSerial);
+    delete vistaSerial;
     vistaSerial = NULL;
     printf("Warning rx pin %d is invalid", _rxPin);
   }
 #ifdef MONITORTX
-// interrupt for capturing keypad/module data on green transmit line
-#ifdef ESP32
+  // interrupt for capturing keypad/module data on green transmit line
   vistaSerialMonitor = new SoftwareSerial(_monitorPin, -1, invertMon, false, 2, OUTBUFSIZE * 10, inputMon);
-#else
-  vistaSerialMonitor = new SoftwareSerial(_monitorPin, -1, invertMon, false, 2, OUTBUFSIZE * 10, inputMon);
-#endif
   if (vistaSerialMonitor->isValidGPIOpin(_monitorPin))
   {
     vistaSerialMonitor->begin(4800, SWSERIAL_8E2);
-      #if defined (USE_ESP_IDF) or defined(ESP32)
-       //gpio_install_isr_service(0);
-       gpio_set_intr_type((gpio_num_t)_monitorPin, GPIO_INTR_ANYEDGE);
-       gpio_isr_handler_add((gpio_num_t)_monitorPin, txISRHandler, this);
-        #else
+#if defined(USE_ESP_IDF) || defined(ESP32)
+    gpio_set_intr_type((gpio_num_t) _monitorPin, GPIO_INTR_ANYEDGE);
+    gpio_isr_handler_add((gpio_num_t) _monitorPin, txISRHandler, this);
+#else
     attachInterruptArg(digitalPinToInterrupt(_monitorPin), txISRHandler, this, CHANGE);
-    #endif
+#endif
     vistaSerialMonitor->processSingle = true;
   }
   else
   {
-    free(vistaSerialMonitor);
+    delete vistaSerialMonitor;
     vistaSerialMonitor = NULL;
     printf("Warning monitor rx pin %d is invalid", _monitorPin);
   }

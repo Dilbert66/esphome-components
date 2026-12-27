@@ -1,6 +1,7 @@
 // EN
 #include "paneltext.h"
-// lookups for determining zone status as strings.  Must include complete word before zone#. No spaces. obsolete now. No longer needed. Using flags to identify type
+// Lookups for determining the zone status as strings. Each must be the complete word before the zone number, without
+// spaces. Obsolete: the flags of the message are used instead.
 
 const char *FAULT = "FAULT";
 const char *BYPAS = "BYPAS";

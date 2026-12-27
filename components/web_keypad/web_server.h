@@ -1,10 +1,12 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <string>
 #include <vector>
 
+#include "connection.h"
 #include "list_entities.h"
 
 #include "esphome/components/json/json_util.h"
@@ -12,6 +14,7 @@
 #include "esphome/core/component.h"
 #include "esphome/core/defines.h"
 #include "esphome/core/entity_base.h"
+#include "esphome/core/helpers.h"
 #include "esphome/core/version.h"
 
 // Oldest supported release: __init__.py, like that of mg_lib, needs esphome.core.Version from 2026.8.0.
@@ -47,21 +50,6 @@ extern const uint8_t ESPHOME_WEBKEYPAD_CONFIG_INCLUDE[];
 extern const size_t ESPHOME_WEBKEYPAD_CONFIG_INCLUDE_SIZE;
 #endif
 
-/// Browsers keep a connection open after a request, next to the event stream. It is closed after this many milliseconds
-/// without use, so that an open page only holds its event stream. 0 turns this off: the browser then decides.
-/// Off by default on the ESP32, which has enough memory for the extra connections.
-/// To set it from the YAML file: "-DWEB_KEYPAD_IDLE_TIMEOUT_MS=0" in the build_flags list under esphome:
-#ifndef WEB_KEYPAD_IDLE_TIMEOUT_MS
-#ifdef USE_ESP32
-#define WEB_KEYPAD_IDLE_TIMEOUT_MS 0
-#else
-#define WEB_KEYPAD_IDLE_TIMEOUT_MS 5000
-#endif
-#endif
-#if WEB_KEYPAD_IDLE_TIMEOUT_MS < 0 || WEB_KEYPAD_IDLE_TIMEOUT_MS > 60000
-#error "WEB_KEYPAD_IDLE_TIMEOUT_MS must be between 0 and 60000"
-#endif
-
 namespace esphome {
 namespace web_keypad {
 
@@ -92,13 +80,14 @@ struct Credentials {
  *  - `/`            index page; the script and style sheet come from `/0.js` and `/0.css` when embedded
  *  - `/events`      server-sent event stream: configuration, entity states, log lines, OTA progress
  *  - `/api`         JSON commands (`domain`, `oid`, `action`, ...); must be encrypted when encryption is on
- *  - `/<domain>/<object id>[/<action>]`  the same commands as plain URLs; refused when encryption is on
+ *  - `/<domain>/<object id>[/<action>]`  the same commands as plain URLs, with POST; refused when encryption is on
  *  - `/update`      firmware upload, when OTA is enabled
  *
  * Everything runs in the main loop, so no locking is needed.
  *
- * Source files: web_server.cpp (connections, routing, event stream), entity_api.cpp (JSON and actions of each
- * entity type), web_server_auth.cpp (digest authentication, encryption) and web_server_ota.cpp (firmware upload).
+ * Source files: web_server.cpp (connections, routing, static files), web_server_events.cpp (event stream),
+ * entity_api.cpp (JSON and actions of each entity type), web_server_auth.cpp (login, encryption, other websites),
+ * web_server_ota.cpp (firmware upload) and connection.cpp (sending).
  */
 #if ESPHOME_VERSION_CODE < VERSION_CODE(2026, 10, 0)
 class WebServer : public Controller, public Component {
@@ -269,22 +258,22 @@ class WebServer : public Component {
   /// Route a request to the handler of its domain.
   void handle_request_(mg_connection *c, JsonObject doc);
   /// Find the entity named by doc["oid"], then reply with its state or run the requested action.
-  template<typename Entities>
-  void handle_entity_request_(mg_connection *c, JsonObject doc, const Entities &entities);
+  template<typename Entities> void handle_entity_request_(mg_connection *c, JsonObject doc, const Entities &entities);
   void set_json_sorting_(JsonObject root, EntityBase *entity) const;
 
   // ---- Connections and requests (web_server.cpp) ----
 
   static void event_handler(mg_connection *c, int ev, void *ev_data);
   void on_poll_(mg_connection *c);
+  void on_transfer_progress_();
   void on_http_message_(mg_connection *c, mg_http_message *hm);
 
   void handle_index_request_(mg_connection *c);
 #ifdef USE_WEBKEYPAD_CSS_INCLUDE
-  void handle_css_request_(mg_connection *c);
+  void handle_css_request_(mg_connection *c, mg_http_message *hm);
 #endif
 #ifdef USE_WEBKEYPAD_JS_INCLUDE
-  void handle_js_request_(mg_connection *c);
+  void handle_js_request_(mg_connection *c, mg_http_message *hm);
   void send_js_block_(mg_connection *c);
 #endif
 #ifdef USE_WEBKEYPAD_PRIVATE_NETWORK_ACCESS
@@ -303,8 +292,9 @@ class WebServer : public Component {
   /// Reply 204 when `ok`, otherwise 404.
   static void reply_status_(mg_connection *c, bool ok);
 
-  // ---- Event stream (web_server.cpp) ----
+  // ---- Event stream (web_server_events.cpp) ----
 
+  void start_ping_();
   /// Whether `c` is an open event stream that may receive data.
   bool is_listener_(const mg_connection *c) const;
   bool has_listeners_() const;
@@ -320,7 +310,20 @@ class WebServer : public Component {
   JsonText config_json_(unsigned long cid, const char *token) const;
   void on_log_(const char *message, size_t len);
 
-  // ---- Encryption (web_server_auth.cpp) ----
+  // ---- Login and encryption (web_server_auth.cpp) ----
+
+  /// HTTP digest authentication. Sends the 401 reply and returns false when the request is not authorized.
+  bool check_digest_auth_(mg_connection *c, mg_http_message *hm);
+  /// Returns false when the nonce is unknown, or was already used with this count.
+  bool use_nonce_(mg_str nonce, mg_str count);
+
+  /// A random number given to a browser for its login. The browser counts the requests in which it uses it, so that a
+  /// recorded request can't be sent again.
+  struct Nonce {
+    char text[17];
+    uint32_t last_count;  // highest count received, 0: not used yet
+    uint32_t seen;        // bit n: (last_count - n) was received; parallel requests can arrive in another order
+  };
 
   /// An open event stream. Encrypted requests refer to it to protect against replayed messages.
   struct Session {
@@ -380,6 +383,10 @@ class WebServer : public Component {
   std::vector<SortingEntry> sorting_entries_;
   std::vector<SortingGroup> sorting_groups_;
   std::vector<Session> sessions_;
+  std::array<Nonce, 8> nonces_{};  // last used first
+  HighFrequencyLoopRequester high_frequency_loop_;
+  uint32_t last_transfer_{0};
+  uint32_t last_listen_attempt_{0};
   uint16_t port_{80};
   uint8_t partitions_{1};
   bool show_keypad_{true};
@@ -389,8 +396,8 @@ class WebServer : public Component {
   bool started_{false};
 };
 
-/// HTTP digest authentication. Sends the 401 reply and returns false when the request is not authorized.
-bool check_digest_auth(mg_connection *c, mg_http_message *hm, const Credentials &credentials);
+/// Refuses requests that a page of another website makes. Sends the 403 reply and returns false in that case.
+bool check_origin(mg_connection *c, mg_http_message *hm);
 
 }  // namespace web_keypad
 }  // namespace esphome

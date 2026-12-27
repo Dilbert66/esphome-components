@@ -3,6 +3,7 @@
 #include "web_server.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <initializer_list>
 
@@ -24,8 +25,7 @@ static size_t base64_encode_to(const uint8_t *data, size_t len, char *out) {
   char *p = out;
   for (size_t i = 0; i < len; i += 3) {
     const size_t remaining = len - i;
-    const uint32_t bits =
-        (data[i] << 16) | (remaining > 1 ? data[i + 1] << 8 : 0) | (remaining > 2 ? data[i + 2] : 0);
+    const uint32_t bits = (data[i] << 16) | (remaining > 1 ? data[i + 1] << 8 : 0) | (remaining > 2 ? data[i + 2] : 0);
     *p++ = progmem_read_byte(&ALPHABET[(bits >> 18) & 63]);
     *p++ = progmem_read_byte(&ALPHABET[(bits >> 12) & 63]);
     *p++ = remaining > 1 ? progmem_read_byte(&ALPHABET[(bits >> 6) & 63]) : '=';
@@ -100,43 +100,124 @@ static void md5_hex(std::initializer_list<mg_str> parts, char (&out)[33]) {
   mg_hex(hash, sizeof(hash), out);
 }
 
-static bool digest_matches(mg_http_message *hm, mg_str realm, const Credentials &credentials) {
-  const mg_str *header = mg_http_get_header(hm, "Authorization");
-  if (header == nullptr)
-    return false;
-  const auto get = [header](const char *name) { return mg_http_get_header_var(*header, mg_str(name)); };
-  const mg_str username = get("username"), nonce = get("nonce"), nc = get("nc"), cnonce = get("cnonce"),
-               qop = get("qop"), response = get("response"), uri = get("uri");
-  if (username.len == 0 || nonce.len == 0 || nc.len == 0 || cnonce.len == 0 || qop.len == 0 || response.len == 0 ||
-      uri.len == 0)
+/// The path and query as they were sent. mongoose splits them at the question mark.
+static mg_str request_target(const mg_http_message *hm) {
+  const size_t query_len = hm->query.buf != nullptr ? hm->query.len + 1 : 0;
+  return mg_str_n(hm->uri.buf, hm->uri.len + query_len);
+}
+
+/// Whether the response was made with the right username and password.
+static bool digest_matches(mg_http_message *hm, const mg_str &header, mg_str realm, const Credentials &credentials) {
+  const auto get = [&header](const char *name) { return mg_http_get_header_var(header, mg_str(name)); };
+  const mg_str nonce = get("nonce"), nc = get("nc"), cnonce = get("cnonce"), qop = get("qop"),
+               response = get("response");
+  if (nonce.len == 0 || nc.len == 0 || cnonce.len == 0 || qop.len == 0 || response.len == 0)
     return false;
 
   char ha1[33], ha2[33], expected[33];
-  md5_hex({username, realm, mg_str(credentials.password)}, ha1);
-  md5_hex({hm->method, hm->uri}, ha2);
+  // Our own username, not the one in the request: with any other the response does not match.
+  md5_hex({mg_str(credentials.username), realm, mg_str(credentials.password)}, ha1);
+  md5_hex({hm->method, request_target(hm)}, ha2);
   md5_hex({mg_str(ha1), nonce, nc, cnonce, qop, mg_str(ha2)}, expected);
   return mg_strcasecmp(response, mg_str(expected)) == 0;
 }
 
-bool check_digest_auth(mg_connection *c, mg_http_message *hm, const Credentials &credentials) {
+bool WebServer::use_nonce_(mg_str nonce, mg_str count_text) {
+  static constexpr uint32_t WINDOW = 32;  // bits in Nonce::seen
+  const auto it = std::find_if(this->nonces_.begin(), this->nonces_.end(), [&nonce](const Nonce &entry) {
+    return entry.text[0] != '\0' && mg_strcmp(nonce, mg_str(entry.text)) == 0;
+  });
+  char hex[9];
+  if (it == this->nonces_.end() || count_text.len >= sizeof(hex))
+    return false;
+  memcpy(hex, count_text.buf, count_text.len);
+  hex[count_text.len] = '\0';
+  const uint32_t count = strtoul(hex, nullptr, 16);
+  if (count == 0)
+    return false;
+
+  if (count > it->last_count) {
+    const uint32_t step = count - it->last_count;
+    it->seen = (step < WINDOW ? it->seen << step : 0) | 1;
+    it->last_count = count;
+  } else {
+    const uint32_t age = it->last_count - count;
+    if (age >= WINDOW || (it->seen & (1UL << age)) != 0)
+      return false;
+    it->seen |= 1UL << age;
+  }
+  std::rotate(this->nonces_.begin(), it, it + 1);
+  return true;
+}
+
+bool WebServer::check_digest_auth_(mg_connection *c, mg_http_message *hm) {
   static const char *const REALM = "webkeypad";
-  if (digest_matches(hm, mg_str(REALM), credentials))
+  const mg_str *header = mg_http_get_header(hm, "Authorization");
+  const bool matches = header != nullptr && digest_matches(hm, *header, mg_str(REALM), this->credentials_);
+  if (matches &&
+      this->use_nonce_(mg_http_get_header_var(*header, mg_str("nonce")), mg_http_get_header_var(*header, mg_str("nc"))))
     return true;
 
+  // Replace the oldest nonce that was never used, so that requests without a login can't push out those in use.
+  auto slot = std::find_if(this->nonces_.rbegin(), this->nonces_.rend(),
+                           [](const Nonce &entry) { return entry.last_count == 0; });
+  if (slot == this->nonces_.rend())
+    slot = this->nonces_.rbegin();
   uint8_t random[8];
-  char nonce[2 * sizeof(random) + 1];
-  mg_random(random, sizeof(random));
-  mg_hex(random, sizeof(random), nonce);
-  char reply[160];
+  static_assert(sizeof(slot->text) == 2 * sizeof(random) + 1, "nonce does not fit");
+  random_bytes(random, sizeof(random));
+  *slot = {};
+  mg_hex(random, sizeof(random), slot->text);
+
+  // "stale" tells the browser to repeat the request with the new nonce, without asking for the password again.
+  char reply[176];
   int len = ESPHOME_snprintf_P(reply, sizeof(reply),
                                ESPHOME_PSTR("HTTP/1.1 401 Unauthorized\r\n"
-                                            "WWW-Authenticate: Digest qop=\"auth\", realm=\"%s\", nonce=\"%s\"\r\n"
+                                            "WWW-Authenticate: Digest qop=\"auth\", realm=\"%s\", nonce=\"%s\"%s\r\n"
                                             "Content-Length: 0\r\n\r\n"),
-                               REALM, nonce);
+                               REALM, slot->text, matches ? ", stale=true" : "");
   mg_send(c, reply, len);
+  // The newest one goes to the front
+  std::rotate(this->nonces_.begin(), slot.base() - 1, slot.base());
   c->recv.len = 0;
   c->is_resp = 0;
   return false;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Other websites
+//
+// Any website that is open in a browser can make that browser send requests to this device. The browser adds the header
+// "Origin" with the address of the site to those that could do something. Our own page has our own address there.
+// ---------------------------------------------------------------------------------------------------------------------
+
+bool check_origin(mg_connection *c, mg_http_message *hm) {
+#ifdef USE_WEBKEYPAD_ALLOW_ANY_ORIGIN
+  return true;
+#else
+  const mg_str *origin = mg_http_get_header(hm, "Origin");
+  if (origin == nullptr || origin->len == 0)
+    return true;  // not from a page, for example a script
+
+  const mg_str *host = mg_http_get_header(hm, "Host");
+  for (const char *scheme : {"http://", "https://"}) {
+    const size_t scheme_len = strlen(scheme);
+    if (host != nullptr && origin->len > scheme_len && strncmp(origin->buf, scheme, scheme_len) == 0 &&
+        mg_strcasecmp(mg_str_n(origin->buf + scheme_len, origin->len - scheme_len), *host) == 0)
+      return true;
+  }
+#ifdef USE_WEBKEYPAD_ALLOWED_ORIGINS
+  for (const char *allowed : {USE_WEBKEYPAD_ALLOWED_ORIGINS}) {
+    if (mg_strcasecmp(*origin, mg_str(allowed)) == 0)
+      return true;
+  }
+#endif
+
+  ESP_LOGW(TAG, "Refused a request from %.*s, see the option allowed_origins", (int) std::min<size_t>(origin->len, 100),
+           origin->buf);
+  mg_http_reply(c, 403, "", "");
+  return false;
+#endif
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -238,8 +319,7 @@ bool WebServer::decrypt_(JsonObject doc, std::string &out) {
   const size_t data_text_len = strlen(data_text);
   out.resize(data_text_len / 4 * 3 + 3);
   auto *buf = reinterpret_cast<uint8_t *>(out.data());
-  const size_t len =
-      base64_decode(reinterpret_cast<const uint8_t *>(data_text), data_text_len, buf, out.size());
+  const size_t len = base64_decode(reinterpret_cast<const uint8_t *>(data_text), data_text_len, buf, out.size());
   if (len == 0 || len % AES_BLOCKSIZE != 0)
     return false;
   AES aes(this->credentials_.aes_key, iv, AES::AES_MODE_256, AES::CIPHER_DECRYPT);

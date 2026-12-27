@@ -22,7 +22,6 @@
 #include "esphome/components/time/real_time_clock.h"
 
 #if defined(USE_ESP_IDF)
-#define ESP32
 #include <cstring>
 #include <esp_attr.h>
 #include <stdio.h>
@@ -50,13 +49,14 @@ typedef char __FlashStringHelper;
 
 #include "vista.h"
 #include <functional>
+#include <deque>
 #include <queue>
 #include <string>
 #include <vector>
 #include "paneltext.h"
 #include "Regexp.h"
 
-#if defined(USE_RP2040) && not defined(ESP)
+#if defined(USE_RP2040) && !defined(ESP)
 #define ESP rp2040
 #endif
 
@@ -296,6 +296,8 @@ class vistaECPHome : public time::RealTimeClock
   {
 #if !defined(ARDUINO_MQTT)
     void *sensorPtr;  // BinarySensor or TextSensor, depending on is_binary
+    void *otherSensorPtr;  // for a zone with both a binary and a text sensor: the one that is not in sensorPtr
+    uint32_t otherHash;    // its ESPHome entity hash
 #endif
     uint16_t zone;
     unsigned long time;  // when the panel last reported this zone
@@ -484,7 +486,7 @@ class vistaECPHome : public time::RealTimeClock
 
   void processAuiQueue();
   void processAuiMessage();
-  char *parseAUIMessage(char *cmd);
+  char *parseAUIMessage(char *cmd, reqStates state);
   void processZoneList(char *list);
   void updateZoneState(sensorObjType *zt, int p, bool state, unsigned long t);
   void sendZoneRequest();
@@ -568,7 +570,7 @@ class vistaECPHome : public time::RealTimeClock
   alarmStatusType *alarmStatus;
 
   auiCmdType auiCmd;
-  std::queue<auiCmdType> auiQueue{};
+  std::deque<auiCmdType> auiQueue{};
   char _auiSeq = 8;  // sequence number of the last AUI message sent, cycles from 8 to 15
 
 #ifdef ESP32

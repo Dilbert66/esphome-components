@@ -83,7 +83,7 @@ public:
   
   // supply these two:
   char *src;  /* source string */
-  char result;  // result of last Match call
+  signed char result;  // result of last Match call
 
   unsigned int src_len;    /* length of source string */
 
@@ -108,13 +108,13 @@ public:
   // add target string, with specified length
   void Target (char * s, const unsigned int len);
   // do a match on a supplied pattern and zero-relative starting point
-  char Match (const char * pattern, unsigned int index = 0);
+  signed char Match (const char * pattern, unsigned int index = 0);
   // return the matching string
   char * GetMatch (char * s) const;
   // return capture string n
   char * GetCapture (char * s, const int n) const;
   // get result of previous match
-  char GetResult () const { return result; }
+  signed char GetResult () const { return result; }
 
   // count number of matches on a supplied pattern
   unsigned int MatchCount (const char * pattern);

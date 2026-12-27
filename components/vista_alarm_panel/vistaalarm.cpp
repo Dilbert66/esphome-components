@@ -200,7 +200,7 @@ void vistaECPHome::setup()
 #endif
 
 #if defined(USE_API)
-#if defined(USE_API_CUSTOM_SERVICES) or defined(USE_API_SERVICES)
+#if defined(USE_API_CUSTOM_SERVICES) || defined(USE_API_SERVICES)
   register_service(&vistaECPHome::set_panel_time, "set_panel_time", {});
   register_service(&vistaECPHome::alarm_keypress, "alarm_keypress", {"keys"});
   register_service(&vistaECPHome::send_cmd_bytes, "send_cmd_bytes", {"addr", "hexdata", "isaui"});
@@ -357,23 +357,28 @@ void vistaECPHome::publishTextState(const std::string &idstr, uint8_t num, std::
 
 void vistaECPHome::publishZoneStatus(sensorObjType *zt, const char *open)
 {
-  if (zt == NULL || !zt->zone || zt->sensorPtr == nullptr || zt->is_binary)
+  if (zt == NULL || !zt->zone)
     return;
-  reinterpret_cast<text_sensor::TextSensor *>(zt->sensorPtr)->publish_state(open);
+  void *sensor = zt->is_binary ? zt->otherSensorPtr : zt->sensorPtr;
+  if (sensor != nullptr)
+    reinterpret_cast<text_sensor::TextSensor *>(sensor)->publish_state(open);
 }
 
 void vistaECPHome::publishZoneStatus(sensorObjType *zt, bool open)
 {
-  if (zt == NULL || !zt->zone || zt->sensorPtr == nullptr || !zt->is_binary)
+  if (zt == NULL || !zt->zone)
     return;
-  reinterpret_cast<binary_sensor::BinarySensor *>(zt->sensorPtr)->publish_state(open);
+  void *sensor = zt->is_binary ? zt->sensorPtr : zt->otherSensorPtr;
+  if (sensor != nullptr)
+    reinterpret_cast<binary_sensor::BinarySensor *>(sensor)->publish_state(open);
 }
 
 const char *vistaECPHome::getIdType(uint32_t hash)
 {
   if (hash == 0)
     return "";
-  auto it = std::find_if(extZones.begin(), extZones.end(), [hash](sensorObjType &f) { return f.hash == hash; });
+  auto it = std::find_if(extZones.begin(), extZones.end(),
+                         [hash](sensorObjType &f) { return f.hash == hash || f.otherHash == hash; });
   return it != extZones.end() ? it->id_type : "";
 }
 
@@ -396,16 +401,34 @@ void vistaECPHome::createSensorFromObj(void *obj, uint8_t p, uint32_t serial, ui
     z = toInt(buf, 10);
   }
 
-  // If the zone already exists, only fill in what it does not have yet
+  const uint32_t hash = is_binary ? entityHash(reinterpret_cast<binary_sensor::BinarySensor *>(obj))
+                                  : entityHash(reinterpret_cast<text_sensor::TextSensor *>(obj));
+
+  // A zone can have one binary and one text sensor. If the zone already exists, add the second sensor and
+  // fill in what the zone does not have yet.
   if (z)
   {
     sensorObjType *n = getZone(z);
     if (n->zone == z)
     {
-      if (n->sensorPtr == nullptr)
-        n->sensorPtr = obj;
+      if (n->is_binary == is_binary || n->otherSensorPtr != nullptr)
+      {
+        ESP_LOGE(TAG, "Zone %d already has a %s sensor, ignoring the extra one", z, is_binary ? "binary" : "text");
+        return;
+      }
+      n->otherSensorPtr = obj;
+      n->otherHash = hash;
       if (!n->partition)
         n->partition = p;
+      if (!n->serial && serial)
+      {
+        n->serial = serial;
+        n->type = type;
+        n->loopmask = getLoopMask(loop, type);
+      }
+      n->emulated = n->emulated || emulated;
+      if (!is_binary)
+        publishZoneStatus(n, "C");
       return;
     }
   }
@@ -419,8 +442,7 @@ void vistaECPHome::createSensorFromObj(void *obj, uint8_t p, uint32_t serial, ui
   s.emulated = emulated;
   s.is_binary = is_binary;
   s.id_type = id_type;
-  s.hash = is_binary ? entityHash(reinterpret_cast<binary_sensor::BinarySensor *>(obj))
-                     : entityHash(reinterpret_cast<text_sensor::TextSensor *>(obj));
+  s.hash = hash;
 
   // The serial number comes from the sensor's own settings, or else from the rfseriallookup list
   if (serial == 0)
@@ -469,6 +491,8 @@ vistaECPHome::sensorObjType *vistaECPHome::getZoneFromSerial(uint32_t serialCode
 // Returns the zone's friendly name, or its number if it has none
 std::string vistaECPHome::getZoneName(uint16_t zone)
 {
+  if (!zone)
+    return "0";  // 0 means no zone. Sensors that are not zones also have number 0.
 #if !defined(ARDUINO_MQTT)
   auto it = std::find_if(extZones.begin(), extZones.end(),
                          [zone](sensorObjType &f) { return f.zone == zone; });
@@ -616,10 +640,10 @@ void vistaECPHome::alarm_trigger_panic(std::string code, int32_t partition) { se
 //   D = disarm, F = fire, P = panic, B = bypass, Y = code + 600
 void vistaECPHome::set_alarm_state(std::string const &state, std::string code, int partition)
 {
-  // Use the configured access code if we did not get a numeric 4 digit code
-  if (code.length() != 4 || !isInt(code, 10))
+  // Use the configured access code if we did not get a code. A wrong code is not replaced, so it is refused.
+  if (code.empty())
     code = _accessCode;
-  const bool hasCode = code.length() == 4;
+  const bool hasCode = code.length() == 4 && isInt(code, 10);
 
   if (partition > _maxPartitions || partition < 1)
     return;
@@ -716,7 +740,8 @@ void vistaECPHome::alarm_keypress_partition(std::string keystring, int32_t parti
 
 void vistaECPHome::send_cmd_bytes(int32_t addr, std::string hexbytes, bool isAui)
 {
-  ESP_LOGD(TAG, "Cmd bytes=%s", hexbytes.c_str());
+  if (_debug > 3)
+    ESP_LOGD(TAG, "Cmd bytes=%s", hexbytes.c_str());
   hexbytes.erase(std::remove(hexbytes.begin(), hexbytes.end(), ' '), hexbytes.end());
   writeHexBytes(hexbytes, addr, isAui);
 }
@@ -754,7 +779,7 @@ void vistaECPHome::set_panel_time()
     {
       auiCmdType c;
       c.state = rsdate;
-      auiQueue.push(c);
+      auiQueue.push_back(c);
     }
     return;
   }
@@ -771,12 +796,18 @@ void vistaECPHome::set_panel_time()
   char ampm = hour < 12 ? 2 : 1;  // 1 = PM, 2 = AM
   if (hour > 12)
     hour -= 12;
+  else if (hour == 0)
+    hour = 12;  // midnight is 12 AM
 
   char cmd[30];
-  sprintf(cmd, "%s#63*|%02d%02d%01d%02d%02d%02d*", _accessCode, hour, rtc.minute, ampm, rtc.year % 100, rtc.month,
-          rtc.day_of_month);
-#if not defined(ARDUINO_MQTT)
-  ESP_LOGD(TAG, "Send time string: %s", cmd);
+  int len = snprintf(cmd, sizeof(cmd), "%s#63*|%02d%02d%01d%02d%02d%02d*", _accessCode, hour, rtc.minute, ampm,
+                     rtc.year % 100, rtc.month, rtc.day_of_month);
+  if (len >= (int) sizeof(cmd))
+    return;  // the access code is too long
+#if !defined(ARDUINO_MQTT)
+  // This contains the access code, so only show it at the highest debug level
+  if (_debug > 3)
+    ESP_LOGD(TAG, "Send time string: %s", cmd);
 #endif
   vista.write(cmd, _partitionKeypads[_defaultPartition]);
 #endif
@@ -799,7 +830,7 @@ void vistaECPHome::on_json_message(const std::string &topic, JsonObject payload)
   if (topic.find(setalarmcommandtopic) == std::string::npos)
     return;
 
-  int partition = 0;
+  int partition = _defaultPartition;
   if (payload["partition"].is<int>())
     partition = payload["partition"];
 
@@ -812,8 +843,8 @@ void vistaECPHome::on_json_message(const std::string &topic, JsonObject payload)
   else if (payload["state"].is<std::string>())
   {
     std::string code;
-    if (payload["code"].is<std::string>())
-      code = payload["code"].as<const char *>();
+    if (!payload["code"].isNull())
+      code = payload["code"].as<std::string>();  // also converts a number, so that a wrong one is refused
     std::string state = payload["state"];
     set_alarm_state(state, code, partition);
   }
@@ -856,7 +887,7 @@ void vistaECPHome::processAuiQueue()
     return;
 
   auiCmd = auiQueue.front();
-  auiQueue.pop();
+  auiQueue.pop_front();
   switch (auiCmd.state)
   {
     case rsdate:
@@ -925,9 +956,10 @@ bool vistaECPHome::sendAuiTime()
   return true;
 }
 
-// Finds the data in an AUI message. The marker before it depends on the request in progress.
+// Finds the data in an AUI message. The marker before it depends on the request that it answers,
+// or is the one for rsidle if it is an announcement.
 // Returns nullptr if there is no marker. This changes the message: zeros in the data become commas.
-char *vistaECPHome::parseAUIMessage(char *cmd)
+char *vistaECPHome::parseAUIMessage(char *cmd, reqStates state)
 {
   cmd[cmd[1] + 1] = 0;  // terminate the message to use it as a string
   char *data = &cmd[8];  // start of the fe xx bytes
@@ -939,7 +971,7 @@ char *vistaECPHome::parseAUIMessage(char *cmd)
 
   const char *marker;
   bool skipEC = false;  // the marker can be followed by an EC byte that is not part of the data
-  switch (auiCmd.state)
+  switch (state)
   {
     case rsopenzones:
     case rsbypasszones:
@@ -991,7 +1023,8 @@ void vistaECPHome::processAuiMessage()
   if (!isPartitionUpdate && !isSuccess && !isFailure)
     return;
 
-  char *data = parseAUIMessage(cbuf);
+  // An announcement can also arrive while we wait for a response
+  char *data = parseAUIMessage(cbuf, isPartitionUpdate ? rsidle : auiCmd.state);
   if (data == nullptr)
     return;
 
@@ -1006,12 +1039,21 @@ void vistaECPHome::processAuiMessage()
       auiCmd.pending = false;
       sendZoneRequest();
     }
-    else if (auiCmd.state != rsopenzones && auiCmd.state != rsbypasszones && auiQueue.size() < AUI_QUEUE_MAX)
+    else
     {
+      // Skip it if we are already getting this partition's zones, or are going to
+      const uint8_t p = cbuf[13];
+      const bool inProgress =
+          (auiCmd.state == rsopenzones || auiCmd.state == rsbypasszones) && auiCmd.partition == p;
+      const bool queued = std::any_of(auiQueue.begin(), auiQueue.end(), [p](const auiCmdType &c) {
+        return c.state == rsopenzones && c.partition == p;
+      });
+      if (inProgress || queued || auiQueue.size() >= AUI_QUEUE_MAX)
+        return;
       auiCmdType c;
       c.state = rsopenzones;
-      c.partition = cbuf[13];
-      auiQueue.push(c);
+      c.partition = p;
+      auiQueue.push_back(c);
     }
     return;
   }
@@ -1073,19 +1115,20 @@ void vistaECPHome::processZoneList(char *list)
     s.erase(0, pos + 1);
 
     MatchState ms;
-    char first[5], last[5];
+    char first[50], last[50];  // the message is at most 50 bytes
     ms.Target((char *) entry.c_str());
     if (ms.Match("(%d+)-(%d+)") == REGEXP_MATCHED)
     {
       ms.GetCapture(first, 0);
       ms.GetCapture(last, 1);
-      for (int z = std::stoi(first); z <= std::stoi(last); z++)
+      const int end = std::min(toInt(last, 10), 999L);
+      for (int z = toInt(first, 10); z <= end; z++)
         updateZoneState(getZone(z), p, true, t);
     }
     else if (ms.Match("(%d+)") == REGEXP_MATCHED)
     {
       ms.GetCapture(first, 0);
-      updateZoneState(getZone(std::stoi(first)), p, true, t);
+      updateZoneState(getZone(toInt(first, 10)), p, true, t);
     }
   }
 
@@ -1154,7 +1197,7 @@ void vistaECPHome::cmdQueueTask(void *args)
     if (millis() - checkTime > 60000)
     {
       checkTime = millis();
-#if not defined(ARDUINO_MQTT)
+#if !defined(ARDUINO_MQTT)
       UBaseType_t uxHighWaterMark = uxTaskGetStackHighWaterMark(NULL);
       ESP_LOGD(TAG, "High water stack level: %5d", (uint16_t) uxHighWaterMark);
 #endif
@@ -1196,7 +1239,7 @@ void vistaECPHome::servicePanel()
   // If there is data to be sent, make sure we process it quickly to avoid delays with the F6 cmd,
   // for at most 10ms.
   unsigned long sendWaitTime = millis();
-  while (!_firstRun && vista.connected && vista.sendPending() && vista.cmdAvail())
+  while (!_firstRun && vista.connected && vista.sendPending() && !vista.cmdAvail())
   {
     handlePanelData();
     if (millis() - sendWaitTime > 10)
@@ -1300,6 +1343,13 @@ bool vistaECPHome::processPanelMessage()
   const statusFlagType &flags = vistaCmd->statusFlags;
   const bool statusChanged = flags.ready || flags.armedAway || flags.armedStay || flags.check;
 
+  // Each partition refreshes on its own next message, as a message is mostly for one partition
+  if (forceRefreshGlobal)
+  {
+    for (int p = 0; p < _maxPartitions; p++)
+      partitionStates[p].refreshStatus = partitionStates[p].refreshLights = true;
+  }
+
   updateLightStates();
   publishSystemStates(statusChanged);
   publishLightStates(statusChanged);
@@ -1379,10 +1429,14 @@ void vistaECPHome::processExpanderMessage()
       bool open = faults & 1;
       faults = faults >> 1;
       sensorObjType *zt = getZone(z);
-      if (zt->open != open && zt->active)
+      if (zt->active)
       {
-        zt->open = open;
-        zoneStatusUpdate(zt);
+        zt->external = open;  // the next poll will send the close, so don't time it out
+        if (zt->open != open)
+        {
+          zt->open = open;
+          zoneStatusUpdate(zt);
+        }
       }
       zt->time = millis();
     }
@@ -1501,8 +1555,11 @@ void vistaECPHome::updateDisplayLines(uint8_t partition)
   std::string p1 = vistaCmd->statusFlags.prompt1;
   std::string p2 = vistaCmd->statusFlags.prompt2;
 
-  if (pos > 0)
+  if (pos > 0 && pos < 32)
   {
+    // The text can be shorter than the line if it has a zero byte
+    p1.resize(16, ' ');
+    p2.resize(16, ' ');
     const bool secondLine = pos > 15;
     std::string &line = secondLine ? p2 : p1;
     const uint8_t col = secondLine ? pos - 16 : pos;
@@ -1529,7 +1586,7 @@ int vistaECPHome::getZoneFromPrompt(char *p1)
   if (ms.Match("[%a]+%s+([%d]+)%s*(.*)") != REGEXP_MATCHED)
     return 0;
 
-  char buf[5];
+  char buf[20];  // a display line is 16 characters
   ms.GetCapture(buf, 0);
   int z = toInt(buf, 10);
   vistaCmd->statusFlags.zone = z;
@@ -1606,7 +1663,13 @@ void vistaECPHome::processZoneFlags()
   {
     sensorObjType *zt = getDisplayedZone();
     if (flags.lowBattery)
-      zt->lowbat = true;
+    {
+      if (!zt->lowbat && isValidZone(zt))
+      {
+        zt->lowbat = true;
+        zoneStatusUpdate(zt);
+      }
+    }
     else if (!zt->open && isValidZone(zt))
     {
       zt->open = true;
@@ -1766,8 +1829,7 @@ void vistaECPHome::publishSystemStates(bool statusChanged)
     if (!_partitions[partition - 1])
       continue;
     partitionStateType &state = partitionStates[partition - 1];
-    if (_currentSystemState != state.previousSystemState || state.refreshStatus || forceRefreshGlobal ||
-        statusChanged)
+    if (_currentSystemState != state.previousSystemState || state.refreshStatus || statusChanged)
       publishSystemStatus(systemStateText(_currentSystemState), partition);
     state.previousSystemState = _currentSystemState;
     state.refreshStatus = false;
@@ -1791,7 +1853,7 @@ void vistaECPHome::publishLightStates(bool statusChanged)
     const lightStates &previous = previousLightState;
     previousLightState = state.previousLightState;
 
-    const bool refresh = state.refreshLights || forceRefreshGlobal;
+    const bool refresh = state.refreshLights;
     auto publishLight = [&](const char *sensor, bool now, bool before, bool force) {
       if (now != before || force)
         publishStatus(sensor, now, partition);
@@ -1803,7 +1865,8 @@ void vistaECPHome::publishLightStates(bool statusChanged)
     publishLight(SCHIME, current.chime, previous.chime, refresh || statusChanged);
 
     // Other messages, such as open zones, do not have the armed status
-    if (vistaCmd->statusFlags.systemFlag || statusChanged)
+    const bool hasArmedStatus = vistaCmd->statusFlags.systemFlag || statusChanged;
+    if (hasArmedStatus)
     {
       publishLight(SARMEDAWAY, current.away, previous.away, refresh);
       publishLight(SARMEDSTAY, current.stay, previous.stay, refresh);
@@ -1815,8 +1878,20 @@ void vistaECPHome::publishLightStates(bool statusChanged)
     publishLight(SBYPASS, current.bypass, previous.bypass, refresh || statusChanged);
     publishLight(SREADY, current.ready, previous.ready, refresh || statusChanged);
 
-    state.previousLightState = currentLightState;
-    state.refreshLights = false;
+    // Keep the armed lights that we did not publish above, or we would miss the change when the next
+    // system message shows it
+    lightStates published = currentLightState;
+    if (!hasArmedStatus)
+    {
+      published.away = previous.away;
+      published.stay = previous.stay;
+      published.night = previous.night;
+      published.instant = previous.instant;
+      published.armed = previous.armed;
+    }
+    state.previousLightState = published;
+    if (hasArmedStatus)
+      state.refreshLights = false;
   }
 }
 
@@ -1848,36 +1923,47 @@ void vistaECPHome::refreshZones()
         x.partition <= _maxPartitions ? partitionStates[x.partition - 1].previousLightState : noLights;
     auto timedOut = [&]() { return (millis() - x.time) > TTL; };
 
+    bool changed = forceRefreshZones || forceRefreshGlobal;
+
     // A partition is only ready when all its zones are closed. External zones send their own close.
     if (!x.bypass && x.open && lights.ready && !x.external)
     {
       x.open = false;
       x.check = false;
       x.alarm = false;
-      zoneStatusUpdate(&x);
+      changed = true;
     }
 
     // No zone can be bypassed or in alarm if the partition's light is off
     if (x.bypass && !lights.bypass)
+    {
       x.bypass = false;
+      changed = true;
+    }
     if (x.alarm && !lights.alarm)
+    {
       x.alarm = false;
+      changed = true;
+    }
 
     // Clear what the panel stopped reporting
     if (!x.bypass && x.lowbat && timedOut())
+    {
       x.lowbat = false;
+      changed = true;
+    }
     if (!x.bypass && x.open && timedOut() && !x.external)
     {
       x.open = false;
-      zoneStatusUpdate(&x);
+      changed = true;
     }
     if (!x.bypass && x.check && timedOut())
     {
       x.check = false;
-      zoneStatusUpdate(&x);
+      changed = true;
     }
 
-    if (forceRefreshZones || forceRefreshGlobal)
+    if (changed)
       zoneStatusUpdate(&x);
 
     if (x.open)
@@ -1910,7 +1996,7 @@ void vistaECPHome::publishLrrStatus()
 
   // What the qualifier means depends on the type of event
   std::string qual;
-  if (lrr.code < 400)
+  if (lrr.code < 400 || (lrr.code >= 500 && lrr.code != 570))
     qual = (lrr.qual == 3) ? " is Cleared" : " ";
   else if (lrr.code == 570)
     qual = (lrr.qual == 1) ? " is Active" : " is Cleared";
