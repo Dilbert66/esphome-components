@@ -47,6 +47,21 @@ extern const uint8_t ESPHOME_WEBKEYPAD_CONFIG_INCLUDE[];
 extern const size_t ESPHOME_WEBKEYPAD_CONFIG_INCLUDE_SIZE;
 #endif
 
+/// Browsers keep a connection open after a request, next to the event stream. It is closed after this many milliseconds
+/// without use, so that an open page only holds its event stream. 0 turns this off: the browser then decides.
+/// Off by default on the ESP32, which has enough memory for the extra connections.
+/// To set it from the YAML file: "-DWEB_KEYPAD_IDLE_TIMEOUT_MS=0" in the build_flags list under esphome:
+#ifndef WEB_KEYPAD_IDLE_TIMEOUT_MS
+#ifdef USE_ESP32
+#define WEB_KEYPAD_IDLE_TIMEOUT_MS 0
+#else
+#define WEB_KEYPAD_IDLE_TIMEOUT_MS 5000
+#endif
+#endif
+#if WEB_KEYPAD_IDLE_TIMEOUT_MS < 0 || WEB_KEYPAD_IDLE_TIMEOUT_MS > 60000
+#error "WEB_KEYPAD_IDLE_TIMEOUT_MS must be between 0 and 60000"
+#endif
+
 namespace esphome {
 namespace web_keypad {
 

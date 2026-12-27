@@ -122,15 +122,22 @@ static bool make_room(mg_mgr *mgr) {
   return true;
 }
 
-/// Accept or refuse one waiting connection. Returns false when there was none.
+/// Accept one waiting connection. Returns false when there was none, or when it has to wait.
 static bool accept_conn(mg_connection *lsn) {
+  // Without room it stays in the queue of the socket, until another connection is closed or becomes idle. A command
+  // that arrives while a page is loading is then late instead of lost.
+  static bool is_waiting = false;
+  if (!make_room(lsn->mgr)) {
+    if (!is_waiting)
+      ESP_LOGW(TAG, "All %d connections are in use, the next one has to wait", MG_MAX_CONNECTIONS);
+    is_waiting = true;
+    return false;
+  }
+  is_waiting = false;
+
   std::unique_ptr<Socket> sock = listen_socket(lsn)->accept_loop_monitored(nullptr, nullptr);
   if (sock == nullptr)
     return false;
-  if (!make_room(lsn->mgr)) {
-    ESP_LOGW(TAG, "Connection refused: all %d are in use", MG_MAX_CONNECTIONS);
-    return true;
-  }
   mg_connection *c = mg_alloc_conn(lsn->mgr);
   if (c == nullptr) {
     ESP_LOGW(TAG, "Connection refused: out of memory");

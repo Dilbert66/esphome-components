@@ -35,14 +35,20 @@ namespace web_keypad {
 static const char *const TAG = "web_keypad";
 
 static constexpr uint32_t PING_INTERVAL_MS = 10000;
-/// Reconnect delay the browser uses after losing the event stream.
-static constexpr uint32_t EVENT_RETRY_MS = 30000;
+/// Reconnect delay the browser uses after losing the event stream, or when it got none because all are taken.
+static constexpr uint32_t EVENT_RETRY_MS = 20000;
+#ifdef MG_MAX_CONNECTIONS
+/// Event streams at the same time. One connection stays free, so that the open pages can always send commands.
+/// The ESP32 has no fixed number of connections, so MG_MAX_CONNECTIONS does not exist there.
+static constexpr int MAX_EVENT_STREAMS = MG_MAX_CONNECTIONS > 1 ? MG_MAX_CONNECTIONS - 1 : 1;
+#endif
 /// An event stream with this much unsent data is considered dead.
 static constexpr size_t MAX_UNSENT_BYTES = 10000;
 
 /// Per connection state, kept in the user data area of the mongoose connection. Starts zeroed.
 struct ConnectionState {
-  uint32_t js_offset;           // next byte of the script to send
+  uint32_t js_offset;          // next byte of the script to send
+  uint16_t last_used;          // lower half of millis() when the connection was last busy
   bool keypad_config_pending;  // event stream that is still waiting for the keypad layout
 };
 static_assert(sizeof(ConnectionState) <= MG_DATA_SIZE, "mongoose user data area is too small");
@@ -87,11 +93,19 @@ static bool send_flash(mg_connection *c, ProgmemStr text) {
 #endif
 }
 
-/// Send a status line with headers, followed by the Content-Length header and the empty line.
+/// Send a status line with headers, followed by the common headers and the empty line.
 static void send_headers(mg_connection *c, ProgmemStr headers, size_t content_length) {
   char buf[40];
   int len = ESPHOME_snprintf_P(buf, sizeof(buf), ESPHOME_PSTR("Content-Length: %u\r\n\r\n"), (unsigned) content_length);
   send_flash(c, headers);
+#if WEB_KEYPAD_IDLE_TIMEOUT_MS > 0
+  // Announce 3/5 of the real time: a browser that respects it stops using the connection before we close it, so that a
+  // command is not sent on a connection that is just being closed.
+  char keep_alive[36];
+  int keep_alive_len = ESPHOME_snprintf_P(keep_alive, sizeof(keep_alive), ESPHOME_PSTR("Keep-Alive: timeout=%u\r\n"),
+                                          (unsigned) (WEB_KEYPAD_IDLE_TIMEOUT_MS * 3 / 5000));
+  send_data(c, keep_alive, keep_alive_len);
+#endif
   send_data(c, buf, len);
 }
 
@@ -209,6 +223,7 @@ void WebServer::event_handler(mg_connection *c, int ev, void *ev_data) {
       self->on_poll_(c);
       break;
     case MG_EV_ACCEPT:
+      connection_state(c).last_used = static_cast<uint16_t>(millis());
       ESP_LOGD(TAG, "Connection %lu accepted", c->id);
       log_heap();
       break;
@@ -226,7 +241,14 @@ void WebServer::event_handler(mg_connection *c, int ev, void *ev_data) {
   }
 }
 
-/// Called for every connection in each loop: continues pending transfers and frees memory.
+#if WEB_KEYPAD_IDLE_TIMEOUT_MS > 0
+/// Whether the connection is between two requests, or has not sent its first one yet.
+static bool connection_is_idle(const mg_connection *c) {
+  return !c->is_event && !c->is_ota && !c->is_sending && !c->is_resp && c->recv.len == 0 && c->send.len == 0;
+}
+#endif
+
+/// Called for every connection in each loop: continues pending transfers, closes idle connections and frees memory.
 void WebServer::on_poll_(mg_connection *c) {
 #ifdef USE_WEBKEYPAD_JS_INCLUDE
   if (c->is_sending)
@@ -246,6 +268,15 @@ void WebServer::on_poll_(mg_connection *c) {
     mg_iobuf_resize(&c->recv, c->is_event ? 0 : MG_IO_SIZE);
   if (c->send.len == 0 && c->send.size > MG_IO_SIZE)
     mg_iobuf_resize(&c->send, c->is_event ? MG_IO_SIZE : 0);
+
+#if WEB_KEYPAD_IDLE_TIMEOUT_MS > 0
+  const auto now = static_cast<uint16_t>(millis());
+  if (!connection_is_idle(c)) {
+    connection_state(c).last_used = now;
+  } else if (static_cast<uint16_t>(now - connection_state(c).last_used) >= WEB_KEYPAD_IDLE_TIMEOUT_MS) {
+    c->is_closing = 1;
+  }
+#endif
 }
 
 void WebServer::on_http_message_(mg_connection *c, mg_http_message *hm) {
@@ -288,7 +319,52 @@ void WebServer::on_http_message_(mg_connection *c, mg_http_message *hm) {
 // Static resources
 // ---------------------------------------------------------------------------------------------------------------------
 
+#ifdef MG_MAX_CONNECTIONS
+/// Whether as many pages as possible have an event stream.
+static bool all_streams_taken(const mg_connection *conns) {
+  int streams = 0;
+  for (const mg_connection *c = conns; c != nullptr; c = c->next) {
+    if (c->is_event && !c->is_closing)
+      streams++;
+  }
+  return streams >= MAX_EVENT_STREAMS;
+}
+
+/// Sent instead of the page when there is no event stream left for it. It opens the real page as soon as there is one.
+/// A page that is being reloaded gets this too, because the browser only closes the old stream once it has an answer.
+/// That is why the first try comes quickly, and the text is not shown before it has failed.
+static void send_too_many_pages(mg_connection *c) {
+  const ProgmemStr page = ESPHOME_F(
+      "<!DOCTYPE html><html><head><meta charset=UTF-8><meta name=viewport content=\"width=device-width\">"
+      "<title>Too many open pages</title></head><body style=\"font-family:sans-serif;margin:2em\">"
+      "<div id=m hidden><h2>Too many open pages</h2><p>This device cannot serve another page right now. Close the "
+      "keypad in another tab or on another device. It then opens here by itself.</p></div><script>"
+      "function t(){fetch(location.origin+'/',{cache:'no-store'}).then(r=>r.ok?location.reload():f(),f)}"
+      "function f(){m.hidden=false;setTimeout(t,5000)}"
+      "setTimeout(t,300)</script></body></html>");
+#ifdef USE_ESP8266
+  const size_t len = strlen_P(reinterpret_cast<const char *>(page));
+#else
+  const size_t len = strlen(reinterpret_cast<const char *>(page));
+#endif
+  send_headers(c,
+               ESPHOME_F("HTTP/1.1 503 Service Unavailable\r\n"
+                         "Content-Type: text/html\r\n"
+                         "Cache-Control: no-store\r\n"
+                         "Connection: close\r\n"),
+               len);
+  send_flash(c, page);
+  c->is_draining = 1;  // leave the connection to the open pages
+}
+#endif
+
 void WebServer::handle_index_request_(mg_connection *c) {
+#ifdef MG_MAX_CONNECTIONS
+  if (all_streams_taken(this->mgr_.conns)) {
+    send_too_many_pages(c);
+    return;
+  }
+#endif
   send_headers(c,
                ESPHOME_F("HTTP/1.1 200 OK\r\n"
                          "Content-Type: text/html\r\n"
@@ -555,13 +631,26 @@ void WebServer::handle_wifisave_request_(mg_connection *c, JsonObject doc) {
 // ---------------------------------------------------------------------------------------------------------------------
 
 void WebServer::handle_events_request_(mg_connection *c) {
-  c->is_event = 1;
   c->pfn = nullptr;  // no more HTTP requests on this connection
   send_flash(c, ESPHOME_F("HTTP/1.1 200 OK\r\n"
                           "Content-Type: text/event-stream\r\n"
                           "Cache-Control: no-cache\r\n"
                           "Connection: keep-alive\r\n"
                           "Access-Control-Allow-Origin: *\r\n\r\n"));
+#ifdef MG_MAX_CONNECTIONS
+  if (all_streams_taken(this->mgr_.conns)) {
+    // The page was sent before the last stream was taken, or it lost its stream to another page. An error status would
+    // make the browser give up. This way it tries again, and gets a stream once there is one.
+    char retry[24];
+    const int len =
+        ESPHOME_snprintf_P(retry, sizeof(retry), ESPHOME_PSTR("retry: %" PRIu32 "\r\n\r\n"), EVENT_RETRY_MS);
+    send_data(c, retry, len);
+    c->is_draining = 1;
+    ESP_LOGW(TAG, "Too many open pages: no live data for connection %lu", c->id);
+    return;
+  }
+#endif
+  c->is_event = 1;
   this->send_config_events_(c);
   connection_state(c).keypad_config_pending = true;  // continued in on_poll_()
 }
