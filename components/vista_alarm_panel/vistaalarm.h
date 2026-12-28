@@ -200,6 +200,8 @@ class vistaECPHome : public time::RealTimeClock
   void set_accessCode(const char *ac) { _accessCode = ac; }
   // Comma separated list of "serial:loop:zone" entries
   void set_rfSerialLookup(const char *rf) { _rfSerialLookup = rf; }
+  // Refuse to disarm without a code (the default), instead of using the access code from the yaml
+  void set_requireDisarmCode(bool rc) { _requireDisarmCode = rc; }
   void set_quickArm(bool qa) { _quickArm = qa; }
   void set_lrrSupervisor(bool ls) { _lrrSupervisor = ls; }
   // AUI keypad address to use. Only 1, 2, 5 and 6 are valid, anything else turns AUI support off.
@@ -481,6 +483,15 @@ class vistaECPHome : public time::RealTimeClock
   void refreshZones();
 
   // -------------------------------------------------------------------------------------------------
+  // Commands to the panel
+  // -------------------------------------------------------------------------------------------------
+
+  // These log a warning when the command can't be sent
+  uint8_t getKeypadAddress(int partition);  // returns 0 if the partition has none
+  bool sendKeys(const std::string &keys, uint8_t addr);
+  bool sendBytes(const char *bytes, size_t len, uint8_t addr, bool isAui);
+
+  // -------------------------------------------------------------------------------------------------
   // AUI (graphic keypad) requests
   // -------------------------------------------------------------------------------------------------
 
@@ -503,6 +514,7 @@ class vistaECPHome : public time::RealTimeClock
   void printPacket(const char *label, char cbuf[], int len);
   void printF6Packet(const char *label, char cbuf[]);
   void logPacket(const char *label, const std::string &hex, bool isError);
+  void logLostData();
 
 #if defined(ESPHOME_MQTT)
   void on_json_message(const std::string &topic, JsonObject payload);
@@ -538,6 +550,7 @@ class vistaECPHome : public time::RealTimeClock
   uint8_t _auiAddrMask = 0;  // bit for _auiAddr in the address byte of AUI messages
   const char *_accessCode = "";
   const char *_rfSerialLookup = nullptr;
+  bool _requireDisarmCode = true;
   bool _quickArm = false;
   bool _lrrSupervisor = false;
   int _defaultPartition = DEFAULTPARTITION;
@@ -564,6 +577,10 @@ class vistaECPHome : public time::RealTimeClock
   lightStates currentLightState = {}, previousLightState = {};
   unsigned long _lowBatteryTime = 0;
   std::string _previousZoneStatusMsg;
+
+  // Totals that were already logged, see logLostData()
+  uint32_t _loggedKeys = 0, _loggedMessages = 0, _loggedParityErrors = 0;
+  unsigned long _lostDataLogTime = 0;
 
   alarmStatusType *fireStatus;
   alarmStatusType *panicStatus;

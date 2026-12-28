@@ -6,17 +6,10 @@
 #include "esphome/core/log.h"
 #include "esphome/core/util.h"
 #include "ArduinoJson.h"
-#ifdef USE_ESP32
+#if defined(USE_ESP32) && defined(USE_SWITCH)
 #include "esphome/components/switch/switch.h"
 #endif
 #include <cstdlib>
-
-
-#define ASYNC_CORE 0
- #if defined(USETASK)
- #include <esp_chip_info.h>
- #include <esp_task_wdt.h>
- #endif
 
 
 namespace esphome
@@ -92,10 +85,6 @@ namespace esphome
       root["disable_notification"]=out.disable_notification;
     if(out.disable_web_page_preview)
       root["disable_web_page_preview"]=out.disable_web_page_preview;
-    if(out.resize_keyboard)
-      root["resize_keyboard"]=out.resize_keyboard;
-    if(out.one_time_keyboard)
-      root["one_time_keyboard"]=out.one_time_keyboard;
     if (out.text.length()>0)
       root["text"] = linked(out.text);
     if(out.url.length() > 0)
@@ -104,8 +93,6 @@ namespace esphome
       root["show_alert"]=out.show_alert;
     if (out.cache_time)
       root["cache_time"]=out.cache_time;
-    if(out.selective)
-      root["selective"]=out.selective; 
     if (out.inline_message_id.length() > 0)
       root["inline_message_id"]=linked(out.inline_message_id);
 
@@ -116,6 +103,18 @@ namespace esphome
       {
         ESP_LOGW(TAG, "No valid reply_markup, left out: %s", err.c_str());
         root.remove("reply_markup");
+      }
+      else
+      {
+        // Telegram reads these only inside the markup, and only for the types they belong to
+        JsonObject markup = root["reply_markup"];
+        bool keyboard = markup["keyboard"].is<JsonArray>();
+        if (keyboard && out.resize_keyboard)
+          markup["resize_keyboard"] = true;
+        if (keyboard && out.one_time_keyboard)
+          markup["one_time_keyboard"] = true;
+        if (out.selective && (keyboard || markup["remove_keyboard"] || markup["force_reply"]))
+          markup["selective"] = true;
       }
     }
 
@@ -173,13 +172,21 @@ namespace esphome
       }
     }
 
-    bool WebNotify::isAllowed(const std::string &chat_id)
+    bool WebNotify::isAllowed(const RemoteData &x)
     {
-      for (const auto &id : allowed_chat_ids_)
-        if (id == "*" || id == chat_id)
-          return true;
-
-      return false;
+      if (std::none_of(allowed_chat_ids_.begin(), allowed_chat_ids_.end(),
+                       [&x](const std::string &id) { return id == "*" || id == x.chat_id; }))
+      {
+        ESP_LOGE(TAG, "Chat id %s not allowed to send to bot", x.chat_id.c_str());
+        return false;
+      }
+      if (!allowed_user_ids_.empty() &&
+          std::find(allowed_user_ids_.begin(), allowed_user_ids_.end(), x.sender_id) == allowed_user_ids_.end())
+      {
+        ESP_LOGE(TAG, "User id %s not allowed to send to bot", x.sender_id.c_str());
+        return false;
+      }
+      return true;
     }
 
     void WebNotify::parseArgs(RemoteData &x)
@@ -208,11 +215,28 @@ namespace esphome
         x.args = x.text.erase(0, n1 + 1);
       else
         x.args = "";
-
-    //  ESP_LOGD(TAG, " parse args: cmd=%s,to=%s,args=%s", x.cmd.c_str(), x.to.c_str(), x.args.c_str());
     }
 
     void WebNotify::processMessage(const char *payload, size_t len)
+    {
+      // A command is run only after the next getUpdates, whose offset confirms it to Telegram. If
+      // it restarts the device, Telegram does not send it again. That response may already contain
+      // the next command, which then waits for its own confirmation.
+      bool confirmed = false;
+      std::unique_ptr<RemoteData> next = readUpdate(payload, len, confirmed);
+      if (!confirmed)
+        return;
+      std::unique_ptr<RemoteData> x = std::move(held_);
+      held_ = std::move(next);
+      if (x == nullptr)
+        return;
+      parseArgs(*x);
+      on_message_.call(*x);
+    }
+
+    // Returns the command in the response to getUpdates, if there is one to run. confirmed is set
+    // if the server has accepted the offset of the request.
+    std::unique_ptr<RemoteData> WebNotify::readUpdate(const char *payload, size_t len, bool &confirmed)
     {
         // On the heap to keep the stack of the main loop small
         std::unique_ptr<RemoteData> x;
@@ -222,11 +246,13 @@ namespace esphome
         {
           JsonDocument filter(jsonAllocator());
           filter["ok"] = true;
+          filter["parameters"]["retry_after"] = true;
           JsonObject update = filter["result"][0].to<JsonObject>();
           update["update_id"] = true;
           update["callback_query"]["id"] = true;
           update["callback_query"]["data"] = true;
           update["callback_query"]["from"]["username"] = true;
+          update["callback_query"]["from"]["id"] = true;
           JsonObject fields = update["callback_query"]["message"].to<JsonObject>();
           for (int i = 0; i < 2; i++)
           {
@@ -234,6 +260,7 @@ namespace esphome
             fields["date"] = true;
             fields["chat"]["id"] = true;
             fields["from"]["username"] = true;
+            fields["from"]["id"] = true;
             if (i == 0)
               fields = update["message"].to<JsonObject>();
           }
@@ -241,21 +268,32 @@ namespace esphome
 
           JsonDocument doc(jsonAllocator());
           bool ok = parseResponse(doc, filter, payload, len) && doc["ok"];
+          if (!ok)
+          {
+            ESP_LOGE(TAG, "Error response from server: %.*s", (int)len, payload);
+            uint32_t retryAfter = doc["parameters"]["retry_after"];
+            if (retryAfter > 0)
+              limit(poll_, retryAfter);
+            else
+              delay(poll_, RETRY_DELAY);
+            return nullptr;
+          }
           JsonObject result = doc["result"][0];
           if (!result["update_id"])
           {
-            if (!ok)
-            {
-              delay(poll_, RETRY_DELAY);
-              ESP_LOGE(TAG, "Error response from server: %.*s", (int)len, payload);
-            }
-            return;
+            confirmed = true;
+            return nullptr;
           }
 
           // Confirmed by the offset of the next request
           int next = result["update_id"].as<int>() + 1;
           if (lastMsgReceived_ == next)
-            return;
+          {
+            // Sent again although the request has confirmed it
+            delay(poll_, RECONNECT_DELAY);
+            return nullptr;
+          }
+          confirmed = true;
           bool first = lastMsgReceived_ == 0;
           lastMsgReceived_ = next;
 
@@ -263,36 +301,53 @@ namespace esphome
           bool is_callback = query["id"];
           JsonObject message = is_callback ? query["message"] : result["message"];
           if (!is_callback && !message["text"])
-            return;
+            return nullptr;
 
           x = std::make_unique<RemoteData>();
           x->is_first_cmd = first;
           x->is_callback = is_callback;
           // The message of a button press was sent by the bot, the query by the person who pressed it
-          x->sender = (is_callback ? query : message)["from"]["username"].as<std::string>();
+          JsonObject from = (is_callback ? query : message)["from"];
+          x->sender = from["username"].as<std::string>();
+          x->sender_id = from["id"].as<std::string>();
           x->text = (is_callback ? query["data"] : message["text"]).as<std::string>();
           x->chat_id = message["chat"]["id"].as<std::string>();
           x->date = message["date"].as<std::string>();
           x->message_id = message["message_id"].as<std::string>();
           if (is_callback)
             x->callback_id = query["id"].as<std::string>();
-          // Avoids a reboot loop when a command restarts the device before it was confirmed
           skip = skipFirst_ && first;
         }
 
-        if (!isAllowed(x->chat_id))
-        {
-          ESP_LOGE(TAG, "Chat id %s not allowed to send to bot", x->chat_id.c_str());
-          return;
-        }
+        if (!isAllowed(*x))
+          return nullptr;
         if (skip)
         {
           ESP_LOGW(TAG, "First cmd after restart ignored");
           publish(x->chat_id, "First cmd to bot ignored after restart", true);
-          return;
+          return nullptr;
         }
-        parseArgs(*x);
-        on_message_.call(*x);
+        return x;
+    }
+
+    // Removes parse_mode from the JSON of a message, returns false if there is none. The text comes
+    // after it, and quotes in the text are escaped, so this can only find the field itself.
+    static bool removeParseMode(std::string &msg)
+    {
+      static const char KEY[] = "\"parse_mode\":\"";
+      size_t start = msg.find(KEY);
+      if (start == std::string::npos)
+        return false;
+      size_t end = msg.find('"', start + sizeof(KEY) - 1);
+      if (end == std::string::npos)
+        return false;
+      end++;
+      if (msg[end] == ',')
+        end++;
+      else if (msg[start - 1] == ',')
+        start--;
+      msg.erase(start, end - start);
+      return true;
     }
 
     // Response to the message at the front of the queue. Returns false if it has to be sent again.
@@ -302,6 +357,9 @@ namespace esphome
       filter["ok"] = true;
       filter["result"]["username"] = true;
       filter["result"]["message_id"] = true;
+      filter["error_code"] = true;
+      filter["description"] = true;
+      filter["parameters"]["retry_after"] = true;
       JsonDocument doc(jsonAllocator());
       if (!parseResponse(doc, filter, payload, len) || !doc["ok"].is<bool>())
       {
@@ -311,8 +369,26 @@ namespace esphome
       if (messages_.empty())
         return true;
 
-      const outMessage &msg = messages_.front();
+      outMessage &msg = messages_.front();
       bool ok = doc["ok"];
+      if (!ok)
+      {
+        ESP_LOGE(TAG, "Error response from server: %.*s", (int)len, payload);
+        if (doc["error_code"] == 429)
+        {
+          // Rate limit, the message stays in the queue
+          limit(send_, std::max<uint32_t>(doc["parameters"]["retry_after"].as<uint32_t>(), 1));
+          return true;
+        }
+        // "Bad Request: can't parse entities: ..."
+        const char *description = doc["description"] | "";
+        if (doc["error_code"] == 400 && strstr(description, "parse entities") != nullptr && removeParseMode(msg.msg))
+        {
+          ESP_LOGW(TAG, "Formatting of the message is not valid, sending it as plain text");
+          return true;
+        }
+        ESP_LOGD(TAG, "Removed errored message %s", msg.msg.c_str());
+      }
       JsonVariant result = doc["result"];
       if (msg.type == mtGetMe)
       {
@@ -322,11 +398,6 @@ namespace esphome
           set_bot_name(result["username"].as<std::string>());
           ESP_LOGD(TAG, "Set bot name to %s", botName_.c_str());
         }
-      }
-      if (!ok)
-      {
-        ESP_LOGE(TAG, "Error response from server: %.*s", (int)len, payload);
-        ESP_LOGD(TAG, "Removed errored message %s", msg.msg.c_str());
       }
       if (msg.type == mtSendMessage && msg.tag != "")
       {
@@ -444,6 +515,16 @@ namespace esphome
       x.wait = ms;
     }
 
+    // Rate limit: unlike the wait set by delay, it is not shortened when the connection closes
+    void WebNotify::limit(Connection &x, uint32_t seconds)
+    {
+      if (seconds == 0)
+        return;
+      ESP_LOGW(TAG, "Too many requests (%s), waiting %u s", x.name, (unsigned)seconds);
+      x.limitStart = millis();
+      x.limit = std::min<uint32_t>(seconds, 24 * 3600) * 1000;
+    }
+
     void WebNotify::setBusy(Connection &x, uint32_t timeout)
     {
       x.busy = true;
@@ -478,10 +559,11 @@ namespace esphome
           pollStopped_ = millis();
           handOver(poll_, send_);
         }
-        else if (poll_.busy && !poll_.c->is_closing)
+        else if (poll_.busy && !held_ && !poll_.c->is_closing)
         {
           // getUpdates can not be cancelled in any other way. Nothing is lost: an update
-          // is sent again until it is confirmed by the next request.
+          // is sent again until it is confirmed by the next request. The request that confirms
+          // a command is answered at once and not interrupted.
           pollStopped_ = millis();
           poll_.dropped = true;
           poll_.c->is_closing = 1;
@@ -489,8 +571,9 @@ namespace esphome
       }
       else if (!pending && enableBot_ && poll_.c == nullptr && isIdle(send_))
       {
-        // Stay ready for a moment: a message that interrupts getUpdates costs a TLS handshake
-        if (millis() - send_.since >= POLL_PAUSE || millis() - pollStopped_ >= POLL_PAUSE_MAX)
+        // Stay ready for a moment: a message that interrupts getUpdates costs a TLS handshake.
+        // Do not let a command wait for that.
+        if (held_ || millis() - send_.since >= POLL_PAUSE || millis() - pollStopped_ >= POLL_PAUSE_MAX)
           handOver(send_, poll_);
       }
     }
@@ -544,14 +627,16 @@ namespace esphome
     void WebNotify::sendUpdatesRequest()
     {
       struct mg_str host = mg_url_host(apiHost_.c_str());
+      // Only confirms the command if there is one waiting for it: answered at once
+      uint32_t timeout = held_ ? 0 : POLL_TIMEOUT;
       mg_printf(poll_.c, "GET /bot%s", botId_.c_str());
-      mg_printf(poll_.c, "/getUpdates?limit=1&timeout=%d&offset=%d", (int)POLL_TIMEOUT, lastMsgReceived_);
+      mg_printf(poll_.c, "/getUpdates?limit=1&timeout=%d&offset=%d", (int)timeout, lastMsgReceived_);
       // allowed_updates=["message","callback_query"]
       mg_printf(poll_.c, "&allowed_updates=%s HTTP/1.1\r\n", "%5B%22message%22,%22callback_query%22%5D");
       mg_printf(poll_.c, "Host: %.*s\r\n", host.len, host.buf);
       mg_printf(poll_.c, "Accept: application/json\r\n");
       mg_printf(poll_.c, "Cache-Control: no-cache\r\n\r\n");
-      setBusy(poll_, (POLL_TIMEOUT + 15) * 1000);
+      setBusy(poll_, held_ ? SEND_TIMEOUT : (POLL_TIMEOUT + 15) * 1000);
     }
 
     void WebNotify::sendPost(struct mg_connection *c, msgtype type, const std::string &body, const std::string &prefix)
@@ -594,12 +679,12 @@ namespace esphome
           messages_.pop_front();
           continue;
         }
-        #if defined(USE_ESP32)
+        #if defined(USE_ESP32) && defined(USE_SWITCH)
         auto *sw = static_cast<switch_::Switch *>(msg.f);
         bool state = msg.state;
         #endif
         messages_.pop_front();
-        #if defined(USE_ESP32)
+        #if defined(USE_ESP32) && defined(USE_SWITCH)
         if (state)
           sw->turn_on();
         else
@@ -633,34 +718,6 @@ namespace esphome
       }
     }
 
-        #if  defined(USETASK)
-
-        void WebNotify::telegramTask(void *args)
-        {
-          mg_log_set(MG_LL_ERROR); //MG_LL_NONE, MG_LL_ERROR, MG_LL_INFO, MG_LL_DEBUG, MG_LL_VERBOSE
-          mg_mgr_init(&mgr_);
-
-          static unsigned long checkTime = millis();
-          for (;;)
-          {
-                  mg_mgr_poll(&mgr_, 1);
-
-                  vTaskDelay(4 / portTICK_PERIOD_MS);
-    #if not defined(ARDUINO_MQTT)
-            if (millis() - checkTime > 60000)
-            {
-              #if defined(USE_ESP32)
-              UBaseType_t uxHighWaterMark = uxTaskGetStackHighWaterMark(NULL);
-              ESP_LOGD(TAG, "Task stack level: %5d", (uint16_t)uxHighWaterMark);
-              #endif
-              checkTime = millis();
-            }
-    #endif
-          }
-          vTaskDelete(NULL);
-        }
-    #endif
-
     void WebNotify::setup()
     {
 
@@ -683,32 +740,8 @@ namespace esphome
         }
       }
       ESP_LOGD(TAG, "chat id=[%s],bot id %s", telegramUserId_.c_str(), botId_.empty() ? "not set" : "set");
-      #if !defined(USETASK)
       mg_log_set(MG_LL_ERROR); //MG_LL_NONE, MG_LL_ERROR, MG_LL_INFO, MG_LL_DEBUG, MG_LL_VERBOSE
       mg_mgr_init(&mgr_);
-      #endif
-      // std::string msg="{\"chat_id\":"+std::string(telegramUserId_.c_str())+",\"text\":\"Esphome Telegram client started.\"}";
-      // outMessage out;
-      // out.msg=msg;
-      // out.type=mtSendMessage;
-      // messages_.push(out);
-
-      #if defined(USETASK)
-            esp_chip_info_t info;
-            esp_chip_info(&info);
-            ESP_LOGD(TAG, "Cores: %d,main task core=%d", info.cores, xPortGetCoreID());
-            uint8_t core = info.cores > 1 ? ASYNC_CORE : 0;
-            xTaskCreatePinnedToCore(
-                this->telegramTask, // Function to implement the task
-                "telegramTask",     // Name of the task
-                8192,               // Stack size
-                (void *)this,       // Task input parameter
-                1,                 // Priority of the task
-                &xHandle            // Task handle.
-                ,
-                core // Core where the task should run
-            );
-      #endif
     }
 
 
@@ -744,16 +777,38 @@ namespace esphome
         #endif
       }
 
-       #if !defined(USETASK)
       mg_mgr_poll(&mgr_, 0);
-
-       #endif
     }
 
     void WebNotify::dump_config()
     {
-      // ESP_LOGCONFIG(TAG, "Web Server:");
-      // ESP_LOGCONFIG(TAG, "  Address: %s:%u", network::get_use_address().c_str(), port_);
+      ESP_LOGCONFIG(TAG,
+                    "Telegram bot:\n"
+                    "  Server: %s\n"
+                    "  Bot token: %s\n"
+                    "  Default chat id: %s\n"
+                    "  Receive commands: %s\n"
+                    "  Send messages: %s\n"
+                    "  Keep send connection open: %s\n"
+                    "  Skip first command after boot: %s",
+                    apiHost_.c_str(), botId_.empty() ? "not set" : "set", telegramUserId_.c_str(), YESNO(enableBot_),
+                    YESNO(enableSend_), YESNO(keepConnection_), YESNO(skipFirst_));
+      if (botName_ != "")
+        ESP_LOGCONFIG(TAG, "  Bot name: %s", botName_.c_str());
+      for (const auto &id : allowed_chat_ids_)
+        ESP_LOGCONFIG(TAG, "  Allowed chat id: %s", id.c_str());
+      if (allowed_user_ids_.empty())
+        ESP_LOGCONFIG(TAG, "  Allowed user ids: everyone in the allowed chats");
+      for (const auto &id : allowed_user_ids_)
+        ESP_LOGCONFIG(TAG, "  Allowed user id: %s", id.c_str());
+      #if defined(USE_ESP32)
+      ESP_LOGCONFIG(TAG, "  Verify server certificate: %s", YESNO(verifySsl_));
+      #ifdef CONFIG_MBEDTLS_DYNAMIC_BUFFER
+      ESP_LOGCONFIG(TAG, "  Dynamic TLS buffers: YES");
+      #else
+      ESP_LOGCONFIG(TAG, "  Dynamic TLS buffers: NO");
+      #endif
+      #endif
     }
 
     void WebNotify::set_bot_id_f(std::function<optional<std::string>()> &&f) { this->bot_id_f_ = f; }

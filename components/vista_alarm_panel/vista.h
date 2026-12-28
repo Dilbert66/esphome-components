@@ -165,11 +165,13 @@ class Vista
              bool invertTx = true, bool invertMon = true, uint8_t inputRx = INPUT, uint8_t inputMon = INPUT);
   void stop();
   bool handle();
-  void write(const char *);
-  void write(const char);
-  void write(const char *, uint8_t addr);
-  void write(const char, uint8_t addr);
-  void writeDirect(const char *keys, uint8_t addr, size_t len, bool auiFlag = false);
+  // These queue keys for the panel. They queue all of them, or none and return false if the address is
+  // wrong or the queue is too full. Characters that are not keys are skipped.
+  bool write(const char *);
+  bool write(const char);
+  bool write(const char *, uint8_t addr);
+  bool write(const char, uint8_t addr);
+  bool writeDirect(const char *keys, uint8_t addr, size_t len, bool auiFlag = false);
   statusFlagType statusFlags;
   void setKpAddr(char keypadAddr)
   {
@@ -195,6 +197,10 @@ class Vista
   void set_rf_addr(uint8_t addr);
   bool get_rf_emulation();
 
+  // Totals since the start, so that the main loop can log what was lost
+  uint32_t unansweredKeys() { return _unansweredKeys; }    // keys dropped because the panel did not answer
+  uint32_t droppedMessages() { return _droppedMessages; }  // panel messages dropped because the queue was full
+
  private:
 #ifndef ESP32
   static uint32_t m_savedPS;
@@ -219,6 +225,7 @@ class Vista
   volatile uint8_t _outbufIdx, _inbufIdx;
   // Written by the panel task and read by the main loop, which can run on different cores
   std::atomic<uint8_t> _outcmdIdx, _incmdIdx;
+  std::atomic<uint32_t> _unansweredKeys{0}, _droppedMessages{0};
   int _rxPin, _txPin;
   volatile char _kpAddr;
   int _monitorPin;
@@ -247,8 +254,9 @@ class Vista
   // These return false and change nothing when the queue is full
   bool setNextFault(uint8_t);
   bool setNextRfSerial(uint8_t fault, uint32_t serial);
-  bool pushKey(const keyType &kt);
+  bool pushKeys(const keyType *keys, size_t count);
   size_t keySpace();
+  static bool isKey(char key);
   expanderType peekNextFault();
   expanderType getNextFault();
   rfSerialQueueItem peekNextRfSerial();

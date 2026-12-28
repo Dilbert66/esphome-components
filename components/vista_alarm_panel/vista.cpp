@@ -2,6 +2,10 @@
 
 #if !defined(ARDUINO_MQTT)
 #include "esphome/core/defines.h"
+#include "esphome/core/log.h"
+#define VISTA_LOGW(format, ...) ESP_LOGW("vista", format, ##__VA_ARGS__)
+#else
+#define VISTA_LOGW(format, ...) printf(format "\n", ##__VA_ARGS__)
 #endif
 
 Vista *pointerToVistaClass;
@@ -347,7 +351,11 @@ void Vista::pushCmdQueueItem(size_t size, size_t rawsize)
 {
   uint8_t next = (_incmdIdx + 1) % CMDQUEUESIZE;
   if (next == _outcmdIdx)
-    return;                    // full: drop this message and keep the waiting ones, and the one that is being processed
+  {
+    // full: drop this message and keep the waiting ones, and the one that is being processed
+    _droppedMessages = _droppedMessages + 1;
+    return;
+  }
   struct cmdQueueItem q = {};  // cleared, so that short messages have no leftover bytes
   q.statusFlags = statusFlags;
   q.newCmd = _newCmd;
@@ -671,6 +679,12 @@ void Vista::setExpFault(int zone, bool fault)
   }
 }
 
+// True if the byte has this bit set and no others. False for a position outside the byte.
+static bool isOnlyBit(uint8_t byte, int bit)
+{
+  return bit >= 0 && bit < 8 && byte == (0x01 << bit);
+}
+
 // 98 2E 02 20 F7 EC
 // 98 2E 04 20 F7 EA
 // 98 2E 01 04 25 F1 EA - relay address 14 and 15  have an extra byte . byte 2 is flag and shifts other bytes right
@@ -699,7 +713,7 @@ void Vista::onExp(char cbuf[])
     for (idx = 0; idx < _moduleIdx; idx++)
     {
       expansionAddr = _zoneExpanders[idx].expansionAddr;
-      if (cbuf[2] == (0x01 << (expansionAddr - 13)))
+      if (isOnlyBit(cbuf[2], expansionAddr - 13))
         break;  // for relay addresses 14-15
     }
   }
@@ -708,7 +722,7 @@ void Vista::onExp(char cbuf[])
     for (idx = 0; idx < _moduleIdx; idx++)
     {
       expansionAddr = _zoneExpanders[idx].expansionAddr;
-      if (cbuf[2] == (0x01 << (expansionAddr - 6)))
+      if (isOnlyBit(cbuf[2], expansionAddr - 6))
         break;  // for address range 7 -13
     }
   }
@@ -813,86 +827,81 @@ size_t Vista::keySpace()
   return (_outbufIdx + CMDBUFSIZE - _inbufIdx - 1) % CMDBUFSIZE;
 }
 
-// Both the main loop and the panel task add keys, and the rx interrupt removes them
-bool Vista::pushKey(const keyType &kt)
+// Both the main loop and the panel task add keys, and the rx interrupt removes them.
+// The keys only become visible to the panel task when all of them are stored, so it can't send a part.
+bool Vista::pushKeys(const keyType *keys, size_t count)
 {
   bool ok = false;
   disableInterrupts();
-  uint8_t next = (_inbufIdx + 1) % CMDBUFSIZE;
-  if (next != _outbufIdx)
+  if (count <= keySpace())
   {
-    _outbuf[_inbufIdx] = kt;
-    _inbufIdx = next;
+    uint8_t idx = _inbufIdx;
+    for (size_t x = 0; x < count; x++)
+    {
+      _outbuf[idx] = keys[x];
+      idx = (idx + 1) % CMDBUFSIZE;
+    }
+    _inbufIdx = idx;
     ok = true;
   }
   restoreInterrupts();
   return ok;
 }
 
-void Vista::write(const char key, uint8_t addr)
+bool Vista::isKey(char key)
+{
+  return (key >= 0x30 && key <= 0x39) || key == 0x23 || key == 0x2a || key == '|' || (key >= 0x41 && key <= 0x44) ||
+         key == 0x46 || key == 0x4d || key == 0x50 || key == 0x47 || key == 0x74;
+}
+
+bool Vista::write(const char key, uint8_t addr)
+{
+  const char keys[] = {key, 0};
+  return write(keys, addr);
+}
+
+bool Vista::write(const char key)
+{
+  return write(key, _kpAddr);
+}
+
+bool Vista::write(const char *receivedKeys)
+{
+  return write(receivedKeys, _kpAddr);
+}
+
+bool Vista::writeDirect(const char *receivedKeys, uint8_t addr, size_t len, bool auiFlag)
 {
   if (!addr || addr > 23)
-    return;
-
-  if ((key >= 0x30 && key <= 0x39) || key == 0x23 || key == 0x2a || key == '|' || (key >= 0x41 && key <= 0x44) ||
-      key == 0x46 || key == 0x4d || key == 0x50 || key == 0x47 || key == 0x74)
-  {
-    keyType kt;
-    kt.key = key;
-    kt.kpaddr = addr;
-    kt.direct = false;
-    kt.count = 0;
-    kt.seq = 0;
-    pushKey(kt);
-  }
-}
-
-void Vista::write(const char key)
-{
-  write(key, _kpAddr);
-}
-
-void Vista::write(const char *receivedKeys)
-{
-  write(receivedKeys, _kpAddr);
-}
-
-void Vista::writeDirect(const char *receivedKeys, uint8_t addr, size_t len, bool auiFlag)
-{
-  if (!addr || addr > 23)
-    return;
+    return false;
   if (len > keySpace())
-    return;  // all or nothing, so that we never send part of a command
-  int x = 0;
+    return false;  // all or nothing, so that we never send part of a command
+  keyType keys[CMDBUFSIZE];
 
   // so that we don't mix direct cmd sequences with regular keypad cmds
   uint8_t seq = (((++_writeSeq) << 6) & 0xc0) | (addr & 0x3F);
   if (auiFlag)
     seq |= 0x20;
-  while (x < len)
-  {
-    keyType kt;
-    kt.key = receivedKeys[x++];
-    kt.kpaddr = addr;
-    kt.direct = true;
-    kt.count = 0;
-    kt.seq = seq;
-    pushKey(kt);
-  }
+  for (size_t x = 0; x < len; x++)
+    keys[x] = {.key = receivedKeys[x], .kpaddr = addr, .direct = true, .count = 0, .seq = seq};
+  return pushKeys(keys, len);
 }
 
-void Vista::write(const char *receivedKeys, uint8_t addr)
+bool Vista::write(const char *receivedKeys, uint8_t addr)
 {
   if (!addr || addr > 23)
-    return;
-  if (strlen(receivedKeys) > keySpace())
-    return;  // all or nothing, so that we never send part of a code or command
-  int x = 0;
-  while (receivedKeys[x] != '\0')
+    return false;
+  keyType keys[CMDBUFSIZE];
+  size_t count = 0;
+  for (; *receivedKeys != '\0'; receivedKeys++)
   {
-    write(receivedKeys[x], addr);
-    x++;
+    if (!isKey(*receivedKeys))
+      continue;
+    if (count == CMDBUFSIZE)
+      return false;  // more than the queue can hold
+    keys[count++] = {.key = *receivedKeys, .kpaddr = addr, .direct = false, .count = 0, .seq = 0};
   }
+  return pushKeys(keys, count);
 }
 
 keyType Vista::getChar()
@@ -947,6 +956,10 @@ void Vista::writeChars()
   // just clear the queue
   if (_retries > 4)
   {
+    // the keys in the packet that we kept sending, and the ones that were waiting
+    disableInterrupts();
+    _unansweredKeys = _unansweredKeys + (_tmpOutBuf[1] - 1) + (CMDBUFSIZE - 1 - keySpace());
+    restoreInterrupts();
     _retries = 0;
     _retryAddr = 0;
     _expectByte = 0;
@@ -1147,8 +1160,14 @@ void IRAM_ATTR Vista::rxHandleISR()
           // after x failed _retries to send, we remove this entry from the buffer
           ackAddr = _outbuf[_outbufIdx].kpaddr;
           _outbufIdx = (_outbufIdx + 1) % CMDBUFSIZE;  // Not valid or no answer. Skip it.
+          uint32_t skipped = 1;
           while (_outbufIdx != _inbufIdx && _outbuf[_outbufIdx].kpaddr == ackAddr)
+          {
             _outbufIdx = (_outbufIdx + 1) % CMDBUFSIZE;  // skip any other entries with same address
+            skipped++;
+          }
+          if (ackAddr != LRRADDR)  // those are our own resend requests and not keys
+            _unansweredKeys = _unansweredKeys + skipped;
         }
 
         if (!_pendingAck && (_outbufIdx != _inbufIdx || _retries))
@@ -1578,7 +1597,7 @@ bool Vista::handle()
         {
           keyType kt = keyType_INIT;
           kt.kpaddr = LRRADDR;
-          pushKey(kt);
+          pushKeys(&kt, 1);
         }
       }
       // we did not get the expect byte response. So assume this byte is another cmd
@@ -1885,7 +1904,7 @@ void Vista::begin(int receivePin, int transmitPin, char keypadAddr, int monitorT
   {
     delete vistaSerial;
     vistaSerial = NULL;
-    printf("Warning rx pin %d is invalid", _rxPin);
+    VISTA_LOGW("Rx pin %d is invalid", _rxPin);
   }
 #ifdef MONITORTX
   // interrupt for capturing keypad/module data on green transmit line
@@ -1905,7 +1924,8 @@ void Vista::begin(int receivePin, int transmitPin, char keypadAddr, int monitorT
   {
     delete vistaSerialMonitor;
     vistaSerialMonitor = NULL;
-    printf("Warning monitor rx pin %d is invalid", _monitorPin);
+    if (_monitorPin >= 0)  // -1 turns the monitor off
+      VISTA_LOGW("Monitor rx pin %d is invalid", _monitorPin);
   }
 #endif
 }

@@ -13,6 +13,8 @@ def AUTO_LOAD() -> list[str]:
 
 # Connections to the device at the same time. Not for the ESP32, where the system sets the limit.
 MAX_CONNECTIONS = 5
+# The ESP8266 has the least memory. One of these stays free for commands, so it can serve 3 open pages.
+MAX_CONNECTIONS_ESP8266 = 4
 
 # Connections that the device itself opens, for example to Telegram
 MAX_OUTGOING_CONNECTIONS = 2
@@ -20,6 +22,10 @@ MAX_OUTGOING_CONNECTIONS = 2
 # Largest request, or response from a server, on the ESP32. The default of mongoose is 3 MB, more than its whole memory.
 # mongoose_config.h has the values for the other chips.
 MAX_RECV_SIZE_ESP32 = 32768
+
+
+def _max_connections() -> int:
+    return MAX_CONNECTIONS_ESP8266 if CORE.is_esp8266 else MAX_CONNECTIONS
 
 
 def _has_client() -> bool:
@@ -42,7 +48,7 @@ def _consume_sockets(config: ConfigType) -> ConfigType:
     if not CORE.is_esp32:
         from esphome.components import socket
 
-        socket.consume_sockets(MAX_CONNECTIONS, "mg_lib")(config)
+        socket.consume_sockets(_max_connections(), "mg_lib")(config)
         socket.consume_sockets(1, "mg_lib", socket.SocketType.TCP_LISTEN)(config)
         if _has_client():
             socket.consume_sockets(MAX_OUTGOING_CONNECTIONS, "mg_lib")(config)
@@ -70,6 +76,6 @@ async def to_code(config: ConfigType) -> None:
     else:
         # Settings in mongoose_config.h, network code in mongoose_esphome.cpp
         cg.add_build_flag("-DMG_ARCH=MG_ARCH_CUSTOM")
-        cg.add_build_flag(f"-DMG_LIB_MAX_CONNECTIONS={MAX_CONNECTIONS}")
+        cg.add_build_flag(f"-DMG_LIB_MAX_CONNECTIONS={_max_connections()}")
         if _has_client():
             cg.add_build_flag("-DMG_LIB_CLIENT=1")

@@ -26,6 +26,8 @@ Modified for 4800 8E2
 #include "esphome/core/defines.h"
 #endif
 
+std::atomic<uint32_t> SoftwareSerial::parityErrors{0};
+
 SoftwareSerial::SoftwareSerial(int receivePin, int transmitPin, bool invertRx, bool invertTx, int bufSize,
                                int isrBufSize, int inputRx)
 {
@@ -539,7 +541,7 @@ void SoftwareSerial::rxBits()
         char byt = m_rxCurByte >> (8 - m_dataBits);
         if (checkParity(byt) != m_rxParity && byt)
         {
-          printf("\nParity error: byte=%02X\n", byt);
+          parityErrors = parityErrors + 1;  // only the task that reads the ports gets here
         }
 
         if (bits < 15)

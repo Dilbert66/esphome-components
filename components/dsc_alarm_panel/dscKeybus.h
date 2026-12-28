@@ -131,6 +131,17 @@ struct writeQueueType
   int partition;
 };
 
+// Circular buffer: write() adds at inIdx, the interrupt sends from outIdx
+struct writeQueueBuffer
+{
+  writeQueueType items[writeQueueSize];
+  volatile byte outIdx, inIdx;
+};
+
+// Partitions 5-8 have their own queue. They are only sent with a command that not every panel has, and would
+// otherwise hold up the keys of the other partitions.
+const byte writeQueueCount = dscPartitions > 4 ? 2 : 1;
+
 //end command handling
 
 // Exit delay target states
@@ -608,7 +619,6 @@ private:
   byte *writeBuffer;
   byte cmdD0buffer[6];
 
-  volatile byte outIdx, inIdx;
   void processPendingResponses(byte cmd);
   void processPendingResponses_0xE6(byte cmd);
   void processPendingQueue(byte cmd);
@@ -616,9 +626,12 @@ private:
   byte writeDataBit;
   volatile byte writeBufferLength, writeBufferIdx;
   volatile bool writeDataPending;
-  writeQueueType writeQueue[writeQueueSize];
+  volatile bool writeStart;                      // True while the bits of writeBuffer are being sent
+  writeQueueBuffer writeQueues[writeQueueCount]; // [0]: partitions 1-4, [1]: partitions 5-8
   void writeCharsToQueue(byte *keys, byte partition = 1, byte len = 1, bool alarm = false);
-  bool queueHasRoom(size_t keys) { return (inIdx + writeQueueSize - outIdx) % writeQueueSize + keys < writeQueueSize; }
+  bool queueHasRoom(size_t keys, int partition);
+  bool canSendKeys();
+  void clearPendingKeys();
   //end new command handling
 };
 #endif // dscKeybus_h

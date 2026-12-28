@@ -583,8 +583,8 @@ void DSCkeybushome::startKeybus()
   // The interrupts run on the core that sets them up, so do that from a task on the second core if there is one.
   esp_chip_info_t info;
   esp_chip_info(&info);
-  ESP_LOGE(TAG, "Cores: %d", info.cores);
-  ESP_LOGE(TAG, "Running on core %d", xPortGetCoreID());
+  ESP_LOGI(TAG, "Cores: %d", info.cores);
+  ESP_LOGI(TAG, "Running on core %d", xPortGetCoreID());
   uint8_t core = info.cores > 1 ? 1 : 0;
   TaskHandle_t setupHandle;
   xTaskCreatePinnedToCore(this->setupTask, // function
@@ -1455,11 +1455,11 @@ void DSCkeybushome::refreshPeriodically()
   }
 }
 
-// Fetching troubles types keys on the default partition, so it must be idle.
+// Fetching troubles types keys on the default partition, so the panel must be connected and the partition idle.
 bool DSCkeybushome::canFetchTroubles()
 {
   const byte p = defaultPartition - 1;
-  return troubleFetch && !dsc.disabled[p] && !dsc.armed[p] && !partitionStatus[p].locked &&
+  return troubleFetch && dsc.keybusConnected && !dsc.disabled[p] && !dsc.armed[p] && !partitionStatus[p].locked &&
          !partitionStatus[p].inprogram;
 }
 

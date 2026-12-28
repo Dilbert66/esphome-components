@@ -36,6 +36,7 @@ CONF_RELAY3 = "relayaddr3"
 CONF_RELAY4 = "relayaddr4"
 CONF_TTL = "ttl"
 CONF_QUICKARM = "quickarm"
+CONF_REQUIRE_DISARM_CODE = "require_disarm_code"
 CONF_LRR = "lrrsupervisor"
 CONF_CLEAN = "clean_build"
 CONF_FAULT = "fault_text"
@@ -139,7 +140,27 @@ def _warn_unused(name):
     return validator
 
 
-CONFIG_SCHEMA = cv.Schema(
+def _warn_partitions(config):
+    """Warn about partitions that we can't receive messages from or send commands to."""
+    # there are only three keypad address options, and 0 means that it is not set
+    keypads = [config[CONF_KEYPAD1], config[CONF_KEYPAD2], config[CONF_KEYPAD3]]
+    max_partitions = config[CONF_MAXPARTITIONS]
+    for partition in range(1, max_partitions + 1):
+        if partition > len(keypads):
+            _LOGGER.warning(
+                "Partition %d will not work, only partitions 1 to %d can have a keypad address. "
+                "Lower 'maxpartitions' to remove this warning",
+                partition,
+                len(keypads),
+            )
+        elif not keypads[partition - 1]:
+            _LOGGER.warning("Partition %d will not work without 'keypadaddr%d'", partition, partition)
+    if config.get(CONF_DEFAULTPARTITION, 1) > max_partitions:
+        _LOGGER.warning("'defaultpartition' is higher than 'maxpartitions', so commands to it will be ignored")
+    return config
+
+
+_COMPONENT_SCHEMA = cv.Schema(
     {
         cv.GenerateID(): cv.declare_id(AlarmComponent),
         cv.Optional(CONF_ACCESSCODE, default=""): _validate_access_code,
@@ -163,6 +184,7 @@ CONFIG_SCHEMA = cv.Schema(
         cv.Optional(CONF_RELAY4): cv.int_range(min=0, max=30),
         cv.Optional(CONF_TTL): cv.int_range(min=1),
         cv.Optional(CONF_QUICKARM): cv.boolean,
+        cv.Optional(CONF_REQUIRE_DISARM_CODE, default=True): cv.boolean,
         cv.Optional(CONF_LRR): cv.boolean,
         cv.Optional(CONF_CLEAN): cv.All(cv.boolean, _warn_unused(CONF_CLEAN)),
         cv.Optional(CONF_FAULT): cv.string,
@@ -186,6 +208,8 @@ CONFIG_SCHEMA = cv.Schema(
         cv.Optional(CONF_FILTER_OWN_TX, default="true"): cv.boolean,
     }
 ).extend(cv.polling_component_schema("8ms"))
+
+CONFIG_SCHEMA = cv.All(_COMPONENT_SCHEMA, _warn_partitions)
 
 
 web_keypad_ns = cg.esphome_ns.namespace("web_keypad")
@@ -300,6 +324,7 @@ async def to_code(config):
         cg.add(var.set_ttl(config[CONF_TTL]))
     if CONF_QUICKARM in config:
         cg.add(var.set_quickArm(config[CONF_QUICKARM]))
+    cg.add(var.set_requireDisarmCode(config[CONF_REQUIRE_DISARM_CODE]))
     if CONF_LRR in config:
         cg.add(var.set_lrrSupervisor(config[CONF_LRR]))
     if CONF_AUIADDR in config:

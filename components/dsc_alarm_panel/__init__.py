@@ -92,14 +92,27 @@ def _validate_pins_for_chip(rx_pin=False):
     return validator
 
 
+def _validate_default_partition(value):
+    # The ESP8266 and RP2040 builds have 4 partitions
+    return cv.int_range(min=1, max=8 if CORE.is_esp32 else 4)(value)
+
+
+def _option_without_effect(name, validator):
+    def validate(value):
+        _LOGGER.warning("Option '%s' has no effect and can be removed.", name)
+        return validator(value)
+
+    return validate
+
+
 CONFIG_SCHEMA = cv.Schema(
     {
         cv.GenerateID(): cv.declare_id(AlarmComponent),
         cv.Optional(CONF_ACCESSCODE, default=""): cv.string,
-        cv.Optional(CONF_MAXZONES, default=32): cv.int_,
+        cv.Optional(CONF_MAXZONES, default=32): cv.int_range(min=1, max=64),
         cv.Optional(CONF_USERCODES, default=""): cv.string,
-        cv.Optional(CONF_DEFAULTPARTITION, default=1): cv.int_,
-        cv.Optional(CONF_DEBUGLEVEL, default=0): cv.int_,
+        cv.Optional(CONF_DEFAULTPARTITION, default=1): _validate_default_partition,
+        cv.Optional(CONF_DEBUGLEVEL, default=0): cv.int_range(min=0, max=4),
         cv.Optional(CONF_READPIN, default="255"): _validate_pins_for_chip(rx_pin=True),
         cv.Optional(CONF_WRITEPIN, default="255"): _validate_pins_for_chip(rx_pin=False),
         cv.Optional(CONF_CLOCKPIN, default="255"): _validate_pins_for_chip(rx_pin=True),
@@ -109,14 +122,14 @@ CONFIG_SCHEMA = cv.Schema(
         cv.Optional(CONF_REFRESHTIME): cv.int_,
         cv.Optional(CONF_TROUBLEFETCHCMD): cv.string,
         cv.Optional(CONF_TROUBLEFETCH): cv.boolean,
-        cv.Optional(CONF_DEBOUNCE, default="false"): cv.boolean,
-        cv.Optional(CONF_AUTOPOPULATE, default="false"): cv.boolean,
         cv.Optional(CONF_DETAILEDPARTITIONSTATE, default="false"): cv.boolean,
         cv.Optional(CONF_EVENTFORMAT, default="plain"): cv.one_of("json", "plain", lower=True),
         cv.Optional(CONF_USE_ESP_IDF_TIMER, default="false"): cv.boolean,
-        # These two do nothing. They are still accepted, so that older yaml files keep working.
-        cv.Optional(CONF_CLEAN, default="false"): cv.boolean,
-        cv.Optional(CONF_STACK_SIZE): cv.int_,
+        # These do nothing. They are still accepted, so that older yaml files keep working.
+        cv.Optional(CONF_DEBOUNCE): _option_without_effect(CONF_DEBOUNCE, cv.boolean),
+        cv.Optional(CONF_AUTOPOPULATE): _option_without_effect(CONF_AUTOPOPULATE, cv.boolean),
+        cv.Optional(CONF_CLEAN): _option_without_effect(CONF_CLEAN, cv.boolean),
+        cv.Optional(CONF_STACK_SIZE): _option_without_effect(CONF_STACK_SIZE, cv.int_),
     }
 ).extend(cv.polling_component_schema("16ms"))
 

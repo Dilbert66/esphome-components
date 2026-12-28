@@ -287,7 +287,10 @@ bool dscKeybusInterface::loop()
     if (!pauseStatus)
       statusChanged = true;
     if (!keybusConnected)
+    {
+      clearPendingKeys();
       return true;
+    }
   }
 
   // Skips processing if the panel data buffer is empty
@@ -427,11 +430,81 @@ bool dscKeybusInterface::handleModule()
   return true;
 }
 
+// Keys are only accepted while the panel is connected, so that they can't be sent much later than they were typed.
+bool dscKeybusInterface::canSendKeys()
+{
+  if (keybusConnected)
+    return true;
+  ESP_LOGW("dscKeybus", "Not sending keys: the panel is not connected");
+  return false;
+}
+
+bool dscKeybusInterface::queueHasRoom(size_t keys, int partition)
+{
+  const writeQueueBuffer &queue = writeQueues[writeQueueCount > 1 && partition > 4 ? 1 : 0];
+  return (queue.inIdx + writeQueueSize - queue.outIdx) % writeQueueSize + keys < writeQueueSize;
+}
+
+// Removes all keys that were not sent yet. Called when the connection with the panel is lost.
+// Zone updates and the request to set the clock (more than 1 byte) stay queued, because the panel still needs them.
+void dscKeybusInterface::clearPendingKeys()
+{
+#if defined(ESP32)
+  portENTER_CRITICAL(&timer1Mux);
+#else
+  noInterrupts();
+#endif
+
+  // Stops the write that was in progress. An update is put back in its queue, unless that has filled up since.
+  if (writeDataPending)
+  {
+    for (byte q = 0; q < writeQueueCount; q++)
+    {
+      writeQueueBuffer &queue = writeQueues[q];
+      const byte last = (queue.outIdx + writeQueueSize - 1) % writeQueueSize;
+      if (writeBuffer == (byte *)queue.items[last].data && last != queue.inIdx)
+        queue.outIdx = last;
+    }
+  }
+  writeDataPending = false;
+  writeStart = false;
+  writeAlarm = false;
+
+  // Stops sending or reading a program field
+  pending70 = false;
+  pending6E = false;
+
+  for (byte q = 0; q < writeQueueCount; q++)
+  {
+    writeQueueBuffer &queue = writeQueues[q];
+    byte kept = queue.outIdx;
+    for (byte i = queue.outIdx; i != queue.inIdx; i = (i + 1) % writeQueueSize)
+    {
+      if (queue.items[i].len == 1)
+        continue;
+      if (kept != i)
+        queue.items[kept] = queue.items[i];
+      kept = (kept + 1) % writeQueueSize;
+    }
+    queue.inIdx = kept;
+  }
+
+#if defined(ESP32)
+  portEXIT_CRITICAL(&timer1Mux);
+#else
+  interrupts();
+#endif
+}
+
 // Sets up writes for multiple keys sent as a char array
 void dscKeybusInterface::write(const char *receivedKeys, int partition)
 {
+  if (!canSendKeys())
+    return;
+  if (partition < 1)
+    partition = currentDefaultPartition;
   const size_t count = strlen(receivedKeys);
-  if (!queueHasRoom(count))
+  if (!queueHasRoom(count, partition))
   {
     ESP_LOGE("dscKeybus", "Not sending %u keys: the queue is full", (unsigned)count);
     return;
@@ -445,6 +518,8 @@ void dscKeybusInterface::write(const char *receivedKeys, int partition)
 // Specifies the key value to be written by dscClockInterrupt() and selects the write partition.
 void dscKeybusInterface::write(const char receivedKey, int partition)
 {
+  if (!canSendKeys())
+    return;
 
   static bool setPartition;
   // Sets the write partition if set by virtual keypad key '/'
@@ -817,8 +892,6 @@ void IRAM_ATTR dscKeybusInterface::dscClockInterrupt()
     if (virtualKeypad && writeDataPending)
     {
 
-      static bool writeStart = false;
-
       if (isrPanelBitTotal == writeDataBit || writeStart)
       {
         writeStart = true;
@@ -980,7 +1053,9 @@ void IRAM_ATTR dscKeybusInterface::dscDataInterrupt()
 
 void IRAM_ATTR dscKeybusInterface::writeCharsToQueue(byte *keys, byte partition, byte len, bool alarm)
 {
-  if (len > sizeof(writeQueue[0].data) || (inIdx + 1) % writeQueueSize == outIdx)
+  writeQueueBuffer &queue = writeQueues[writeQueueCount > 1 && partition > 4 ? 1 : 0];
+  const byte next = (queue.inIdx + 1) % writeQueueSize;
+  if (len > sizeof(writeQueueType::data) || next == queue.outIdx)
     return; // doesn't fit
   writeQueueType req;
   req.len = len;
@@ -989,8 +1064,8 @@ void IRAM_ATTR dscKeybusInterface::writeCharsToQueue(byte *keys, byte partition,
   req.alarm = alarm;
   req.writeBit = partitionToBits[partition];
   req.partition = partition;
-  writeQueue[inIdx] = req;
-  inIdx = (inIdx + 1) % writeQueueSize; //circular buffer - increment index
+  queue.items[queue.inIdx] = req;
+  queue.inIdx = next;
 }
 
 void IRAM_ATTR dscKeybusInterface::dscKeybusInterface::updateWriteBuffer(byte *src, int bit, byte partition, int len,
@@ -1050,16 +1125,17 @@ void IRAM_ATTR dscKeybusInterface::dscKeybusInterface::processPendingResponses(b
 void IRAM_ATTR dscKeybusInterface::processPendingQueue(byte cmd)
 {
 
-  //process queued 05/0b/1b requests
-  if (inIdx == outIdx ||
-      (writeQueue[outIdx].partition > 4 && (cmd == DSC_CMD_STATUS || cmd == DSC_CMD_STATUS_PROG_P1)) ||
-      (cmd == DSC_CMD_STATUS_P5_8 && writeQueue[outIdx].partition < 5))
+  // The keys of partitions 5-8 go with command 0x1B, all others with 0x05 and 0x0A
+  if (cmd == DSC_CMD_STATUS_P5_8 && writeQueueCount < 2)
+    return;
+  writeQueueBuffer &queue = writeQueues[cmd == DSC_CMD_STATUS_P5_8 ? 1 : 0];
+  if (queue.inIdx == queue.outIdx)
     return;
 
-  updateWriteBuffer((byte *)writeQueue[outIdx].data, writeQueue[outIdx].writeBit, writeQueue[outIdx].partition,
-                    writeQueue[outIdx].len,
-                    writeQueue[outIdx].alarm); //populate write buffer and set ready to send flag
-  outIdx = (outIdx + 1) % writeQueueSize;      // advance index to next record
+  // Populates the write buffer and sets the flag to send it
+  writeQueueType &req = queue.items[queue.outIdx];
+  updateWriteBuffer((byte *)req.data, req.writeBit, req.partition, req.len, req.alarm);
+  queue.outIdx = (queue.outIdx + 1) % writeQueueSize; // advance index to next record
 }
 
 void IRAM_ATTR dscKeybusInterface::processPendingResponses_0xE6(byte subcmd)
@@ -1135,6 +1211,8 @@ void IRAM_ATTR dscKeybusInterface::processCmd70()
 
 void dscKeybusInterface::setLCDReceive(byte digits, byte partition)
 {
+  if (!canSendKeys())
+    return;
   if (!partition)
     partition = currentDefaultPartition;
   pgmBuffer.idx = 0;
@@ -1151,6 +1229,8 @@ void dscKeybusInterface::setLCDReceive(byte digits, byte partition)
 
 void dscKeybusInterface::setLCDSend(byte partition, bool sendhash)
 {
+  if (!canSendKeys())
+    return;
   if (!partition)
     partition = currentDefaultPartition;
   int dataSum;

@@ -31,9 +31,11 @@
 #if defined(ARDUINO_MQTT)
 #define PANEL_LOGD(format, ...) Serial.printf(format "\n", ##__VA_ARGS__)
 #define PANEL_LOGI(format, ...) Serial.printf(format "\n", ##__VA_ARGS__)
+#define PANEL_LOGW(format, ...) Serial.printf(format "\n", ##__VA_ARGS__)
 #else
 #define PANEL_LOGD(format, ...) ESP_LOGD(TAG, format, ##__VA_ARGS__)
 #define PANEL_LOGI(format, ...) ESP_LOGI(TAG, format, ##__VA_ARGS__)
+#define PANEL_LOGW(format, ...) ESP_LOGW(TAG, format, ##__VA_ARGS__)
 #endif
 
 #if !defined(ARDUINO_MQTT)
@@ -65,6 +67,7 @@ static constexpr uint8_t MSG_RF = 0xFB;           // RF receiver
 
 static constexpr size_t AUI_QUEUE_MAX = 5;
 static constexpr unsigned long AUI_RESPONSE_TIMEOUT = 5000;  // ms
+static constexpr unsigned long LOST_DATA_LOG_INTERVAL = 10000;  // ms, at most one warning in this time
 static constexpr unsigned long REFRESH_INTERVAL = 60000;     // ms between republishing all statuses
 static constexpr uint16_t SYSTEM_ALARM_ZONE = 99;  // recorded when the panel is in alarm but gives no zone
 
@@ -239,8 +242,8 @@ void vistaECPHome::setup()
   // core that runs the network code.
   esp_chip_info_t info;
   esp_chip_info(&info);
-  ESP_LOGE(TAG, "Cores: %d", info.cores);
-  ESP_LOGE(TAG, "Running on core %d", xPortGetCoreID());
+  ESP_LOGD(TAG, "Cores: %d", info.cores);
+  ESP_LOGD(TAG, "Running on core %d", xPortGetCoreID());
   uint8_t core = info.cores > 1 ? ASYNC_CORE : 0;
   xTaskCreatePinnedToCore(this->cmdQueueTask,  // function to implement the task
                           "cmdQueueTask",      // name of the task
@@ -635,20 +638,59 @@ void vistaECPHome::alarm_trigger_fire(std::string code, int32_t partition) { set
 
 void vistaECPHome::alarm_trigger_panic(std::string code, int32_t partition) { set_alarm_state("P", code, partition); }
 
+// Returns the keypad address of a partition, or 0 if we can't send commands to it
+uint8_t vistaECPHome::getKeypadAddress(int partition)
+{
+  if (partition < 1 || partition > _maxPartitions)
+  {
+    PANEL_LOGW("Command ignored: partition %d is not between 1 and maxpartitions (%d)", partition, _maxPartitions);
+    return 0;
+  }
+  uint8_t addr = _partitionKeypads[partition];
+  if (addr < 1 || addr > 23)
+  {
+    PANEL_LOGW("Command ignored: partition %d has no keypad address", partition);
+    return 0;
+  }
+  return addr;
+}
+
+// Queues all of the keys, or none if they do not fit. Don't log the keys, they can contain a code.
+bool vistaECPHome::sendKeys(const std::string &keys, uint8_t addr)
+{
+  if (vista.write(keys.c_str(), addr))
+    return true;
+  PANEL_LOGW("Keys for keypad address %d not sent: they do not fit in the key queue", addr);
+  return false;
+}
+
+bool vistaECPHome::sendBytes(const char *bytes, size_t len, uint8_t addr, bool isAui)
+{
+  if (vista.writeDirect(bytes, addr, len, isAui))
+    return true;
+  PANEL_LOGW("%d bytes for address %d not sent: they do not fit in the key queue, or the address is not 1 to 23",
+             (int) len, addr);
+  return false;
+}
+
 // Sends the keys for an action to the panel. Actions that need a code are skipped without a 4 digit code.
 //   S = arm stay, A or W = arm away, I = arm instant, N = arm night (ignored when already armed)
 //   D = disarm, F = fire, P = panic, B = bypass, Y = code + 600
 void vistaECPHome::set_alarm_state(std::string const &state, std::string code, int partition)
 {
+  if (_requireDisarmCode && state == "D" && code.empty())
+  {
+    PANEL_LOGW("Disarm refused: no code was given and require_disarm_code is on");
+    return;
+  }
+
   // Use the configured access code if we did not get a code. A wrong code is not replaced, so it is refused.
   if (code.empty())
     code = _accessCode;
   const bool hasCode = code.length() == 4 && isInt(code, 10);
 
-  if (partition > _maxPartitions || partition < 1)
-    return;
-  uint8_t addr = _partitionKeypads[partition];
-  if (addr < 1 || addr > 23)
+  uint8_t addr = getKeypadAddress(partition);
+  if (!addr)
     return;
 
   // Arming is the code, or # for quick arm, followed by the keys for the arm type
@@ -665,37 +707,42 @@ void vistaECPHome::set_alarm_state(std::string const &state, std::string code, i
   if (armKeys != nullptr)
   {
     if (partitionStates[partition - 1].previousLightState.armed)
+    {
+      PANEL_LOGD("Arm command ignored: partition %d is already armed", partition);
       return;
+    }
     if (_quickArm)
-      vista.write((std::string("#") + armKeys).c_str(), addr);
-    else if (hasCode)
     {
-      vista.write(code.c_str(), addr);
-      vista.write(armKeys, addr);
+      sendKeys(std::string("#") + armKeys, addr);
+      return;
     }
   }
-  else if (state == "F")
-    vista.write("F", addr);
-  else if (state == "P")
-    vista.write("P", addr);
-  else if (state == "B" && hasCode)
+  else if (state == "F" || state == "P")
   {
-    vista.write(code.c_str(), addr);
-    vista.write("6#", addr);
+    sendKeys(state, addr);
+    return;
   }
-  else if (state == "Y" && hasCode)
+  else if (state != "B" && state != "Y" && state != "D")
+    return;
+
+  // The rest starts with the code. Always send the code and its command in one call, so that the panel can't
+  // get one without the other.
+  if (!hasCode)
   {
-    vista.write(code.c_str(), addr);
-    vista.write("600", addr);
+    PANEL_LOGW("Command %s ignored: it needs a 4 digit access code", state.c_str());
+    return;
   }
-  else if (state == "D" && hasCode)
+  if (armKeys != nullptr)
+    sendKeys(code + armKeys, addr);
+  else if (state == "B")
+    sendKeys(code + "6#", addr);
+  else if (state == "Y")
+    sendKeys(code + "600", addr);
+  else
   {
-    // The disarm sequence is sent twice
-    for (int i = 0; i < 2; i++)
-    {
-      vista.write(code.c_str(), addr);
-      vista.write("1", addr);
-    }
+    // The disarm sequence is sent twice. If only one fits in the queue, that one is still sent.
+    if (sendKeys(code + "1", addr))
+      sendKeys(code + "1", addr);
   }
 }
 
@@ -706,8 +753,6 @@ void vistaECPHome::alarm_keypress_partition(std::string keystring, int32_t parti
 {
   if (!partition)
     partition = _defaultPartition;
-  if (partition > _maxPartitions || partition < 1)
-    return;
 
   // The keys can contain the access code, so only show them at the highest debug level
   if (_debug > 3)
@@ -733,9 +778,9 @@ void vistaECPHome::alarm_keypress_partition(std::string keystring, int32_t parti
     return;
   }
 
-  uint8_t addr = _partitionKeypads[partition];
-  if (addr > 0 and addr < 24)
-    vista.write(keystring.c_str(), addr);
+  uint8_t addr = getKeypadAddress(partition);
+  if (addr)
+    sendKeys(keystring, addr);
 }
 
 void vistaECPHome::send_cmd_bytes(int32_t addr, std::string hexbytes, bool isAui)
@@ -752,7 +797,7 @@ void vistaECPHome::writeHexBytes(const std::string &hex, uint8_t addr, bool isAu
   std::vector<char> bytes(hex.length() / 2);
   for (size_t i = 0; i < bytes.size(); i++)
     bytes[i] = toInt(hex.substr(i * 2, 2), 16);
-  vista.writeDirect(bytes.data(), addr, bytes.size(), isAui);
+  sendBytes(bytes.data(), bytes.size(), addr, isAui);
 }
 
 // Opens or closes a zone that we emulate, either as an RF device or as a zone expander
@@ -786,7 +831,8 @@ void vistaECPHome::set_panel_time()
 
   if (vistaCmd == nullptr || vistaCmd->statusFlags.programMode)
     return;
-  if (_defaultPartition < 1 || _defaultPartition > _maxPartitions)
+  uint8_t addr = getKeypadAddress(_defaultPartition);
+  if (!addr)
     return;
   ESPTime rtc = now();
   if (!rtc.is_valid())
@@ -809,7 +855,7 @@ void vistaECPHome::set_panel_time()
   if (_debug > 3)
     ESP_LOGD(TAG, "Send time string: %s", cmd);
 #endif
-  vista.write(cmd, _partitionKeypads[_defaultPartition]);
+  sendKeys(cmd, addr);
 #endif
 }
 
@@ -920,10 +966,11 @@ void vistaECPHome::sendZoneRequest()
   bytes[7] = auiCmd.partition;
   bytes[12] = auiCmd.state == rsopenzones ? 0x32 : 0x35;
 
-  auiCmd.pending = true;
-  auiCmd.time = millis();
   ESP_LOGD(TAG, "Sending zone status request %d, header %02X, _auiAddr %d", auiCmd.state, bytes[1], _auiAddr);
-  vista.writeDirect(bytes, _auiAddr, sizeof(bytes), true);
+  auiCmd.pending = sendBytes(bytes, sizeof(bytes), _auiAddr, true);
+  auiCmd.time = millis();
+  if (!auiCmd.pending)
+    auiCmd.state = rsidle;  // not sent, so don't wait for a response
 }
 
 // Sends the current time. Returns false if it could not be sent.
@@ -944,16 +991,13 @@ bool vistaECPHome::sendAuiTime()
                   0x31, 0x31, 0x35, 0x31, 0x31, 0x34, 0x31, 0x30, 0x35, 0x35, 0};
   bytes[1] = nextAuiHeader();
 
-  auiCmd.state = rsdate;
-  auiCmd.time = millis();
-  auiCmd.pending = true;
   int len = snprintf(&bytes[8], 14, "%02d%02d%02d%02d%02d%02d%1d", rtc.year % 100u, rtc.month,
                      rtc.day_of_month % 100u, rtc.hour % 100u, rtc.minute % 100u, rtc.second % 100u,
                      (rtc.day_of_week - 1) % 10u);
-  if (len > 13)
-    return false;
-  vista.writeDirect(bytes, _auiAddr, sizeof(bytes) - 1, true);
-  return true;
+  auiCmd.pending = len <= 13 && sendBytes(bytes, sizeof(bytes) - 1, _auiAddr, true);
+  auiCmd.time = millis();
+  auiCmd.state = auiCmd.pending ? rsdate : rsidle;  // if it was not sent, don't wait for a response
+  return auiCmd.pending;
 }
 
 // Finds the data in an AUI message. The marker before it depends on the request that it answers,
@@ -1290,6 +1334,8 @@ void vistaECPHome::update()
 #if !defined(ESP32)
   servicePanel();
 #endif
+
+  logLostData();
 
   if (vista.cmdAvail() && !processPanelMessage())
     return;
@@ -2088,6 +2134,29 @@ void vistaECPHome::logPacket(const char *label, const std::string &hex, bool isE
   else
     ESP_LOGI(label, "%s %s", timestamp, hex.c_str());
 #endif
+}
+
+// Logs what the driver had to drop since the last time. The driver only counts it, because it runs in
+// another task and in interrupts.
+void vistaECPHome::logLostData()
+{
+  const uint32_t keys = vista.unansweredKeys() - _loggedKeys;
+  const uint32_t messages = vista.droppedMessages() - _loggedMessages;
+  const uint32_t parityErrors = SoftwareSerial::parityErrors - _loggedParityErrors;
+  if ((!keys && !messages && !parityErrors) || millis() - _lostDataLogTime < LOST_DATA_LOG_INTERVAL)
+    return;
+
+  if (keys)
+    PANEL_LOGW("Dropped %u keys because the panel did not answer", (unsigned) keys);
+  if (messages)
+    PANEL_LOGW("Dropped %u panel messages because the message queue was full", (unsigned) messages);
+  if (parityErrors)
+    PANEL_LOGW("Received %u bytes with a parity error", (unsigned) parityErrors);
+
+  _loggedKeys += keys;
+  _loggedMessages += messages;
+  _loggedParityErrors += parityErrors;
+  _lostDataLogTime = millis();
 }
 
 // True if the whole string is a number

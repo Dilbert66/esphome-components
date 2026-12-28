@@ -17,7 +17,6 @@
 #include <cstring>
 #ifdef USE_ESP32
 #include <freertos/FreeRTOS.h>
-#include <freertos/semphr.h>
 #endif
 
 #ifdef USE_ESP_IDF
@@ -27,8 +26,6 @@
 #if defined(USE_RP2040) && not defined(ESP)
 #define ESP rp2040
 #endif
-
-//#define USETASK
 
 namespace esphome
 {
@@ -58,6 +55,7 @@ namespace esphome
       std::string text;
       std::string chat_id;
       std::string sender;
+      std::string sender_id;
       std::string date;
       std::string cmd;
       std::string args;
@@ -91,12 +89,6 @@ namespace esphome
       int cache_time = 0;
       std::string url;
     };
-
-//     #if defined (USE_ESP_IDF)
-//     static unsigned long millis() {
-//      return esp_timer_get_time() / 1000;
-//     }
-//  #endif
 
     class WebNotify :  public Component
     {
@@ -226,6 +218,8 @@ namespace esphome
       std::string get_chat_id() { return telegramUserId_; }
       std::string get_bot_id() { return botId_; }
       void add_chatid(std::string &&chat_id) { allowed_chat_ids_.push_back(std::move(chat_id)); }
+      // With at least one user id, only these users can send commands, in any of the allowed chats
+      void add_userid(std::string &&user_id) { allowed_user_ids_.push_back(std::move(user_id)); }
       void set_api_host(std::string &&api_host) { apiHost_ = "https://" + std::move(api_host); }
       void set_bot_enable(bool enable) { enableBot_ = enable; }
       void set_send_enable(bool enable) { enableSend_ = enable; }
@@ -275,12 +269,6 @@ namespace esphome
         std::string tag;
       };
 
-      #ifdef USETASK
-      TaskHandle_t xHandle;
-      static void telegramTask(void *args);
-      #endif
-
-   
       std::string apiHost_ = "https://api.telegram.org/";
       int lastMsgReceived_ = 0;
       std::string botId_ = "";
@@ -310,6 +298,8 @@ namespace esphome
         uint32_t timeout = 0;        // limit for the connecting and busy states, ms
         uint32_t waitStart = 0;      // no connect or request until waitStart + wait, millis
         uint32_t wait = 0;
+        uint32_t limitStart = 0;     // rate limit of the server: no request until limitStart + limit
+        uint32_t limit = 0;
       };
       Connection poll_{"poll"};
       Connection send_{"send"};
@@ -330,11 +320,12 @@ namespace esphome
       void maintain(Connection &x, const Connection &other, bool wanted);
       void shareConnection(bool pending);
       void handOver(Connection &from, Connection &to);
-      bool isWaiting(const Connection &x) { return millis() - x.waitStart < x.wait; }
+      bool isWaiting(const Connection &x) { return millis() - x.waitStart < x.wait || millis() - x.limitStart < x.limit; }
       bool isIdle(const Connection &x);
       bool canSend(const Connection &x) { return isIdle(x) && !isWaiting(x); }
       void setBusy(Connection &x, uint32_t timeout);
       void delay(Connection &x, uint32_t ms);
+      void limit(Connection &x, uint32_t seconds);
       void sendUpdatesRequest();
       void sendNextMessage();
       void sendPost(struct mg_connection *c, msgtype type, const std::string &body, const std::string &prefix = "");
@@ -344,9 +335,13 @@ namespace esphome
       std::deque<outMessage> messages_;
       std::map<std::string, int> tags_; // message_id of the last message published with each tag
       std::vector<std::string> allowed_chat_ids_;
-      bool isAllowed(const std::string &chat_id);
+      std::vector<std::string> allowed_user_ids_;
+      bool isAllowed(const RemoteData &x);
       void parseArgs(RemoteData &x);
       void processMessage(const char *payload, size_t len);
+      std::unique_ptr<RemoteData> readUpdate(const char *payload, size_t len, bool &confirmed);
+      // Command that is run once Telegram has confirmed that it will not send it again
+      std::unique_ptr<RemoteData> held_;
 
       optional<std::function<optional<std::string>()>> chat_id_f_{};
       optional<std::function<optional<std::string>()>> bot_id_f_{};

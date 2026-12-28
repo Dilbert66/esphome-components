@@ -1,32 +1,15 @@
-import gzip
-import json
-import yaml
-import requests
+import logging
+from pathlib import Path
+
 from esphome import automation
-from esphome.automation import Condition
 import esphome.codegen as cg
 import esphome.config_validation as cv
 from esphome.const import (
     CONF_ID,
-    CONF_USERNAME,
-    CONF_PASSWORD,
-    PLATFORM_ESP32,
-    PLATFORM_ESP8266,
-    PLATFORM_BK72XX,
-    PLATFORM_RTL87XX,
-    PLATFORM_RP2040,
     CONF_ON_MESSAGE,
     CONF_TRIGGER_ID,
-    __version__ as ESPHOME_VERSION,
 )
-import os
-import pathlib
-import logging
-from esphome.helpers import copy_file_if_changed
 from esphome.core import CORE, CoroPriority, coroutine_with_priority
-from esphome.components import (
-    template,text
-)
 from esphome.types import ConfigType
 
 _LOGGER = logging.getLogger(__name__)
@@ -34,13 +17,13 @@ _LOGGER = logging.getLogger(__name__)
 DEPENDENCIES = ["network"]
 AUTO_LOAD = ["json","mg_lib"]
 
-CONF_API_HOST="telegram_host"
 CONF_CHAT_ID="chat_id"
 CONF_BOT_ID="bot_id"
 CONF_BOT_NAME="bot_name"
 CONF_ENABLEBOT="bot_enable"
 CONF_ENABLESEND="send_enable"
 CONF_ALLOWED_IDS="allowed_chat_ids"
+CONF_ALLOWED_USER_IDS="allowed_user_ids"
 CONF_CMD="command"
 CONF_TEXT="text"
 CONF_CALLBACK="callback"
@@ -70,7 +53,6 @@ CONF_KEEP_CONNECTION="keep_connection"
 CONF_TLS_DYNAMIC_BUFFER="tls_dynamic_buffer"
 KEY_ESP32 = "esp32"
 KEY_SDKCONFIG_OPTIONS = "sdkconfig_options"
-SDK_STACK_SIZE="CONFIG_ESP_MAIN_TASK_STACK_SIZE"
 SDK_TLS_DYNAMIC_BUFFER="CONFIG_MBEDTLS_DYNAMIC_BUFFER"
 # ESP-IDF does not allow the dynamic buffers together with these
 SDK_TLS_DYNAMIC_BUFFER_CONFLICTS=(
@@ -96,6 +78,25 @@ TriggerType = web_notify_ns.enum("TriggerType", is_class=True)
 RemoteData= web_notify_ns.namespace(f"RemoteData&")
 
 
+def _user_id(value):
+    """Numeric id of a user: a username can change, or be taken over by someone else."""
+    value = str(value).strip()
+    if not (value.isascii() and value.isdigit()) or int(value) == 0:
+        raise cv.Invalid(
+            f"'{value}' is not a numeric Telegram user id. Usernames and group ids can't be used here"
+        )
+    return value
+
+
+def _unused_stack_size(value):
+    value = cv.int_(value)
+    _LOGGER.warning(
+        "telegram_bot: stack_size has no effect and can be removed. To change the stack of the "
+        "main loop, set loop_task_stack_size (in bytes) under esp32, framework, advanced"
+    )
+    return value
+
+
 def _consume_telegram_client_sockets(config: ConfigType) -> ConfigType:
     """Register socket needs for telegram component."""
     from esphome.components import socket
@@ -109,15 +110,16 @@ CONFIG_SCHEMA = cv.All(
     cv.Schema(
         {
             cv.GenerateID(): cv.declare_id(WebNotify),
-            #cv.Optional(CONF_API_HOST, default="api.telegram.org"): cv.string_strict ,
             cv.Required(CONF_CHAT_ID): cv.templatable(cv.string_strict),
             cv.Required(CONF_BOT_ID): cv.templatable(cv.string_strict),
             cv.Optional(CONF_ENABLEBOT,default=False): cv.boolean,
             cv.Optional(CONF_ENABLESEND,default=True): cv.boolean,
             cv.Optional(CONF_ALLOWED_IDS):cv.ensure_list(cv.string_strict),
+            # Only these users can send commands. Without it, everyone in the allowed chats can
+            cv.Optional(CONF_ALLOWED_USER_IDS):cv.All(cv.ensure_list(_user_id), cv.Length(min=1)),
             cv.Optional(CONF_BOT_NAME,default=""):cv.string_strict,
             cv.Optional(CONF_SKIP_FIRST,default=False):cv.boolean,
-            cv.Optional(CONF_STACK_SIZE):cv.int_,
+            cv.Optional(CONF_STACK_SIZE):_unused_stack_size,
             # ESP32: verify the server certificate. Disabling saves about 22 KB of flash, but lets
             # anyone controlling the network read the bot token and send fake commands
             cv.Optional(CONF_VERIFY_SSL,default=True):cv.boolean,
@@ -140,8 +142,7 @@ CONFIG_SCHEMA = cv.All(
         }
     ).extend(cv.COMPONENT_SCHEMA),
     _consume_telegram_client_sockets,
-    cv.require_esphome_version(2026, 3, 0)
-   # cv.only_on([PLATFORM_ESP32]),
+    cv.require_esphome_version(2026, 3, 0),
 )
 
 
@@ -172,7 +173,6 @@ TELEGRAM_PUBLISH_ACTION_SCHEMA = cv.Schema(
 async def telegram_publish_action_to_code(config, action_id, template_arg, args):
     paren = await cg.get_variable(config[CONF_ID])
     var = cg.new_Pvariable(action_id, template_arg, paren)
-    #args_ = args + [(cg.JsonObject, "root")]
     if CONF_TO in config:
         template_ = await cg.templatable(config[CONF_TO], args, cg.std_string)
         cg.add(var.set_to(template_))
@@ -231,7 +231,6 @@ TELEGRAM_ANSWER_CALLBACK_ACTION_SCHEMA = cv.Schema(
 async def telegram_answer_callback_action_to_code(config, action_id, template_arg, args):
     paren = await cg.get_variable(config[CONF_ID])
     var = cg.new_Pvariable(action_id, template_arg, paren)
-    #args_ = args + [(cg.JsonObject, "root")]
     template_ = await cg.templatable(config[CONF_MESSAGE], args, cg.std_string)
     cg.add(var.set_message(template_))
     template_ = await cg.templatable(config[CONF_CALLBACK_ID], args, cg.std_string)
@@ -299,7 +298,6 @@ TELEGRAM_EDIT_REPLY_MARKUP_ACTION_SCHEMA = cv.All(
 async def telegram_edit_reply_markup_action_to_code(config, action_id, template_arg, args):
     paren = await cg.get_variable(config[CONF_ID])
     var = cg.new_Pvariable(action_id, template_arg, paren)
-    #args_ = args + [(cg.JsonObject, "root")]
     if CONF_CHAT_ID in config:
         template_ = await cg.templatable(config[CONF_CHAT_ID], args, cg.std_string)
         cg.add(var.set_chat_id(template_))
@@ -342,7 +340,6 @@ TELEGRAM_EDIT_MESSAGE_ACTION_SCHEMA = cv.All(
 async def telegram_edit_message_action_to_code(config, action_id, template_arg, args):
     paren = await cg.get_variable(config[CONF_ID])
     var = cg.new_Pvariable(action_id, template_arg, paren)
-    #args_ = args + [(cg.JsonObject, "root")]
     template_ = await cg.templatable(config[CONF_CHAT_ID], args, cg.std_string)
     cg.add(var.set_chat_id(template_))
     template_ = await cg.templatable(config[CONF_MESSAGE], args, cg.std_string)
@@ -368,6 +365,23 @@ async def telegram_edit_message_action_to_code(config, action_id, template_arg, 
     return var
 
 
+def _mg_lib_supports_dynamic_buffer():
+    """An mg_lib from before this option can't connect reliably when it is on (see mg_net_recv)."""
+    from esphome.components import mg_lib
+
+    source = Path(mg_lib.__file__).with_name("mongoose.c")
+    if "c->rtls.len < len) return MBEDTLS_ERR_SSL_WANT_READ" in source.read_text(
+        encoding="utf-8", errors="ignore"
+    ):
+        return True
+    _LOGGER.warning(
+        "telegram_bot: the mg_lib in %s is too old for tls_dynamic_buffer, so that is not used "
+        "and the bot needs more memory. Load mg_lib and telegram_bot from the same version",
+        source.parent,
+    )
+    return False
+
+
 @coroutine_with_priority(CoroPriority.FINAL)
 async def _enable_tls_dynamic_buffer():
     """Runs last, when the sdkconfig options of the user and of all other components are known."""
@@ -380,25 +394,12 @@ async def _enable_tls_dynamic_buffer():
         if value is True or str(getattr(value, "value", value)).lower() == "y":
             _LOGGER.info("telegram_bot: tls_dynamic_buffer is not used because of %s", name)
             return
-    options[SDK_TLS_DYNAMIC_BUFFER] = True
+    if _mg_lib_supports_dynamic_buffer():
+        options[SDK_TLS_DYNAMIC_BUFFER] = True
 
 
 @coroutine_with_priority(40.0)
 async def to_code(config):
-    # if CORE.using_arduino:
-    #     stack =f"SET_LOOP_TASK_STACK_SIZE(16 * 1024);"
-    #     if CONF_STACK_SIZE in config and config[CONF_STACK_SIZE]:
-    #         stack =f"SET_LOOP_TASK_STACK_SIZE({config[CONF_STACK_SIZE]} * 1024);"
-    #     cg.add_global(cg.RawStatement("#if not defined(USE_STACK_SIZE)"))
-    #     cg.add_global(cg.RawStatement(stack))
-    #     cg.add_global(cg.RawStatement("#define USE_STACK_SIZE"))
-    #     cg.add_global(cg.RawStatement("#endif"))
-    # if CORE.using_esp_idf: 
-    #     stack=16
-    #     if CONF_STACK_SIZE in config and config[CONF_STACK_SIZE]:
-    #         stack=config[CONF_STACK_SIZE]
-    #     CORE.data[KEY_ESP32][KEY_SDKCONFIG_OPTIONS][SDK_STACK_SIZE] = stack * 1024
-  
     if CORE.is_esp32 and not config[CONF_VERIFY_SSL]:
         _LOGGER.warning(
             "telegram_bot: verify_ssl is off, anyone controlling the network can read "
@@ -422,8 +423,8 @@ async def to_code(config):
     if CONF_ALLOWED_IDS in config:
         for anid in config[CONF_ALLOWED_IDS]:
             cg.add(var.add_chatid(anid))
-    if CONF_API_HOST in config and config[CONF_API_HOST]:
-        cg.add(var.set_api_host(config[CONF_API_HOST]))
+    for user_id in config.get(CONF_ALLOWED_USER_IDS, []):
+        cg.add(var.add_userid(user_id))
     if CONF_ENABLEBOT in config and config[CONF_ENABLEBOT]:
         cg.add(var.set_bot_enable(config[CONF_ENABLEBOT]))
     cg.add(var.set_send_enable(config[CONF_ENABLESEND]))
@@ -455,18 +456,3 @@ async def to_code(config):
         if CONF_CALLBACK in conf:
             trig = cg.new_Pvariable(conf[CONF_TRIGGER_ID],","+conf[CONF_CALLBACK]+",",TriggerType.CALLBACK,var)
             await automation.build_automation(trig, [(RemoteData,'x')], conf)
-
-    # src=os.path.join(pathlib.Path(__file__).parent.resolve(),"mongoose/mongoose.h")
-    # dst=CORE.relative_build_path("src/esphome/components/mg_lib/mongoose.h")
-    # if os.path.isfile(src) and not os.path.isfile(dst):
-    #     copy_file_if_changed(src,dst)
-    # src=os.path.join(pathlib.Path(__file__).parent.resolve(),"mongoose/mongoose.c")
-    # dst=CORE.relative_build_path("src/esphome/components/mg_lib/mongoose.c")
-    # if os.path.isfile(src) and not os.path.isfile(dst):
-    #      copy_file_if_changed(src,dst)
-    
-    #remove old version file
-    # dst=CORE.relative_build_path("src/mongoose.c")
-    # if os.path.isfile(dst):
-    #       os.remove(dst)
-

@@ -123,6 +123,9 @@ class SoftwareSerial
 
   bool m_parity = true;
 
+  // Bytes received with a wrong parity since the start, on all ports. The main loop logs them.
+  static std::atomic<uint32_t> parityErrors;
+
   bool isValidGPIOpin(int pin);
   bool debug;
 
