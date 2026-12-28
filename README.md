@@ -18,7 +18,7 @@ Start with a working ESPHome configuration, then add the components you want. ES
 
 ```yaml
 external_components:
-  - source: github://Dilbert66/esphome-components@dev
+  - source: github://Dilbert66/esphome-components@main
     components: [vista_alarm_panel, telegram_bot, web_keypad, mg_lib]  # only the ones you use
     refresh: 10min  # how often to check for a new version
 ```
@@ -29,7 +29,7 @@ To use your own copy instead, put the component folders in a directory such as `
 
 If a new version doesn't seem to be used, set `refresh: 0s` and run **Clean Build Files** once.
 
-Complete sample configurations: [VistaAlarm.yaml](https://github.com/Dilbert66/esphome-components/blob/dev/VistaAlarm.yaml) and [DscAlarm.yaml](https://github.com/Dilbert66/esphome-components/blob/dev/DscAlarm.yaml).
+Complete sample configurations: [VistaAlarm.yaml](https://github.com/Dilbert66/esphome-components/blob/main/VistaAlarm.yaml) and [DscAlarm.yaml](https://github.com/Dilbert66/esphome-components/blob/main/DscAlarm.yaml).
 
 ## Upgrading from an earlier version
 
@@ -133,7 +133,7 @@ This is all you need for a bot that receives commands and sends messages:
 
 ```yaml
 external_components:
-  - source: github://Dilbert66/esphome-components@dev
+  - source: github://Dilbert66/esphome-components@main
     components: [telegram_bot, mg_lib]
     refresh: 10min
 
@@ -318,7 +318,7 @@ To delete the message that contained a command, use its id:
 
 ### Complete example for an alarm panel
 
-This example is for a Vista 20 panel and uses the names from [VistaAlarm.yaml](https://github.com/Dilbert66/esphome-components/blob/dev/VistaAlarm.yaml): `$panelId`, `${accesscode}`, `ss_1` and `restart_switch`. DSC panels use other key sequences, and `ps_1` instead of `ss_1`.
+This example is for a Vista 20 panel and uses the names from [VistaAlarm.yaml](https://github.com/Dilbert66/esphome-components/blob/main/VistaAlarm.yaml): `$panelId`, `${accesscode}`, `ss_1` and `restart_switch`. DSC panels use other key sequences, and `ps_1` instead of `ss_1`.
 
 ```yaml
 telegram_bot:
@@ -437,7 +437,7 @@ It uses the [mongoose](https://mongoose.ws) library instead of ESPAsyncWebServer
 
 ```yaml
 external_components:
-  - source: github://Dilbert66/esphome-components@dev
+  - source: github://Dilbert66/esphome-components@main
     components: [vista_alarm_panel, web_keypad, mg_lib]  # or dsc_alarm_panel
     refresh: 10min
 
@@ -457,7 +457,7 @@ Your alarm panel configuration goes next to this. The sample files show both tog
 
 | | Vista | DSC |
 |---|---|---|
-| Sample configuration | [VistaAlarm.yaml](https://github.com/Dilbert66/esphome-components/blob/dev/VistaAlarm.yaml) | [DscAlarm.yaml](https://github.com/Dilbert66/esphome-components/blob/dev/DscAlarm.yaml) |
+| Sample configuration | [VistaAlarm.yaml](https://github.com/Dilbert66/esphome-components/blob/main/VistaAlarm.yaml) | [DscAlarm.yaml](https://github.com/Dilbert66/esphome-components/blob/main/DscAlarm.yaml) |
 | `config_url` | https://dilbert66.github.io/config_files/config_vista.yml | https://dilbert66.github.io/config_files/config_dsc.yml |
 | `js_url` | https://dilbert66.github.io/js_files/www_v3.js | https://dilbert66.github.io/js_files/www_v3.js |
 
