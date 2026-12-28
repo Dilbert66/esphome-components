@@ -237,7 +237,9 @@ public:
   // A configured sensor, or a zone that the panel reported
   struct sensorObjType
   {
-    void *sensorPtr; // BinarySensor if is_binary, else TextSensor. NULL for a zone without a sensor.
+    // BinarySensor if is_binary, else TextSensor. NULL for a zone without a sensor. Use static_cast to get the
+    // sensor back, never reinterpret_cast: the EntityBase part of a BinarySensor is not at its start.
+    EntityBase *entity;
     byte partition;  // 1-based, 0 = unknown
     byte zone;       // 1-based, 0 = not a zone
     byte tamper : 1;
@@ -249,7 +251,6 @@ public:
     byte bypassed : 1;
     byte is_binary : 1;
     const char *id_type; // see the defines above
-    uint32_t hash;       // key of the sensor in ESPHome
   };
 
   // ---- Publishing. Partitions are 1-based, 0 = the whole system. ----
@@ -258,9 +259,9 @@ public:
   {
     if (zt == NULL)
       return;
-    if (zt->sensorPtr != nullptr && zt->is_binary)
+    if (zt->entity != nullptr && zt->is_binary)
     {
-      binary_sensor::BinarySensor *bs = reinterpret_cast<binary_sensor::BinarySensor *>(zt->sensorPtr);
+      binary_sensor::BinarySensor *bs = static_cast<binary_sensor::BinarySensor *>(zt->entity);
       bs->publish_state(zt->open);
     }
   }
@@ -273,13 +274,13 @@ public:
   void publishSystemStatus(std::string statuscode) { publishTextState(SYSTEMSTATUS, 0, &statuscode); }
   void publishPartitionStatus(std::string statuscode, uint8_t partition)
   {
-    publishTextState(PARTITIONSTATUS, partition, &statuscode);
+    publishTextState(PARTITIONSTATUS, partition, &statuscode, true);
     publishBinaryState(ALARMSTATUS, partition, (statuscode.compare(TRIGGERED) == 0));
   }
   void publishPartitionMsg(std::string msg, uint8_t partition) { publishTextState(PARTITIONMSG, partition, &msg); }
 
-  void publishLine1(std::string msg, uint8_t partition) { publishTextState(LINE1, partition, &msg); }
-  void publishLine2(std::string msg, uint8_t partition) { publishTextState(LINE2, partition, &msg); }
+  void publishLine1(std::string msg, uint8_t partition) { publishTextState(LINE1, partition, &msg, true); }
+  void publishLine2(std::string msg, uint8_t partition) { publishTextState(LINE2, partition, &msg, true); }
 
   void publishBeeps(std::string beeps, uint8_t partition) { publishTextState(BEEP, partition, &beeps); }
   void publishZoneAlarm(std::string zone, uint8_t partition) { publishTextState(ZONEALARM, partition, &zone); }
@@ -297,7 +298,8 @@ public:
   }
 
   void publishBinaryState(const std::string &cstr, uint8_t partition, bool open);
-  void publishTextState(const std::string &cstr, uint8_t partition, std::string *text);
+  // With onlyChanges, a text that the sensor has already is only published again if forceRefresh is set
+  void publishTextState(const std::string &cstr, uint8_t partition, std::string *text, bool onlyChanges = false);
 
   // ---- Configuration, set before setup() ----
 
@@ -311,8 +313,8 @@ public:
   void set_trouble_fetch(bool fetch);
   void set_trouble_fetch_cmd(const char *cmd);
   sensorObjType *createZone(uint16_t z, uint8_t p = 0);
-  void createSensorFromObj(void *obj, uint8_t p = 0, const char *id_type = "", bool is_binary = true);
-  const char *getIdType(uint32_t hash);
+  void createSensorFromObj(EntityBase *entity, uint8_t p = 0, const char *id_type = "", bool is_binary = true);
+  const char *getIdType(const EntityBase *entity);
 
   // ---- Commands, also available as services ----
 
@@ -402,9 +404,9 @@ private:
 
   sensorObjType sensorObjType_INIT = {
       //used to init
-      .sensorPtr = NULL,  .partition = 0, .zone = 0,      .tamper = false,  .battery_low = false,
+      .entity = nullptr,  .partition = 0, .zone = 0,      .tamper = false,  .battery_low = false,
       .fault = false,     .open = false,  .alarm = false, .enabled = false, .bypassed = false,
-      .is_binary = false, .id_type = "",  .hash = 0,
+      .is_binary = false, .id_type = "",
   };
   sensorObjType sensorObjType_NULL = sensorObjType_INIT; // what getZone() returns for unknown zones
   std::vector<sensorObjType> zoneStatus{};

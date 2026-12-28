@@ -234,19 +234,24 @@ void DSCkeybushome::publishBinaryState(const std::string &idstr, uint8_t num, bo
     id += "_" + std::to_string(num);
 
   sensorObjType *s = getSensorObj(id.c_str());
-  if (s != nullptr && s->sensorPtr != nullptr && s->is_binary)
-    reinterpret_cast<binary_sensor::BinarySensor *>(s->sensorPtr)->publish_state(open);
+  if (s != nullptr && s->entity != nullptr && s->is_binary)
+    static_cast<binary_sensor::BinarySensor *>(s->entity)->publish_state(open);
 }
 
-void DSCkeybushome::publishTextState(const std::string &idstr, uint8_t num, std::string *text)
+void DSCkeybushome::publishTextState(const std::string &idstr, uint8_t num, std::string *text, bool onlyChanges)
 {
   std::string id = idstr;
   if (num)
     id += "_" + std::to_string(num);
 
   sensorObjType *s = getSensorObj(id.c_str());
-  if (s != nullptr && s->sensorPtr != nullptr && !s->is_binary)
-    reinterpret_cast<text_sensor::TextSensor *>(s->sensorPtr)->publish_state(*text);
+  if (s == nullptr || s->entity == nullptr || s->is_binary)
+    return;
+
+  // ESPHome sends every publish to its clients, even if the text is the same
+  auto *ts = static_cast<text_sensor::TextSensor *>(s->entity);
+  if (!onlyChanges || forceRefresh || ts->get_raw_state() != *text)
+    ts->publish_state(*text);
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -334,13 +339,13 @@ DSCkeybushome::sensorObjType *DSCkeybushome::getSensorObj(const char *id_type)
   return it != zoneStatus.end() ? &(*it) : nullptr;
 }
 
-// Returns the type id of the sensor with this ESPHome key, or "".
-const char *DSCkeybushome::getIdType(uint32_t hash)
+// Returns the type id of this sensor, or "" if it is not one of ours.
+const char *DSCkeybushome::getIdType(const EntityBase *entity)
 {
-  if (hash == 0)
+  if (entity == nullptr)
     return "";
-  auto it =
-      std::find_if(zoneStatus.begin(), zoneStatus.end(), [hash](const sensorObjType &f) { return f.hash == hash; });
+  auto it = std::find_if(zoneStatus.begin(), zoneStatus.end(),
+                         [entity](const sensorObjType &f) { return f.entity == entity; });
   return it != zoneStatus.end() ? it->id_type : "";
 }
 
@@ -357,9 +362,9 @@ DSCkeybushome::sensorObjType *DSCkeybushome::createZone(uint16_t z, uint8_t p)
   return &zoneStatus.back();
 }
 
-// Registers an ESPHome sensor. obj is a BinarySensor or TextSensor, as told by is_binary. The type id says
+// Registers an ESPHome sensor. entity is a BinarySensor or TextSensor, as told by is_binary. The type id says
 // what to publish to it: "z<number>" is a zone, see the defines in dscAlarm.h for the others.
-void DSCkeybushome::createSensorFromObj(void *obj, uint8_t p, const char *id_type, bool is_binary)
+void DSCkeybushome::createSensorFromObj(EntityBase *entity, uint8_t p, const char *id_type, bool is_binary)
 {
   if (strcmp(id_type, "") == 0)
     return;
@@ -376,35 +381,22 @@ void DSCkeybushome::createSensorFromObj(void *obj, uint8_t p, const char *id_typ
 
   sensorObjType s = sensorObjType_INIT;
   s.zone = z;
-  s.sensorPtr = obj;
+  s.entity = entity;
   s.enabled = true;
   s.partition = p;
   s.is_binary = is_binary;
   s.id_type = id_type;
-
-#if ESPHOME_VERSION_CODE < VERSION_CODE(2026, 12, 0)
-  if (is_binary)
-    s.hash = reinterpret_cast<binary_sensor::BinarySensor *>(obj)->get_object_id_hash();
-  else
-    s.hash = reinterpret_cast<text_sensor::TextSensor *>(obj)->get_object_id_hash();
-#else
-  if (is_binary)
-    s.hash = reinterpret_cast<binary_sensor::BinarySensor *>(obj)->get_entity_key();
-  else
-    s.hash = reinterpret_cast<text_sensor::TextSensor *>(obj)->get_entity_key();
-#endif
 
   if (z)
   {
     sensorObjType *n = getZone(z - 1);
     if (n->zone == z) // the zone has a record already
     {
-      if (n->sensorPtr == nullptr)
+      if (n->entity == nullptr)
       {
-        n->sensorPtr = s.sensorPtr;
         n->is_binary = s.is_binary;
         n->id_type = s.id_type;
-        n->hash = s.hash;
+        n->entity = s.entity;
       }
       if (!n->partition)
         n->partition = p;
@@ -425,21 +417,15 @@ std::string DSCkeybushome::getZoneName(int zone, bool append)
 
   auto it =
       std::find_if(zoneStatus.begin(), zoneStatus.end(), [zone](const sensorObjType &f) { return f.zone == zone; });
-  if (it == zoneStatus.end() || it->sensorPtr == nullptr)
+  if (it == zoneStatus.end() || it->entity == nullptr)
     return "";
 
   std::string name;
 #if ESPHOME_VERSION_CODE >= VERSION_CODE(2026, 11, 0)
   char name_buf[ENTITY_NAME_BUF_SIZE];
-  if (it->is_binary)
-    name = reinterpret_cast<binary_sensor::BinarySensor *>(it->sensorPtr)->get_name_to(name_buf).c_str();
-  else
-    name = reinterpret_cast<text_sensor::TextSensor *>(it->sensorPtr)->get_name_to(name_buf).c_str();
+  name = it->entity->get_name_to(name_buf).c_str();
 #else
-  if (it->is_binary)
-    name = reinterpret_cast<binary_sensor::BinarySensor *>(it->sensorPtr)->get_name().c_str();
-  else
-    name = reinterpret_cast<text_sensor::TextSensor *>(it->sensorPtr)->get_name().c_str();
+  name = it->entity->get_name().c_str();
 #endif
 
   if (append)
@@ -586,13 +572,12 @@ void DSCkeybushome::startKeybus()
   ESP_LOGI(TAG, "Cores: %d", info.cores);
   ESP_LOGI(TAG, "Running on core %d", xPortGetCoreID());
   uint8_t core = info.cores > 1 ? 1 : 0;
-  TaskHandle_t setupHandle;
   xTaskCreatePinnedToCore(this->setupTask, // function
                           "setupTask",     // name
                           3000,            // stack size
                           (void *)this,    // argument
                           10,              // priority
-                          &setupHandle,    // handle
+                          NULL,            // handle, not needed
                           core);           // core to run on
 #else
   dsc.begin(dscClockPin, dscReadPin, dscWritePin, invertWrite);
@@ -600,13 +585,12 @@ void DSCkeybushome::startKeybus()
 }
 
 #ifdef USE_ESP_IDF
-// Starts the Keybus interrupts on the core this task is pinned to, then stays idle.
+// Starts the Keybus interrupts on the core this task is pinned to. They keep running when the task ends.
 void DSCkeybushome::setupTask(void *args)
 {
   DSCkeybushome *_this = (DSCkeybushome *)args;
   dsc.begin(_this->dscClockPin, _this->dscReadPin, _this->dscWritePin, _this->invertWrite);
-  for (;;)
-    vTaskDelay(1000 / portTICK_PERIOD_MS);
+  vTaskDelete(NULL); // frees the stack
 }
 #endif
 

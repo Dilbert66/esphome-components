@@ -128,7 +128,7 @@ struct writeQueueType
   byte len;
   bool alarm;
   byte writeBit;
-  int partition;
+  byte partition;
 };
 
 // Circular buffer: write() adds at inIdx, the interrupt sends from outIdx

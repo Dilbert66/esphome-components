@@ -270,7 +270,7 @@ void vistaECPHome::publishBinaryState(const std::string &idstr, uint8_t num, boo
     binarySensorCallback(idstr, num, open);
 }
 
-void vistaECPHome::publishTextState(const std::string &idstr, uint8_t num, std::string *text)
+void vistaECPHome::publishTextState(const std::string &idstr, uint8_t num, std::string *text, bool onlyChanges)
 {
   if (textSensorCallback != NULL)
     textSensorCallback(idstr, num, text);
@@ -317,18 +317,8 @@ static std::string sensorId(const std::string &idstr, uint8_t num)
   return num ? idstr + "_" + std::to_string(num) : idstr;
 }
 
-// The key that identifies an entity. ESPHome renamed the call in 2026.12.
-template<typename T> static uint32_t entityHash(T *entity)
-{
-#if ESPHOME_VERSION_CODE < VERSION_CODE(2026, 12, 0)
-  return entity->get_object_id_hash();
-#else
-  return entity->get_entity_key();
-#endif
-}
-
 // The friendly name of an entity. ESPHome replaced get_name() in 2026.11.
-template<typename T> static std::string entityName(T *entity)
+static std::string entityName(EntityBase *entity)
 {
 #if ESPHOME_VERSION_CODE >= VERSION_CODE(2026, 11, 0)
   char name_buf[ENTITY_NAME_BUF_SIZE];
@@ -341,53 +331,56 @@ template<typename T> static std::string entityName(T *entity)
 void vistaECPHome::publishBinaryState(const std::string &idstr, uint8_t num, bool open)
 {
   sensorObjType *s = getSensorObj(sensorId(idstr, num).c_str());
-  if (s == nullptr || s->sensorPtr == nullptr || !s->is_binary)
+  if (s == nullptr || s->entity == nullptr || !s->is_binary)
     return;
 
-  auto *bs = reinterpret_cast<binary_sensor::BinarySensor *>(s->sensorPtr);
+  auto *bs = static_cast<binary_sensor::BinarySensor *>(s->entity);
   if (bs->state != open)
     bs->publish_state(open);
 }
 
-void vistaECPHome::publishTextState(const std::string &idstr, uint8_t num, std::string *text)
+void vistaECPHome::publishTextState(const std::string &idstr, uint8_t num, std::string *text, bool onlyChanges)
 {
   sensorObjType *s = getSensorObj(sensorId(idstr, num).c_str());
-  if (s == nullptr || s->sensorPtr == nullptr || s->is_binary)
+  if (s == nullptr || s->entity == nullptr || s->is_binary)
     return;
 
-  reinterpret_cast<text_sensor::TextSensor *>(s->sensorPtr)->publish_state(*text);
+  // ESPHome sends every publish to its clients, even if the text is the same
+  auto *ts = static_cast<text_sensor::TextSensor *>(s->entity);
+  if (!onlyChanges || ts->get_raw_state() != *text)
+    ts->publish_state(*text);
 }
 
 void vistaECPHome::publishZoneStatus(sensorObjType *zt, const char *open)
 {
   if (zt == NULL || !zt->zone)
     return;
-  void *sensor = zt->is_binary ? zt->otherSensorPtr : zt->sensorPtr;
+  EntityBase *sensor = zt->is_binary ? zt->otherEntity : zt->entity;
   if (sensor != nullptr)
-    reinterpret_cast<text_sensor::TextSensor *>(sensor)->publish_state(open);
+    static_cast<text_sensor::TextSensor *>(sensor)->publish_state(open);
 }
 
 void vistaECPHome::publishZoneStatus(sensorObjType *zt, bool open)
 {
   if (zt == NULL || !zt->zone)
     return;
-  void *sensor = zt->is_binary ? zt->sensorPtr : zt->otherSensorPtr;
+  EntityBase *sensor = zt->is_binary ? zt->entity : zt->otherEntity;
   if (sensor != nullptr)
-    reinterpret_cast<binary_sensor::BinarySensor *>(sensor)->publish_state(open);
+    static_cast<binary_sensor::BinarySensor *>(sensor)->publish_state(open);
 }
 
-const char *vistaECPHome::getIdType(uint32_t hash)
+const char *vistaECPHome::getIdType(const EntityBase *entity)
 {
-  if (hash == 0)
+  if (entity == nullptr)
     return "";
   auto it = std::find_if(extZones.begin(), extZones.end(),
-                         [hash](sensorObjType &f) { return f.hash == hash || f.otherHash == hash; });
+                         [entity](sensorObjType &f) { return f.entity == entity || f.otherEntity == entity; });
   return it != extZones.end() ? it->id_type : "";
 }
 
 // Called by the generated code for each binary and text sensor in the yaml. id_type names what the
 // sensor shows, e.g. "z5" for zone 5 or "rdy_1" for the ready light of partition 1.
-void vistaECPHome::createSensorFromObj(void *obj, uint8_t p, uint32_t serial, uint8_t loop, uint8_t type,
+void vistaECPHome::createSensorFromObj(EntityBase *entity, uint8_t p, uint32_t serial, uint8_t loop, uint8_t type,
                                        bool emulated, const char *id_type, bool is_binary)
 {
   if (strcmp(id_type, "") == 0)
@@ -404,9 +397,6 @@ void vistaECPHome::createSensorFromObj(void *obj, uint8_t p, uint32_t serial, ui
     z = toInt(buf, 10);
   }
 
-  const uint32_t hash = is_binary ? entityHash(reinterpret_cast<binary_sensor::BinarySensor *>(obj))
-                                  : entityHash(reinterpret_cast<text_sensor::TextSensor *>(obj));
-
   // A zone can have one binary and one text sensor. If the zone already exists, add the second sensor and
   // fill in what the zone does not have yet.
   if (z)
@@ -414,13 +404,12 @@ void vistaECPHome::createSensorFromObj(void *obj, uint8_t p, uint32_t serial, ui
     sensorObjType *n = getZone(z);
     if (n->zone == z)
     {
-      if (n->is_binary == is_binary || n->otherSensorPtr != nullptr)
+      if (n->is_binary == is_binary || n->otherEntity != nullptr)
       {
         ESP_LOGE(TAG, "Zone %d already has a %s sensor, ignoring the extra one", z, is_binary ? "binary" : "text");
         return;
       }
-      n->otherSensorPtr = obj;
-      n->otherHash = hash;
+      n->otherEntity = entity;
       if (!n->partition)
         n->partition = p;
       if (!n->serial && serial)
@@ -438,14 +427,13 @@ void vistaECPHome::createSensorFromObj(void *obj, uint8_t p, uint32_t serial, ui
 
   sensorObjType s = sensorObjType_INIT;
   s.zone = z;
-  s.sensorPtr = obj;
   s.active = true;
   s.partition = p;
   s.type = type;
   s.emulated = emulated;
   s.is_binary = is_binary;
   s.id_type = id_type;
-  s.hash = hash;
+  s.entity = entity;
 
   // The serial number comes from the sensor's own settings, or else from the rfseriallookup list
   if (serial == 0)
@@ -499,10 +487,9 @@ std::string vistaECPHome::getZoneName(uint16_t zone)
 #if !defined(ARDUINO_MQTT)
   auto it = std::find_if(extZones.begin(), extZones.end(),
                          [zone](sensorObjType &f) { return f.zone == zone; });
-  if (it != extZones.end() && it->sensorPtr != nullptr)
+  if (it != extZones.end() && it->entity != nullptr)
   {
-    return it->is_binary ? entityName(reinterpret_cast<binary_sensor::BinarySensor *>(it->sensorPtr))
-                         : entityName(reinterpret_cast<text_sensor::TextSensor *>(it->sensorPtr));
+    return entityName(it->entity);
   }
 #endif
   return std::to_string(zone);
@@ -1393,7 +1380,7 @@ bool vistaECPHome::processPanelMessage()
   if (forceRefreshGlobal)
   {
     for (int p = 0; p < _maxPartitions; p++)
-      partitionStates[p].refreshStatus = partitionStates[p].refreshLights = true;
+      partitionStates[p].refreshStatus = partitionStates[p].refreshLights = partitionStates[p].refreshLines = true;
   }
 
   updateLightStates();
@@ -1616,8 +1603,10 @@ void vistaECPHome::updateDisplayLines(uint8_t partition)
     line = line.substr(0, col) + cursor + rest;
   }
 
-  publishLine1(p1.c_str(), partition);
-  publishLine2(p2.c_str(), partition);
+  bool &refresh = partitionStates[partition - 1].refreshLines;
+  publishLine1(p1.c_str(), partition, refresh);
+  publishLine2(p2.c_str(), partition, refresh);
+  refresh = false;
 }
 
 // Gets the zone number from the first display line, e.g. "FAULT 105 ...", and stores it in the message.
@@ -1876,7 +1865,7 @@ void vistaECPHome::publishSystemStates(bool statusChanged)
       continue;
     partitionStateType &state = partitionStates[partition - 1];
     if (_currentSystemState != state.previousSystemState || state.refreshStatus || statusChanged)
-      publishSystemStatus(systemStateText(_currentSystemState), partition);
+      publishSystemStatus(systemStateText(_currentSystemState), partition, state.refreshStatus);
     state.previousSystemState = _currentSystemState;
     state.refreshStatus = false;
   }

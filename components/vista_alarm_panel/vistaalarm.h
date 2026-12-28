@@ -275,14 +275,15 @@ class vistaECPHome : public time::RealTimeClock
   // --- Sensors ---
 
   void publishBinaryState(const std::string &cstr, uint8_t partition, bool open);
-  void publishTextState(const std::string &cstr, uint8_t partition, std::string *text);
+  // With onlyChanges, nothing is published if the sensor has this text already
+  void publishTextState(const std::string &cstr, uint8_t partition, std::string *text, bool onlyChanges = false);
 
 #if !defined(ARDUINO_MQTT)
   // Links an ESPHome sensor to the panel status or zone named by id_type
-  void createSensorFromObj(void *obj, uint8_t p, uint32_t serial, uint8_t loop, uint8_t type, bool emulated,
+  void createSensorFromObj(EntityBase *entity, uint8_t p, uint32_t serial, uint8_t loop, uint8_t type, bool emulated,
                            const char *id_type, bool is_binary);
-  // Returns the id code of the sensor with the given entity hash, or "" if there is none
-  const char *getIdType(uint32_t hash);
+  // Returns the id code of the given sensor, or "" if it is not one of ours
+  const char *getIdType(const EntityBase *entity);
 #endif
 
   // Set to republish all statuses, or all zones, on the next panel message
@@ -297,9 +298,10 @@ class vistaECPHome : public time::RealTimeClock
   struct sensorObjType
   {
 #if !defined(ARDUINO_MQTT)
-    void *sensorPtr;  // BinarySensor or TextSensor, depending on is_binary
-    void *otherSensorPtr;  // for a zone with both a binary and a text sensor: the one that is not in sensorPtr
-    uint32_t otherHash;    // its ESPHome entity hash
+    // Use static_cast to get the sensor back from these, never reinterpret_cast: the EntityBase part of a
+    // BinarySensor is not at its start.
+    EntityBase *entity;       // BinarySensor or TextSensor, depending on is_binary
+    EntityBase *otherEntity;  // for a zone with both a binary and a text sensor: the one that is not in entity
 #endif
     uint16_t zone;
     unsigned long time;  // when the panel last reported this zone
@@ -321,7 +323,6 @@ class vistaECPHome : public time::RealTimeClock
     bool emulated;       // RF device that we emulate
     bool is_binary;
     const char *id_type;  // id code, e.g. "z5" or "rdy_1"
-    uint32_t hash;        // ESPHome entity hash
   };
 
   // AUI request, either in progress (auiCmd) or waiting (auiQueue)
@@ -372,6 +373,7 @@ class vistaECPHome : public time::RealTimeClock
     int lastbeeps;
     bool refreshStatus;
     bool refreshLights;
+    bool refreshLines;
     bool active;
   };
 
@@ -406,14 +408,21 @@ class vistaECPHome : public time::RealTimeClock
   {
     publishBinaryState(sensor, partition, open);
   }
-  void publishSystemStatus(std::string statusCode, uint8_t partition)
+  // These three only publish changes, unless force is set
+  void publishSystemStatus(std::string statusCode, uint8_t partition, bool force = false)
   {
-    publishTextState(SSYSTEMSTATE, partition, &statusCode);
+    publishTextState(SSYSTEMSTATE, partition, &statusCode, !force);
+  }
+  void publishLine1(std::string msg, uint8_t partition, bool force = false)
+  {
+    publishTextState(SLINE1, partition, &msg, !force);
+  }
+  void publishLine2(std::string msg, uint8_t partition, bool force = false)
+  {
+    publishTextState(SLINE2, partition, &msg, !force);
   }
   void publishLrrMsg(std::string msg) { publishTextState(SLRR, 0, &msg); }
   void publishRfMsg(std::string msg) { publishTextState(SRF, 0, &msg); }
-  void publishLine1(std::string msg, uint8_t partition) { publishTextState(SLINE1, partition, &msg); }
-  void publishLine2(std::string msg, uint8_t partition) { publishTextState(SLINE2, partition, &msg); }
   void publishBeeps(uint8_t beep, uint8_t partition)
   {
     std::string beeps = std::to_string(beep);

@@ -30,30 +30,47 @@ namespace web_keypad {
 
 using ObjectIdBuffer = char[OBJECT_ID_MAX_LEN];
 
-/// Object id of an entity: the id type assigned by the alarm panel, if any, otherwise the ESPHome object id.
-/// `buffer` is only used for the latter.
+/// ESPHome object id of an entity, written to `buffer`.
 static const char *get_object_id(EntityBase *entity, ObjectIdBuffer &buffer) {
-#if defined(USE_DSC_PANEL) || defined(USE_VISTA_PANEL)
-#if ESPHOME_VERSION_CODE < VERSION_CODE(2026, 12, 0)
-  const char *id_type = alarm_panel::alarmPanelPtr->getIdType(entity->get_object_id_hash());
-#else
-  const char *id_type = alarm_panel::alarmPanelPtr->getIdType(entity->get_entity_key());
-#endif
-  if (id_type[0] != '\0')
-    return id_type;
-#endif
   entity->get_object_id_to(buffer);
   return buffer;
 }
+
+#if defined(USE_DSC_PANEL) || defined(USE_VISTA_PANEL)
+/// Id type assigned by the alarm panel, if any, otherwise the ESPHome object id. `buffer` is only used for the latter.
+[[maybe_unused]] static const char *get_panel_object_id(EntityBase *entity, ObjectIdBuffer &buffer) {
+  const char *id_type = alarm_panel::alarmPanelPtr->getIdType(entity);
+  return id_type[0] != '\0' ? id_type : get_object_id(entity, buffer);
+}
+
+// Only binary and text sensors can belong to the alarm panel. The compiler picks these overloads for them, so the
+// panel's list is not searched for other types. That needs the real type: an EntityBase * always gets the ESPHome
+// object id.
+#ifdef USE_BINARY_SENSOR
+static const char *get_object_id(binary_sensor::BinarySensor *entity, ObjectIdBuffer &buffer) {
+  return get_panel_object_id(entity, buffer);
+}
+#endif
+#ifdef USE_TEXT_SENSOR
+static const char *get_object_id(text_sensor::TextSensor *entity, ObjectIdBuffer &buffer) {
+  return get_panel_object_id(entity, buffer);
+}
+#endif
+#endif
 
 /// Convert a LogString, which is in flash on the ESP8266, to a type that ArduinoJson can read.
 [[maybe_unused]] static ProgmemStr to_json_string(const LogString *str) { return reinterpret_cast<ProgmemStr>(str); }
 
 /// Set the fields shared by all entities. The page splits "id" at the first dash into the domain and the object id.
-static void set_json_id(JsonObject root, EntityBase *obj, const char *domain, JsonDetail detail) {
+/// Binary and text sensors must pass their `object_id`, as it may come from the alarm panel. By default it is the
+/// ESPHome object id.
+static void set_json_id(JsonObject root, EntityBase *obj, const char *domain, JsonDetail detail,
+                        const char *object_id = nullptr) {
   ObjectIdBuffer object_id_buf;
+  if (object_id == nullptr)
+    object_id = get_object_id(obj, object_id_buf);
   char id[ESPHOME_DOMAIN_MAX_LEN + 1 + sizeof(object_id_buf)];
-  snprintf(id, sizeof(id), "%s-%s", domain, get_object_id(obj, object_id_buf));
+  snprintf(id, sizeof(id), "%s-%s", domain, object_id);
   root[ESPHOME_F("id")] = static_cast<const char *>(id);
   if (detail != DETAIL_ALL)
     return;
@@ -74,8 +91,9 @@ static void set_json_id(JsonObject root, EntityBase *obj, const char *domain, Js
 
 /// set_json_id() plus the raw value and the state as text.
 template<typename V, typename S>
-static void set_json_state(JsonObject root, EntityBase *obj, const char *domain, V value, S state, JsonDetail detail) {
-  set_json_id(root, obj, domain, detail);
+static void set_json_state(JsonObject root, EntityBase *obj, const char *domain, V value, S state, JsonDetail detail,
+                           const char *object_id = nullptr) {
+  set_json_id(root, obj, domain, detail, object_id);
   root[ESPHOME_F("value")] = value;
   root[ESPHOME_F("state")] = state;
 }
@@ -218,9 +236,10 @@ JsonText WebServer::entity_json(text_sensor::TextSensor *obj, JsonDetail detail)
 
   // The keypad uses id_code to find its display lines.
   ObjectIdBuffer buffer;
-  root[ESPHOME_F("id_code")] = get_object_id(obj, buffer);
+  const char *object_id = get_object_id(obj, buffer);
+  root[ESPHOME_F("id_code")] = object_id;
   const char *state = obj->state.c_str();
-  set_json_state(root, obj, "text_sensor", state, state, detail);
+  set_json_state(root, obj, "text_sensor", state, state, detail, object_id);
   if (detail == DETAIL_ALL)
     this->set_json_sorting_(root, obj);
   return builder.serialize();
@@ -234,8 +253,9 @@ JsonText WebServer::entity_json(binary_sensor::BinarySensor *obj, JsonDetail det
 
   // The keypad uses id_code to find its status lights.
   ObjectIdBuffer buffer;
-  root[ESPHOME_F("id_code")] = get_object_id(obj, buffer);
-  set_json_state(root, obj, "binary_sensor", obj->state, obj->state ? "ON" : "OFF", detail);
+  const char *object_id = get_object_id(obj, buffer);
+  root[ESPHOME_F("id_code")] = object_id;
+  set_json_state(root, obj, "binary_sensor", obj->state, obj->state ? "ON" : "OFF", detail, object_id);
   if (detail == DETAIL_ALL)
     this->set_json_sorting_(root, obj);
   return builder.serialize();
