@@ -276,12 +276,10 @@ void dscKeybusInterface::processMessageReady(byte partitionIndex)
   processAlarmStatus(partitionIndex, false);
 }
 
-// Unlike processMessageReady(), this doesn't set armedChanged
+// The panel can go from armed to this message without a disarmed message, so this also reports the disarm
 void dscKeybusInterface::processMessageZonesOpen(byte partitionIndex)
 {
-  armedStay[partitionIndex] = false;
-  armedAway[partitionIndex] = false;
-  armed[partitionIndex] = false;
+  processArmed(partitionIndex, false);
   processAlarmStatus(partitionIndex, false);
   processExitDelayStatus(partitionIndex, false);
   processReadyStatus(partitionIndex, false);
