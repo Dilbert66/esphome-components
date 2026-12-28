@@ -124,12 +124,12 @@ CONFIG_SCHEMA = cv.Schema(
         cv.Optional(CONF_TROUBLEFETCH): cv.boolean,
         cv.Optional(CONF_DETAILEDPARTITIONSTATE, default="false"): cv.boolean,
         cv.Optional(CONF_EVENTFORMAT, default="plain"): cv.one_of("json", "plain", lower=True),
-        cv.Optional(CONF_USE_ESP_IDF_TIMER, default="false"): cv.boolean,
         # These do nothing. They are still accepted, so that older yaml files keep working.
         cv.Optional(CONF_DEBOUNCE): _option_without_effect(CONF_DEBOUNCE, cv.boolean),
         cv.Optional(CONF_AUTOPOPULATE): _option_without_effect(CONF_AUTOPOPULATE, cv.boolean),
         cv.Optional(CONF_CLEAN): _option_without_effect(CONF_CLEAN, cv.boolean),
         cv.Optional(CONF_STACK_SIZE): _option_without_effect(CONF_STACK_SIZE, cv.int_),
+        cv.Optional(CONF_USE_ESP_IDF_TIMER): _option_without_effect(CONF_USE_ESP_IDF_TIMER, cv.boolean),
     }
 ).extend(cv.polling_component_schema("16ms"))
 
@@ -182,6 +182,9 @@ ALARM_SENSOR_SCHEMA = cv.Schema(
 async def to_code(config):
     if CORE.is_esp32:
         include_builtin_idf_component("esp_driver_gptimer")
+        # Keeps the Keybus interrupts running while the flash is being written, such as when saving settings
+        add_idf_sdkconfig_option("CONFIG_GPTIMER_CTRL_FUNC_IN_IRAM", True)
+        add_idf_sdkconfig_option("CONFIG_GPTIMER_ISR_CACHE_SAFE", True)
     if config[CONF_EVENTFORMAT] == "json":
         cg.add_define("USE_JSON_EVENT")
     cg.add_define("USE_DSC_PANEL")
@@ -193,12 +196,6 @@ async def to_code(config):
     var = cg.new_Pvariable(
         config[CONF_ID], config[CONF_CLOCKPIN], config[CONF_READPIN], config[CONF_WRITEPIN], config[CONF_INVERT_WRITE]
     )
-    if config[CONF_USE_ESP_IDF_TIMER] and CORE.is_esp32:
-        cg.add_define("USE_ESP_IDF_TIMER")
-    if CORE.is_esp32 and (config[CONF_USE_ESP_IDF_TIMER] or not CORE.using_arduino):
-        # Keeps the Keybus interrupts running while the flash is being written, such as when saving settings
-        add_idf_sdkconfig_option("CONFIG_GPTIMER_CTRL_FUNC_IN_IRAM", True)
-        add_idf_sdkconfig_option("CONFIG_GPTIMER_ISR_CACHE_SAFE", True)
     if CONF_ACCESSCODE in config:
         cg.add(var.set_accessCode(config[CONF_ACCESSCODE]))
     if CONF_MAXZONES in config:

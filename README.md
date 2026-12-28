@@ -55,7 +55,8 @@ These changes can affect a configuration that already works.
 
 **DSC**
 - Trouble menu texts now start with the item number, such as "2 AC Failure". Check automations that compare the whole text.
-- `debounce`, `autopopulate`, `clean_build` and `stack_size` do nothing and give a warning. Remove them.
+- `debounce`, `autopopulate`, `clean_build`, `stack_size` and `use_esp_idf_timer` do nothing and give a warning. Remove them.
+- The ESP32 now always uses the timer that `use_esp_idf_timer: true` selected. The other one could read the panel data too early with the Arduino framework, which gave wrong states and garbled messages.
 
 ## GPIO sensors on the ESP32
 
@@ -71,7 +72,7 @@ binary_sensor:
 
 Both panel components keep reading the panel while the ESP32 writes to its flash, for example when it saves a setting. A `gpio` sensor that uses an interrupt prevents this. Everything still works, but a panel message can then be missed or garbled during a write. With `use_interrupt: false`, ESPHome checks the pin regularly instead, which is fast enough for doors, windows and motion sensors.
 
-With the DSC component and the Arduino framework, also set `use_esp_idf_timer: true` under `dsc_alarm_panel`. ESP-IDF doesn't need this. The ESP8266 and RP2040 need neither.
+The ESP8266 and RP2040 don't need this.
 
 ## Vista alarm panel
 

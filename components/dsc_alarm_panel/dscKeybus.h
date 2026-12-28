@@ -23,12 +23,7 @@
 #ifndef dscKeybus_h
 #define dscKeybus_h
 
-#if defined(USE_ESP_IDF_TIMER) || defined(USE_ESP_IDF) || defined(ESP32)
-
-#if !defined(USE_ARDUINO) && !defined(USE_ESP_IDF_TIMER)
-#define USE_ESP_IDF_TIMER //force use of idf_timers if not arduino and using esp32
-#endif
-
+#if defined(USE_ESP_IDF) || defined(ESP32)
 #ifndef ESP32
 #define ESP32
 #endif
@@ -570,11 +565,7 @@ private:
 
   bool redundantPanelData(byte previousCmd[], volatile byte currentCmd[], byte checkedBytes = dscReadSize);
 #if defined(ESP32)
-#if !defined(USE_ESP_IDF_TIMER)
-  hw_timer_t *timer1;
-#else
   gptimer_handle_t gptimer;
-#endif
   portMUX_TYPE timer1Mux;
 #endif
 

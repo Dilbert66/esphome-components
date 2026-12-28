@@ -51,7 +51,7 @@ static inline __attribute__((always_inline)) void isrWritePin(byte pin, bool lev
 }
 
 // Only allow the clock interrupt during flash writes if the timer functions it calls are in RAM (see __init__.py)
-#if defined(USE_ESP_IDF_TIMER) && defined(CONFIG_GPTIMER_CTRL_FUNC_IN_IRAM) &&                                         \
+#if defined(CONFIG_GPTIMER_CTRL_FUNC_IN_IRAM) &&                                                                       \
     (defined(CONFIG_GPTIMER_ISR_CACHE_SAFE) || defined(CONFIG_GPTIMER_ISR_IRAM_SAFE))
 #define DSC_CLOCK_INTR_FLAGS ESP_INTR_FLAG_IRAM
 #else
@@ -82,7 +82,7 @@ void IRAM_ATTR dscClockInterrupt_cb(void *args)
 }
 #endif
 
-#if defined(USE_ESP_IDF_TIMER)
+#if defined(ESP32)
 bool IRAM_ATTR dscDataInterrupt_cb(gptimer_handle_t timer, const gptimer_alarm_event_data_t *edata, void *user_data)
 {
   dscKeybusInterface *ptr =
@@ -92,22 +92,12 @@ bool IRAM_ATTR dscDataInterrupt_cb(gptimer_handle_t timer, const gptimer_alarm_e
   return true;
 }
 #else
-#if defined(ESP32)
-void IRAM_ATTR dscDataInterrupt_cb(void *args)
-{
-  dscKeybusInterface *ptr =
-      reinterpret_cast<dscKeybusInterface *>(args); //use class pointer passed as argument since we can
-  if (ptr != NULL)
-    dscKeybusInterfacePtr->dscDataInterrupt();
-}
-#else
 void IRAM_ATTR dscDataInterrupt_cb()
 {
   //use a global pointer to the class as the Arduino timers do not support passing args to isr callbacks
   if (dscKeybusInterfacePtr != NULL)
     dscKeybusInterfacePtr->dscDataInterrupt();
 }
-#endif
 #endif
 
 dscKeybusInterface::dscKeybusInterface(byte setClockPin, byte setReadPin, byte setWritePin, bool setInvertWrite)
@@ -204,7 +194,6 @@ void dscKeybusInterface::begin(byte setClockPin, byte setReadPin, byte setWriteP
   timer1_attachInterrupt(dscDataInterrupt_cb);
   timer1_enable(TIM_DIV16, TIM_EDGE, TIM_SINGLE);
 #elif defined(ESP32)
-#if defined(USE_ESP_IDF_TIMER)
   gptimer_config_t timer_config = {
       .clk_src = GPTIMER_CLK_SRC_DEFAULT, // Select the default clock source
       .direction = GPTIMER_COUNT_UP,      // Counting direction is up
@@ -223,10 +212,6 @@ void dscKeybusInterface::begin(byte setClockPin, byte setReadPin, byte setWriteP
   gptimer_set_alarm_action(gptimer, &alarm_config);
   gptimer_register_event_callbacks(gptimer, &cbs, this);
   gptimer_enable(gptimer);
-#else
-  timer1 = timerBegin(1000000);
-  timerAttachInterruptArg(timer1, &dscDataInterrupt_cb, this);
-#endif
 #endif // ESP32
 
 // Generates an interrupt when the Keybus clock rises or falls - requires a hardware interrupt pin on Arduino/AVR
@@ -273,12 +258,10 @@ void dscKeybusInterface::stop()
 #if defined(ESP8266)
   timer1_disable();
   timer1_detachInterrupt();
-#elif defined(USE_ESP_IDF_TIMER)
+#elif defined(ESP32)
   gptimer_stop(gptimer);
   gptimer_disable(gptimer);
   gptimer_del_timer(gptimer);
-#elif defined(ESP32)
-  timerEnd(timer1);
 #endif
 
   // Resets the panel capture data and counters
@@ -801,13 +784,8 @@ void IRAM_ATTR dscKeybusInterface::dscClockInterrupt()
 #if defined(ESP8266)
   timer1_write(1250);
 #elif defined(ESP32)
-#if defined(USE_ESP_IDF_TIMER)
   gptimer_set_raw_count(gptimer, 0);
   gptimer_start(gptimer);
-#else
-  timerAlarm(timer1, 250, false, 0);
-  timerStart(timer1);
-#endif
   portENTER_CRITICAL_ISR(&timer1Mux);
 #endif
 
@@ -965,11 +943,7 @@ void IRAM_ATTR dscKeybusInterface::dscDataInterrupt()
 {
 
 #if defined(ESP32)
-#if defined(USE_ESP_IDF_TIMER)
   gptimer_stop(gptimer);
-#else
-  timerStop(timer1);
-#endif
   portENTER_CRITICAL_ISR(&timer1Mux);
 #endif
 
