@@ -23,6 +23,45 @@
 #define IRAM_ATTR
 #endif
 
+#if defined(ESP32)
+#include "soc/gpio_reg.h"
+#include "soc/soc_caps.h"
+
+// Interrupts can only run while the flash is being written if they don't use anything in flash. The GPIO driver
+// functions are in flash, so the pins are read and set through the registers instead.
+static inline __attribute__((always_inline)) bool isrReadPin(byte pin)
+{
+#if SOC_GPIO_PIN_COUNT > 32
+  if (pin >= 32)
+    return (REG_READ(GPIO_IN1_REG) >> (pin - 32)) & 1;
+#endif
+  return (REG_READ(GPIO_IN_REG) >> pin) & 1;
+}
+
+static inline __attribute__((always_inline)) void isrWritePin(byte pin, bool level)
+{
+#if SOC_GPIO_PIN_COUNT > 32
+  if (pin >= 32)
+  {
+    REG_WRITE(level ? GPIO_OUT1_W1TS_REG : GPIO_OUT1_W1TC_REG, 1UL << (pin - 32));
+    return;
+  }
+#endif
+  REG_WRITE(level ? GPIO_OUT_W1TS_REG : GPIO_OUT_W1TC_REG, 1UL << pin);
+}
+
+// Only allow the clock interrupt during flash writes if the timer functions it calls are in RAM (see __init__.py)
+#if defined(USE_ESP_IDF_TIMER) && defined(CONFIG_GPTIMER_CTRL_FUNC_IN_IRAM) &&                                         \
+    (defined(CONFIG_GPTIMER_ISR_CACHE_SAFE) || defined(CONFIG_GPTIMER_ISR_IRAM_SAFE))
+#define DSC_CLOCK_INTR_FLAGS ESP_INTR_FLAG_IRAM
+#else
+#define DSC_CLOCK_INTR_FLAGS 0
+#endif
+#else
+#define isrReadPin(pin) (digitalRead(pin) == HIGH)
+#define isrWritePin(pin, level) digitalWrite(pin, level)
+#endif
+
 dscKeybusInterface *dscKeybusInterfacePtr; // there is only ever going to be one instance so we can use a global pointer
 
 //Callback functions to the gpio and timer interrupts.  I prefer to send the class instance pointer  when possible via the available argument for the callback
@@ -192,7 +231,8 @@ void dscKeybusInterface::begin(byte setClockPin, byte setReadPin, byte setWriteP
 
 // Generates an interrupt when the Keybus clock rises or falls - requires a hardware interrupt pin on Arduino/AVR
 #if defined(USE_ESP_IDF) || defined(ESP32)
-  gpio_install_isr_service(0);
+  // Fails if another component has already installed it. The interrupt then works, but not during flash writes.
+  gpio_install_isr_service(DSC_CLOCK_INTR_FLAGS);
   gpio_set_intr_type((gpio_num_t)dscClockPin, GPIO_INTR_ANYEDGE);
   gpio_isr_handler_add((gpio_num_t)dscClockPin, dscClockInterrupt_cb, this);
 #else
@@ -656,8 +696,7 @@ bool IRAM_ATTR dscKeybusInterface::redundantPanelData(byte previousCmd[], volati
   {
     if (previousCmd[i] != currentCmd[i])
     {
-      for (byte i = 0; i < dscReadSize; i++)
-        previousCmd[i] = currentCmd[i];
+      memcpy(previousCmd, (const void *)currentCmd, dscReadSize);
       return false;
     }
   }
@@ -777,13 +816,8 @@ void IRAM_ATTR dscKeybusInterface::dscClockInterrupt()
   static bool inInputMode = false;
 
 // Panel sends data while the clock is high
-#ifdef USE_ESP_IDF
-  if (gpio_get_level((gpio_num_t)dscClockPin) == HIGH)
+  if (isrReadPin(dscClockPin))
   {
-#else
-  if (digitalRead(dscClockPin) == HIGH)
-  {
-#endif
     if (virtualKeypad)
     {
 #if !defined(USE_ESP_IDF) && !defined(ESP32) && !defined(ESP8266)
@@ -793,11 +827,7 @@ void IRAM_ATTR dscKeybusInterface::dscClockInterrupt()
         pinMode(dscWritePin, INPUT_PULLUP);
       }
 #endif
-#if defined(USE_ESP_IDF) || defined(ESP32)
-      gpio_set_level((gpio_num_t)dscWritePin, !invertWrite);
-#else
-      digitalWrite(dscWritePin, !invertWrite); // Restores the data line after a virtual keypad write
-#endif
+      isrWritePin(dscWritePin, !invertWrite); // Restores the data line after a virtual keypad write
     }
     previousClockHighTime = micros();
   }
@@ -852,8 +882,7 @@ void IRAM_ATTR dscKeybusInterface::dscClockInterrupt()
         bufferOverflow = true;
       else if (!skipData && panelBufferLength < dscBufferSize)
       {
-        for (byte i = 0; i < dscReadSize; i++)
-          panelBuffer[panelBufferLength][i] = isrPanelData[i];
+        memcpy((void *)panelBuffer[panelBufferLength], (const void *)isrPanelData, dscReadSize);
         panelBufferBitCount[panelBufferLength] = isrPanelBitTotal;
         panelBufferByteCount[panelBufferLength] = isrPanelByteCount;
         panelBufferLength++;
@@ -869,8 +898,7 @@ void IRAM_ATTR dscKeybusInterface::dscClockInterrupt()
           moduleSubCmd = isrPanelData[2];
           moduleDataDetected = false;
           moduleDataCaptured = true; // Sets a flag for handleModule()
-          for (byte i = 0; i < dscReadSize; i++)
-            moduleData[i] = isrModuleData[i];
+          memcpy((void *)moduleData, (const void *)isrModuleData, dscReadSize);
           moduleBitCount = isrPanelBitTotal;
           moduleByteCount = isrPanelByteCount;
         }
@@ -905,11 +933,7 @@ void IRAM_ATTR dscKeybusInterface::dscClockInterrupt()
 
         if (!((writeBuffer[writeBufferIdx] >> (7 - isrPanelBitCount)) & 0x01))
         {
-#if defined(USE_ESP_IDF) || defined(ESP32)
-          gpio_set_level((gpio_num_t)dscWritePin, invertWrite);
-#else
-          digitalWrite(dscWritePin, invertWrite);
-#endif
+          isrWritePin(dscWritePin, invertWrite);
         }
         if (isrPanelBitCount == 7)
         {
@@ -950,13 +974,8 @@ void IRAM_ATTR dscKeybusInterface::dscDataInterrupt()
 #endif
 
 // Panel sends data while the clock is high
-#ifdef USE_ESP_IDF
-  if (gpio_get_level((gpio_num_t)dscClockPin) == HIGH)
+  if (isrReadPin(dscClockPin))
   {
-#else
-  if (digitalRead(dscClockPin) == HIGH)
-  {
-#endif
 
     // Reads panel data and sets data counters
     if (isrPanelByteCount < dscReadSize)
@@ -965,13 +984,8 @@ void IRAM_ATTR dscKeybusInterface::dscDataInterrupt()
       {
         // Data is captured in each byte by shifting left by 1 bit and writing to bit 0
         isrPanelData[isrPanelByteCount] <<= 1;
-#ifdef USE_ESP_IDF
-        if (gpio_get_level((gpio_num_t)dscReadPin) == HIGH)
+        if (isrReadPin(dscReadPin))
         {
-#else
-        if (digitalRead(dscReadPin) == HIGH)
-        {
-#endif
           isrPanelData[isrPanelByteCount] |= 1;
         }
       }
@@ -1021,13 +1035,8 @@ void IRAM_ATTR dscKeybusInterface::dscDataInterrupt()
       if (isrPanelBitCount < 8)
       {
         isrModuleData[isrPanelByteCount] <<= 1;
-#ifdef USE_ESP_IDF
-        if (gpio_get_level((gpio_num_t)dscReadPin) == HIGH)
+        if (isrReadPin(dscReadPin))
         {
-#else
-        if (digitalRead(dscReadPin) == HIGH)
-        {
-#endif
           isrModuleData[isrPanelByteCount] |= 1;
         }
         else

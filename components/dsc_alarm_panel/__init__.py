@@ -4,7 +4,7 @@ from esphome.const import CONF_ID
 from esphome.core import CORE
 import re
 import logging
-from esphome.components.esp32 import include_builtin_idf_component
+from esphome.components.esp32 import add_idf_sdkconfig_option, include_builtin_idf_component
 
 _LOGGER = logging.getLogger(__name__)
 component_ns = cg.esphome_ns.namespace("alarm_panel")
@@ -195,6 +195,10 @@ async def to_code(config):
     )
     if config[CONF_USE_ESP_IDF_TIMER] and CORE.is_esp32:
         cg.add_define("USE_ESP_IDF_TIMER")
+    if CORE.is_esp32 and (config[CONF_USE_ESP_IDF_TIMER] or not CORE.using_arduino):
+        # Keeps the Keybus interrupts running while the flash is being written, such as when saving settings
+        add_idf_sdkconfig_option("CONFIG_GPTIMER_CTRL_FUNC_IN_IRAM", True)
+        add_idf_sdkconfig_option("CONFIG_GPTIMER_ISR_CACHE_SAFE", True)
     if CONF_ACCESSCODE in config:
         cg.add(var.set_accessCode(config[CONF_ACCESSCODE]))
     if CONF_MAXZONES in config:

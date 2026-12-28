@@ -94,7 +94,10 @@ const byte maxModules = 4;
 const byte writeQueueSize = 64; //zone pending update queue
 #endif
 
-const byte partitionToBits[] = {0, 9, 17, 57, 65, 9, 17, 57, 65};
+#if !defined(DRAM_ATTR)
+#define DRAM_ATTR
+#endif
+const DRAM_ATTR byte partitionToBits[] = {0, 9, 17, 57, 65, 9, 17, 57, 65}; // in RAM: used by the interrupts
 
 struct zoneMaskType
 {
