@@ -378,6 +378,11 @@ const char *vistaECPHome::getIdType(const EntityBase *entity)
   return it != extZones.end() ? it->id_type : "";
 }
 
+const char *get_id_type(const EntityBase *entity)
+{
+  return alarmPanelPtr != nullptr ? alarmPanelPtr->getIdType(entity) : "";
+}
+
 // Called by the generated code for each binary and text sensor in the yaml. id_type names what the
 // sensor shows, e.g. "z5" for zone 5 or "rdy_1" for the ready light of partition 1.
 void vistaECPHome::createSensorFromObj(EntityBase *entity, uint8_t p, uint32_t serial, uint8_t loop, uint8_t type,

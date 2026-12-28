@@ -609,6 +609,9 @@ class vistaECPHome : public time::RealTimeClock
 extern vistaECPHome *alarmPanelPtr;
 
 #if !defined(ARDUINO_MQTT)
+// For web_keypad: the id code of the given sensor, or "" if it is not one of ours or there is no panel yet
+const char *get_id_type(const EntityBase *entity);
+
 }  // namespace alarm_panel
 }  // namespace esphome
 #endif

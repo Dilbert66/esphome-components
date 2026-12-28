@@ -39,7 +39,7 @@ static const char *get_object_id(EntityBase *entity, ObjectIdBuffer &buffer) {
 #if defined(USE_DSC_PANEL) || defined(USE_VISTA_PANEL)
 /// Id type assigned by the alarm panel, if any, otherwise the ESPHome object id. `buffer` is only used for the latter.
 [[maybe_unused]] static const char *get_panel_object_id(EntityBase *entity, ObjectIdBuffer &buffer) {
-  const char *id_type = alarm_panel::alarmPanelPtr->getIdType(entity);
+  const char *id_type = alarm_panel::get_id_type(entity);
   return id_type[0] != '\0' ? id_type : get_object_id(entity, buffer);
 }
 

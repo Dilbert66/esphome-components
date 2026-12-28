@@ -349,6 +349,11 @@ const char *DSCkeybushome::getIdType(const EntityBase *entity)
   return it != zoneStatus.end() ? it->id_type : "";
 }
 
+const char *get_id_type(const EntityBase *entity)
+{
+  return alarmPanelPtr != nullptr ? alarmPanelPtr->getIdType(entity) : "";
+}
+
 // Adds a record for a zone that has no sensor. z is 1-based.
 DSCkeybushome::sensorObjType *DSCkeybushome::createZone(uint16_t z, uint8_t p)
 {

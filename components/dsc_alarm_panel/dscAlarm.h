@@ -573,5 +573,8 @@ private:
 
 extern DSCkeybushome *alarmPanelPtr;
 
+// For web_keypad: the type id of this sensor, or "" if it is not one of ours or there is no panel yet
+const char *get_id_type(const EntityBase *entity);
+
 } // namespace alarm_panel
 } // namespace esphome
