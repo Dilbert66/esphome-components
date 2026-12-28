@@ -447,11 +447,10 @@ namespace esphome
         ESP_LOGD(TAG, "TLS init - Before: freeheap: %5lu,minheap: %5lu,maxfree:%5d", esp_get_free_heap_size(), esp_get_minimum_free_heap_size(), heap_caps_get_largest_free_block(8));
         #endif
         struct mg_tls_opts opts = {.name = mg_url_host(apiHost_.c_str())};
-        #if defined(USE_ESP32)
-        // Verify the server certificate and host name against the ESP-IDF root CA bundle
+        // Verify the server certificate and host name: against the ESP-IDF root CA bundle on the
+        // ESP32, and the root certificates of api.telegram.org in mg_lib on the RP2040
         if (verifySsl_)
           opts.ca = mg_str(MG_TLS_CA_ESP_BUNDLE);
-        #endif
         mg_tls_init(c, &opts);
         if (c->tls == NULL)
         {
@@ -801,8 +800,8 @@ namespace esphome
         ESP_LOGCONFIG(TAG, "  Allowed user ids: everyone in the allowed chats");
       for (const auto &id : allowed_user_ids_)
         ESP_LOGCONFIG(TAG, "  Allowed user id: %s", id.c_str());
-      #if defined(USE_ESP32)
       ESP_LOGCONFIG(TAG, "  Verify server certificate: %s", YESNO(verifySsl_));
+      #if defined(USE_ESP32)
       #ifdef CONFIG_MBEDTLS_DYNAMIC_BUFFER
       ESP_LOGCONFIG(TAG, "  Dynamic TLS buffers: YES");
       #else

@@ -120,8 +120,8 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional(CONF_BOT_NAME,default=""):cv.string_strict,
             cv.Optional(CONF_SKIP_FIRST,default=False):cv.boolean,
             cv.Optional(CONF_STACK_SIZE):_unused_stack_size,
-            # ESP32: verify the server certificate. Disabling saves about 22 KB of flash, but lets
-            # anyone controlling the network read the bot token and send fake commands
+            # Verify the server certificate. Disabling saves about 22 KB of flash on the ESP32, but
+            # lets anyone controlling the network read the bot token and send fake commands
             cv.Optional(CONF_VERIFY_SSL,default=True):cv.boolean,
             # Keep a second connection for sending open: messages go out without a TLS handshake,
             # at the cost of about 27 KB of heap
@@ -400,7 +400,7 @@ async def _enable_tls_dynamic_buffer():
 
 @coroutine_with_priority(40.0)
 async def to_code(config):
-    if CORE.is_esp32 and not config[CONF_VERIFY_SSL]:
+    if not config[CONF_VERIFY_SSL]:
         _LOGGER.warning(
             "telegram_bot: verify_ssl is off, anyone controlling the network can read "
             "the bot token and send fake commands"
@@ -435,13 +435,13 @@ async def to_code(config):
     
     if CONF_CHAT_ID in config and config[CONF_CHAT_ID]:
         if (cg.is_template(config[CONF_CHAT_ID])):
-            template_ = await cg.process_lambda(config[CONF_CHAT_ID], "", return_type=cg.std_string)
+            template_ = await cg.process_lambda(config[CONF_CHAT_ID], [], return_type=cg.std_string)
             cg.add(var.set_chat_id_f(template_))
         else:
             cg.add(var.set_chat_id(config[CONF_CHAT_ID]))
     if CONF_BOT_ID in config and config[CONF_BOT_ID]:
         if (cg.is_template(config[CONF_BOT_ID])):
-            template_ = await cg.process_lambda(config[CONF_BOT_ID], "", return_type=cg.std_string)
+            template_ = await cg.process_lambda(config[CONF_BOT_ID], [], return_type=cg.std_string)
             cg.add(var.set_bot_id_f(template_))
         else:
             cg.add(var.set_bot_id(config[CONF_BOT_ID]))

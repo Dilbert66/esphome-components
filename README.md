@@ -1,309 +1,532 @@
-# Various custom components for the ESPHOME system
+# Custom components for ESPHome
 
-## Vista alarm system interface
-Please see the main project documenation here for the Vista series panels:
-https://github.com/Dilbert66/esphome-vistaECP
+Components to connect an alarm panel to [ESPHome](https://esphome.io), control it from Telegram, and use it from a web page, with or without Home Assistant.
 
-## DSC alarm system interface
-Please see the main project documenation here for the DSC Powerseries panels:
-https://github.com/Dilbert66/esphome-dsckeybus
+| Component | What it does | ESPHome version | Chips |
+|---|---|---|---|
+| [`vista_alarm_panel`](#vista-alarm-panel) | Connects to Ademco/Honeywell Vista panels | | ESP32, ESP8266, RP2040 |
+| [`dsc_alarm_panel`](#dsc-alarm-panel) | Connects to DSC PowerSeries panels | | ESP32, ESP8266, RP2040 |
+| [`telegram_bot`](#telegram-bot) | Sends messages and receives commands through Telegram | 2026.3.0 or newer | ESP32, or RP2040 with ESPHome 2026.11 or newer |
+| [`web_keypad`](#web-keypad) | Web page with a virtual keypad and all your sensors | 2026.8.0 or newer | ESP32 recommended, ESP8266 and RP2040 with fewer open pages |
+| `mg_lib` | Network library that `telegram_bot` and `web_keypad` need | | |
 
-# ESP32 Standalone Telegram Bot
+**Contents:** [Installation](#installation) · [Upgrading](#upgrading-from-an-earlier-version) · [Vista](#vista-alarm-panel) · [DSC](#dsc-alarm-panel) · [Telegram bot](#telegram-bot) · [Web keypad](#web-keypad) · [License](#license)
 
-This component provides a standalone telegram bot application running on an ESP32 platform that gives the ability to fully control an Esphome application from your telegram account.  You can send any commands you want as well as have it send back any statuses via a secure https connection using the telegram api, all remotely.  It does not require any other application or home control software.  Due to the need to use TLS for communications (using MbedTLS ) to the Telegram API site, this component will use about 46K of heap memory (about 27K more with `keep_connection`) which should not be a problem on the ESP32.  For performance and stability reasons, I've used the mongoose.ws web library as the base for all http handling.  This library provides an event driven, non-blocking API for creating various TCP apps.  I initially chose it to replace the ESPasyncwebserver library that was used on the web_keypad component since I was encountering too many heap crashes during heavy traffic.  I have been very pleased with it's minimal memory footprint and reliability. 
+## Installation
 
-This component is part of a complete system that I use to create a standalone alarm control applications using ESP32 hardware.  Why have a telegram bot on the ESP ? Not everyone wants to have a separate home control system or only needs one ESP device to manage something.  For instance, for someone who only wants to control their legacy alarm system remotely , they can do it all usinng one chip.   This bot uses a technique called long polling to wait for messages on the telegram api.  It will create a connection to the api server and wait for up to 50 seconds for new messages, then ask again over the same connection.  This is done using a non-blocking event driven loop which will not impact any other running components on the system. When a status update needs to go out from the ESP, the software will terminate the long poll, send the message over a new connection and continue the poll over it.  The one thing that does block the main loop is the TLS handshake when a connection is opened (about 0.7 seconds on an ESP32-C6).  Set `keep_connection: true` to keep a second connection open just for sending, so that neither happens when a message is sent.
+Start with a working ESPHome configuration, then add the components you want. ESPHome downloads them when you compile:
 
-
-I will document each option later but for now, I'm providing a fairly complete example below that I use on with vista20 alarm system.  If you have not created a telegram bot before, I've listed a quick list of the required steps below. You can get further details if you need by doing a search on the web or from telegram's site.  Basically what you need is a bot_id (token) to use for connecting to the telegram api and to receive and send cmds. The chat_id is needed in order to have a default destination  to send notifications back to. This can also be a group chat_id.   The example below basically creates a menu of cmds that the user can use to control their alarm system or retrieve system statuses back. This will of course be different on every application.
-
-You will first need a fully working yaml config.  The options below will need to be added to that config.  The implementation uses the esphome "external components" feature which allows the yaml config to download any external source code as needed.  You can also copy the code directly to a folder on your system if you prefer.   The example below as shown, will download the "telegram_bot" and associated "mg_lib" components from my github page when you do your local install/compile.  I've also provided two switch configurations that you can use to turn the bot and notify functions off or on from Home assistant or from the web_keypad component.
-
-## Bot creation
-### Get your bot id:
-    a. Start a  conversation with @BotFather or go to url: https://telegram.me/botfather
-    b. Create a new bot using BotFather: /newbot
-    c. Copy the bot token to the "bot_id:" field
-    d. Start a conversation with the newly created bot to open the chat.
-    
-### Get your chat id: 
-    a. Start a conversation with @myidbot, or go to url: https://telegram.me/myidbot to get your chat id.
-    b. Get your user chat ID with cmd: /getid
-    c. Copy the user shown chat ID to the "chat_id:" field or the allowed_chat_ids: field.
-    
-Optional. If you also want to use allow a group to control your alarm system,
-create a new group.  Add your own chat_id, the bot id and any other authorized users to the group.
-
-### Get the group chat id: 
-```
-   a. Add @getidsbot to the group.
-   b. Get the ID from the id: field under "This Chat".
-   c. Copy the group chat ID to the chat_id: field or to the allowed_chat_ids: field.
-```  
-Make sure to add all other allowed user or group chat ids to the allowed_chat_ids: field. 
-
-## YAML config 
-Add the following sections to your chosen yaml configuration. You can use the github release version  or 
-copy the source directly from this repository to directory "my_components" under your esphome directory
-The example below shows a sample bot config showing how to create a menu of cmd options.
-
-Supported telegram actions:
-- SendMessage
-- EditMessage
-- EditReplyMarkup
-- AnswerCallbackQuery
-- DeleteMessage
-
-
-The on_message actions will send a RemoteData structure x to lambda's that holds the following values:
-```
-  x.text -> Sent text from telegram user or group.
-  x.chat_id -> chat_id of sending user or group.
-  x.sender -> name of sender
-  x.date -> time and date of message
-  x.cmd -> if text contains a command in the format /xxxx yyyy.  The cmd /xxxx will be stored in x.cmd
-  x.args -> the args yyyy from the above cmd will be stored in x.args
-  x.is_callback -> boolean - if this message comes from an inline_keyboard action, this will be true.
-  x.message_id -> current message id.  Used in replies, edits, etc.
-  x.callback_id -> callback id of callback messaged. Used to answer back to inline_keyboard actions.
-  x.is_first_cmd -> boolean - Will be true after reboot and false after the first command is received
-  x.force -> boolean - Force publish even if notify is off
-```
-
-Example bot config: 
-NOTE# this example is for a Vista20 alarm panel.  DSC panels will use different commands.
-```
+```yaml
 external_components:
-  - source: github://Dilbert66/esphome-components@dev #uncomment to use github repository version
-  #- source:  my_components #uncomment to use alocal directory  called "my_components"
-    components: [telegram_bot,mg_lib] #components to load
-    refresh: 10min  #frequency to check for new versions
-
-telegram_bot:
-  id: webnotify
-  bot_id: "123467890:SAMPLETELEGRAMBOTKEYSAMPLETELEGRAM"  #can also use a lambda value.
-  chat_id: "123455222" #default chat id to send to. Can also be a group id or a lambda value.
-  bot_enable: true #if you dont need to have the receive bot set to false. Only publish action will be available.
-  #verify_ssl: true #default. ESP32 only: verify the server certificate. Setting it to false saves about 22KB of flash, but anyone controlling the network can then read your bot token and send fake commands.
-  #keep_connection: false #default. Set to true to keep a second connection open for sending: messages go out faster and without blocking the main loop, but it uses about 27KB more heap.
-  allowed_chat_ids:  #chat id's that are allowed to send cmds. Can also be group id's. Use "*" to allow all.
-    - "12345522"
-    - "-2255221"
- on_message:  #provides returned values in RemoteData structure x.
-    - callback: "*" #accept all cmds. Can also select any specific text value.
-      then:
-        - telegram.answer_callback:
-           message: "You sent inline cmd: " + x.text;
-           callback_query_id: !lambda return x.callback_id;
-           show_alert: true
-             
-    - text: "*"  #accept all text messages
-      then:
-        - telegram.publish:
-           message: !lambda return "You sent text: " + x.text;
-           to: !lambda return x.chat_id;                  
-
-    - command: "/disarm,/d"  #cmds/text/callback values and be comma separated to also accept aliases for the cmd.
-      then: 
-        - lambda: |-
-            $panelId->alarm_keypress_partition("${accesscode}1",1); #uses global value "accesscode" 
-
-    - command: "/help,/h"
-      then: 
-        - telegram.publish:
-            message: !lambda return "System state:"+id(ss_1).state; 
-            to: !lambda return x.chat_id;  #reply to sending chat_id.
-        - telegram.publish:
-            message: "Help Menu\r\n/disarm - disarm system\r\n/help - this menu\r\n/keys <args> - send keys\r\n/status - system status\r\n/reboot - reboot esp\r\n/notify <on|off> - enable send\r\n/armstay - arm stay\r\n/bypass - bypass all\r\n"
-            to: !lambda return x.chat_id;
-
-    - command: "/status,/s"
-      then: 
-            webnotify->publish(x.chat_id,"System state is "+id(ss_1).state,1); # note 3rd arg "1"  is "force publish"
-            std::string m=webnotify->get_send_status()?"on":"off";
-            webnotify->publish(x.chat_id,"Notify is " + m,1); 
-
-    - command: "/keys,/k"
-      then: 
-        - lambda: |-         
-            $panelId->alarm_keypress_partition(x.args,1);
-
-    - command: "/armstay,/a"
-      then: 
-        - lambda: |-   
-            $panelId->alarm_keypress_partition("${accesscode}2",1);
-
-    - command: "/notify,/n"
-      then: 
-        - lambda: |-
-           if (x.args=="on") {
-            webnotify->set_send_enable(true);
-            webnotify->publish(x.chat_id,"Notify is on",1);
-           } else {
-            webnotify->set_send_enable(false);
-            webnotify->publish(x.chat_id,"Notify is off",1);
-           }
-
-    - command: "/reboot,/r"
-      then: 
-       if:
-        condition:
-            lambda: return !x.is_first_cmd; #ensure it's not the first cmd after reboot
-        then:
-            switch.turn_on:  restart_switch
-            
-    - command: "/bypass,/b"
-      then: 
-        - lambda: |-    
-            $panelId->alarm_keypress_partition("${accesscode}6#",1);
-
-    #below shows how to send custom and inline_keyboards back to client.
-    - command: "/keyboardtest,/kt"
-      then:
-       - telegram.publish:
-            message: !lambda return "This is a custom keyboard test reply message to "+ x.sender;
-            keyboard: "[[{'text':'/help'},{'text':'/armstay'},{'text':'/disarm'}],[{'text':'/bypass'},{'text':'/status'},{'text':'/notify on'}]]"
-            to: !lambda return x.chat_id;
-
-    - command: "/inlinetest,/it"
-      then:
-       - telegram.publish:
-            message: !lambda return "This is an inline keyboard test reply message to "+ x.sender;
-            inline_keyboard: "[[{'text':'Help','callback_data':'/help'},{'text':'Arm Stay','callback_data':'/armstay'},{'text':'Disarm','callback_data':'/d'}],[{'text':'Bypass All','callback_data':'/b'},{'text':'Status','callback_data':'/s'},{'text':'Notify On','callback_data':'/notify on'}]]"
-            to: !lambda return x.chat_id; 
-            
-    - command: "/removekb,/rkb"
-      then:
-        - telegram.publish:
-              message: "keyboard removed"
-              keyboard: "none" #send none instead of markup to delete a keyboard            
-       
-    - command: "/deletemessage,/dm"
-      then:
-        - telegram.delete_message:
-            message_id: !lambda return x.message_id;
-            chat_id: !lambda return x.chat_id;        
-
+  - source: github://Dilbert66/esphome-components@dev
+    components: [vista_alarm_panel, telegram_bot, web_keypad, mg_lib]  # only the ones you use
+    refresh: 10min  # how often to check for a new version
 ```
 
-To change a message that the bot sent itself, give it a tag and use the tag instead of message_id in telegram.edit_message, telegram.edit_reply_markup or telegram.delete_message. It refers to the last message published with that tag. Tags are lost on reboot.
-```
-        - telegram.publish:
-            tag: door
-            message: "Someone is at the door"
-            inline_keyboard: "[[{'text':'Open','callback_data':'open'}]]"
-        #later
-        - telegram.edit_message:
-            tag: door
-            chat_id: "123455222"
-            message: "The visitor has left" #without inline_keyboard the buttons are removed
+To use your own copy instead, put the component folders in a directory such as `my_components` in your ESPHome directory, and set `source: my_components`.
+
+**Always load `mg_lib` together with `telegram_bot` or `web_keypad`, from the same version.** If you copy files by hand, replace all of these folders at the same time.
+
+If a new version doesn't seem to be used, set `refresh: 0s` and run **Clean Build Files** once.
+
+Complete sample configurations: [VistaAlarm.yaml](https://github.com/Dilbert66/esphome-components/blob/dev/VistaAlarm.yaml) and [DscAlarm.yaml](https://github.com/Dilbert66/esphome-components/blob/dev/DscAlarm.yaml).
+
+## Upgrading from an earlier version
+
+These changes can affect a configuration that already works.
+
+**Telegram bot**
+- Remove `skip_first: true`, and remove `!x.is_first_cmd` from your `/reboot` command. Both make the bot ignore the first command after a boot, and they are no longer needed to prevent a reboot loop.
+- `keep_connection` is now on by default. Set it to `false` if you are short of memory.
+- `stack_size` does nothing and gives a warning. Remove it.
+- `resize_keyboard`, `one_time_keyboard` and `show_alert` now work, so your keyboards and button replies may look different.
+
+**Web keypad**
+- Commands sent by URL must use POST. A GET request gets error 405. Reading a state with GET still works.
+- Requests that come from another website are refused with error 403. If you use a proxy, see [`allowed_origins`](#web-keypad-options).
+- With `encryption: true`, only the page itself can send commands. Scripts and Home Assistant REST calls to the URLs no longer work.
+- The username is now checked too, not only the password.
+
+**Vista**
+- Disarming without a code is refused. Send the code, or set [`require_disarm_code: false`](#vista-alarm-panel).
+- The access code must have 4 digits, and needs quotes if it starts with 0: `"0123"`.
+- `rxpin`, `txpin` and `monitorpin` are required, and addresses and partition numbers outside the valid range stop the build.
+- In the `lrr` messages, new events with codes of 500 and above no longer end in "is Restored". Check automations that look for that text.
+
+**DSC**
+- Trouble menu texts now start with the item number, such as "2 AC Failure". Check automations that compare the whole text.
+- `debounce`, `autopopulate`, `clean_build` and `stack_size` do nothing and give a warning. Remove them.
+
+## Vista alarm panel
+
+The full documentation, with wiring and panel programming, is in the main project: **https://github.com/Dilbert66/esphome-vistaECP**
+
+Recently added or changed:
+
+| Option | Default | Description |
+|---|---|---|
+| `require_disarm_code` | `true` | Refuse a disarm without a code. This applies to Home Assistant, automations and MQTT. With `false`, the stored `accesscode` is used when no code is given. |
+| `accesscode` | none | 4 digits, in quotes. Used for arming when `quickarm` is off. |
+| `auiaddr` | `0` (off) | `0`, `1`, `2`, `5` or `6` |
+
+- Arming without a code still works. A code that isn't 4 digits is refused.
+- Keys sent directly, for example with `alarm_keypress_partition`, go to the panel as they are. `require_disarm_code` doesn't apply to them.
+- The config check warns about partitions without a keypad address, because these don't work.
+- If keys or panel messages are dropped, you now see a warning in the log.
+- Of the custom text options, only `hitstar_text` has an effect at the moment.
+
+## DSC alarm panel
+
+The full documentation, with wiring and all sensors, is in the main project: **https://github.com/Dilbert66/esphome-dsckeybus**
+
+There are two new text sensors, contributed by **canallaman**, who also contributed the trouble menu improvements:
+
+```yaml
+text_sensor:
+  - platform: dsc_alarm_panel
+    id: kp_1
+    name: "Last key partition 1"
+  - platform: dsc_alarm_panel
+    id: kb
+    name: "Wireless keys with low battery"
 ```
 
-Sample telegram publish actions.  message=string or !lambda. 
-```
-  - platform: template
-    id: rdy_1
-    name: "Ready"
-    on_state: 
-      then:
-        - telegram.publish:
-            message: "this is a test message to chat id 123466778" #message.  Can also be a lambda function.
-            to: 123466778 #chat id to send to if not default. Optional. 
-        - telegram.publish:
+- **`kp_1`** shows the arm, disarm and alarm keys pressed on keypads and wireless keys, and is cleared shortly after. It also shows an attempt to arm that the panel refuses, which nothing else reports. The values are `stay`, `away`, `night`, `global_stay`, `global_away`, `wireless_disarm`, `global_disarm`, `fire`, `aux` and `panic`. It covers partition 1 only, and `global_disarm` can also mean the help key for voice prompts.
+- **`kb`** lists the numbers of the wireless keys with a low battery, such as `2,5`.
 
-  - platform: template
-    id: rdy_1
-    name: "Ready"
-    on_state: 
-      then:
-        - lambda: |-
-             webnotify->publish("123466778","The ready light is: " + id(rdy_1).state); #send to a specific id
-             webnotify->publish("The ready light is: " + id(rdy_1).state); #send to default chat id
-       
-```   
-            
-Switches to control bot and notify functions:              
-```             
-             
- switch:              
-    name: enable Bot
-    restore_mode: RESTORE_DEFAULT_ON    
-    lambda: |-
-      return webnotify->get_bot_status();
-    turn_on_action:
-      - lambda: |-
-          webnotify->set_bot_enable(true);
-    turn_off_action:
-      - lambda: |-
-          webnotify->set_bot_enable(false); 
+| Option | Default | Allowed values |
+|---|---|---|
+| `maxzones` | `32` | 1 to 64 |
+| `defaultpartition` | `1` | 1 to 8 on the ESP32, 1 to 4 on other chips |
+| `dscdebuglevel` | `0` | 0 to 4 |
 
-  - platform: template
-    name: enable Notify
-    restore_mode: RESTORE_DEFAULT_ON    
-    lambda: |-
-      return webnotify->get_send_status();
-    turn_on_action:
-      - lambda: |-
-          webnotify->set_send_enable(true);
-    turn_off_action:
-      - lambda: |-
-          webnotify->set_send_enable(false);  
-    
- ```   
-Example below of using a text field to populate the chat_id field. You can then set it from the web or HA. The value will be stored in flash;
-Use this entry for the telegram chat_id:
-  chat_id: !lambda 'return id(chatidtext).state;'
-```
-text:
-  - platform: template
-    id: chatidtext
-    name: "set_chat_id"
-    mode: text
-    initial_value: "xxxxxxxxxx"
-    restore_value: true
-    optimistic: true
-    set_action: 
-       - lambda: |-
-          webnotify->set_chat_id(std::string(x));
-          ESP_LOGD("test","set chat id to %s",std::string(x).c_str());
-```
+> **Note:** keys sent while the panel is offline are refused and logged, not sent later. This includes panic and fire.
+
+## Telegram bot
+
+This component is a Telegram bot that runs on the device itself. You can send commands to your ESPHome device and receive its status messages from anywhere, over a secure connection, without a home automation system or any other server. I use it as part of a standalone alarm system: one ESP32 is enough to control a legacy panel remotely.
+
+The bot keeps a connection to Telegram open and waits for messages, so commands arrive right away and nothing has to be opened on your router. This doesn't block your other components, except for the encrypted handshake when a connection is opened (about 0.7 seconds on an ESP32-C6).
+
+The ESP8266 isn't supported, because it has too little memory for secure connections.
 
 ![telegram](https://github.com/Dilbert66/esphome-components/assets/7193213/e890cceb-b76f-42df-83b9-b78a5f160bb7)
 
-# ESP32 Web Keypad custom component. 
+### 1. Create the bot
 
-This is the web server component adapted to include a virtual keypad for each partition of your alarm system via a web page as well providing all sensor statuses as usual. You can configure all buttons and keys using a config file. I’ve provided an example yaml file in my components directory. Just configure the yaml as usual for your system. There is an added section called web_keypad: for this new feature. 
+1. Start a conversation with [@BotFather](https://telegram.me/botfather) and send `/newbot`.
+2. Copy the bot token. This is your `bot_id`. Keep it secret: anyone who has it controls the bot.
+3. Open a conversation with your new bot and press **Start**. A bot can't write to you before that.
 
-You don’t need to configure anything by default. Just add the section as is also insuring that “web_keypad” and "mg_lib" are also listed in the external_components section above. All code and config files will be retrieved automatically from my repository and compiled in. You can modify the files to your liking after if needed.
+### 2. Find your chat id
 
-What this accomplishes is that you can now run this esphome component as a standalone system to provide a virtual keypad and monitor your panel without home assistant. You can disable the api and mqtt section if you want. You can also just enable mqtt and use it with a non home assistant infrastructure and still have a virtual keypad. As usual, this program is still in development so bugs most likely still lurk around. 
+1. Start a conversation with [@myidbot](https://telegram.me/myidbot) and send `/getid`.
+2. Copy the number it shows. This is your `chat_id`, and also your user id for `allowed_user_ids`.
 
-As an added bonus, the component also provides end to end encryption for all browser traffic using  AES256 encryption with SHA256HMAC message authentication.  The user name and passwords  are used to create a unique key for the encryption.  The same key is also used for authentication.   Alternatively, you can use simple digest authentication (no data encryption) if that's all you need.  Why use AES, well using standard TLS based https encryption is way too resource hungry on embedded devices. It's overkill for this application as well.
+To use a **group**, create one and add your bot and the people who may use it. Then add @getidsbot to the group and copy the `id` shown under "This Chat". Group ids start with a minus sign.
 
-Please note that this app is using the mongoose.ws web application library instead of the ESPasyncwebserver.   I was having way too many heap crashes and instabilities with it.  Also , it's memory footprint was way too big.  The moogoose library is small and fast as well as being non-blocking.
+You can also find both ids without another bot: when a message is refused, the ESPHome log shows the chat id or user id it came from.
+
+### 3. Add it to your configuration
+
+This is all you need for a bot that receives commands and sends messages:
+
+```yaml
+external_components:
+  - source: github://Dilbert66/esphome-components@dev
+    components: [telegram_bot, mg_lib]
+    refresh: 10min
+
+telegram_bot:
+  id: webnotify
+  bot_id: !secret telegram_bot_token
+  chat_id: "123455222"   # default chat to send to, may also send commands
+  bot_enable: true       # receive commands
+  on_message:
+    - command: "/hello"
+      then:
+        - telegram.publish:
+            to: !lambda return x.chat_id;
+            message: !lambda return "Hello " + x.sender;
 ```
 
-external_components:
-  - source: github://Dilbert66/esphome-components@dev #uncomment to use github repository version
-  #- source:  my_components #uncomment to use alocal directory  called "my_components"
-    components: [web_keypad,mg_lib,dsc_alarm_panel (or vista_alarm_panel)] #components to load
-    refresh: 10min  #frequency to check for new versions
+### Telegram options
 
+| Option | Default | Description |
+|---|---|---|
+| `bot_id` | required | Bot token from BotFather. Text or lambda. |
+| `chat_id` | required | Default chat or group to send to, in quotes. It may also send commands. Text or lambda. |
+| `bot_enable` | `false` | Receive commands. With `false` you can only send messages. |
+| `send_enable` | `true` | Send messages. With `false` only messages with `force: true` go out. |
+| `allowed_chat_ids` | | More chats or groups that may send commands, in quotes. `"*"` allows every chat. |
+| `allowed_user_ids` | | Only these users may send commands, in any chat, including private ones. Numeric user ids, so include your own. |
+| `on_message` | | What to do with received messages, see [below](#receiving-commands). |
+| `keep_connection` | `true` | Keep a second connection open for sending. Messages go out faster and without blocking the main loop, but it uses more memory. |
+| `tls_dynamic_buffer` | `true` | ESP32 only: use the secure connection buffers only while data is sent or received. Saves about 21 KB of memory per open connection. |
+| `verify_ssl` | `true` | Check that the server really is Telegram. `false` saves about 22 KB of flash on the ESP32, but anyone controlling the network can then read your bot token and send fake commands. |
+| `bot_name` | automatic | Username of the bot. It is read from Telegram, so you normally don't need it. |
+| `skip_first` | `false` | Ignore the first command after a boot. No longer needed. |
+
+**Who can send commands.** Everyone in an allowed chat can, unless you set `allowed_user_ids`. For an alarm system, set it if you use a group. With `allowed_chat_ids: "*"` and no `allowed_user_ids`, anyone who finds your bot can control it.
+
+**Memory.** With `keep_connection: true` the bot has two secure connections open, otherwise one. If you run out of memory, set `keep_connection: false` first. To see how much is free on your device, add the [debug sensor](https://esphome.io/components/debug/) with `free` and `block`.
+<!-- Alain: put your own "Heap Free" readings here, for example with and without keep_connection. The old figures (46K, plus 27K for keep_connection) were from before tls_dynamic_buffer. -->
+
+**`tls_dynamic_buffer` applies to the whole device**, so also to other secure connections such as `http_request`. A value for `CONFIG_MBEDTLS_DYNAMIC_BUFFER` in your own `sdkconfig_options` takes priority. It stays off when it can't be combined with other settings, for example with OpenThread.
+
+### Receiving commands
+
+Each entry under `on_message` reacts to one kind of message:
+
+| Trigger | Reacts to |
+|---|---|
+| `command: "/arm,/a"` | Messages that start with `/`. Text after the first space goes into `x.args`. |
+| `text: "hello"` | Other messages with exactly this text |
+| `callback: "arm_stay"` | A press on an inline button with this `callback_data` |
+
+Separate alternatives with commas, and use `"*"` to accept everything of that kind. Capitals matter. Use one trigger per entry.
+
+The message is available in lambdas as `x`:
+
+| Field | Content |
+|---|---|
+| `x.cmd` | The command, such as `/keys` |
+| `x.args` | The text after the command |
+| `x.text` | The message text, or the `callback_data` of a button. If a command has arguments, only the arguments. |
+| `x.chat_id` | Chat or group it came from. Use it to reply. |
+| `x.sender` | Telegram username of the sender (`null` if they don't have one) |
+| `x.sender_id` | Numeric user id of the sender |
+| `x.date` | Time of the message, in seconds since 1970 (Unix time). For a button, the time of the message it belongs to. |
+| `x.message_id` | Id of the message, for edits and deletes |
+| `x.is_callback` | `true` for a button press |
+| `x.callback_id` | Id of the button press, for `telegram.answer_callback` |
+| `x.is_first_cmd` | `true` for the first message after a boot |
+
+A command runs only after Telegram has confirmed that it won't send it again. A `/reboot` command therefore can't cause a reboot loop.
+
+### Sending messages
+
+```yaml
+binary_sensor:
+  - platform: gpio
+    id: front_door
+    name: "Front door"
+    pin: GPIO27
+    on_state:
+      then:
+        - telegram.publish:
+            message: !lambda |-
+              return std::string("The front door is ") + (x ? "open" : "closed");
+```
+
+All actions. Those in **bold** are required:
+
+| Action | Options |
+|---|---|
+| `telegram.publish` | **`message`**, `to` (default: your `chat_id`), `title`, `parse_mode`, `keyboard`, `inline_keyboard`, `reply_markup`, `resize_keyboard`, `one_time_keyboard`, `disable_notification`, `disable_web_page_preview`, `force`, `tag` |
+| `telegram.answer_callback` | **`callback_query_id`**, **`message`**, `show_alert` (show a dialog instead of a short notice), `url`, `cache_time` |
+| `telegram.edit_message` | **`chat_id`**, **`message`**, **`message_id` or `tag`**, `title`, `parse_mode`, `inline_keyboard`, `disable_web_page_preview` |
+| `telegram.edit_reply_markup` | **`message_id` or `tag`**, `chat_id` (default: your `chat_id`), `inline_keyboard` |
+| `telegram.delete_message` | **`chat_id`**, **`message_id` or `tag`** |
+
+Every value can be text or a `!lambda`.
+
+In a lambda you can also send with `publish()`:
+
+```cpp
+id(webnotify).publish("Sent to the default chat");
+id(webnotify).publish(x.chat_id, "Sent to this chat");
+id(webnotify).publish(x.chat_id, "Sent even when sending is turned off", true);
+```
+
+**Formatting.** `publish()` in a lambda uses HTML formatting, so `<b>text</b>` is bold. The `telegram.publish` action sends plain text unless you set `parse_mode: "html"`. If Telegram can't read the formatting, the message is sent once more as plain text, with any tags visible.
+
+**When something goes wrong.** Up to 20 messages wait in a queue. If it is full, the oldest one is dropped, with a warning in the log. If Telegram says you send too much, the bot waits as long as it asks and then continues. Commands still run meanwhile.
+
+### Keyboards and buttons
+
+There are two kinds:
+
+- **`keyboard`** replaces the phone's keyboard with your own keys. A key sends its text as a normal message, so it can run a `command`. Use `keyboard: "none"` to remove it.
+- **`inline_keyboard`** puts buttons under the message. A button doesn't send a message, so it needs its own `callback` entry. Answer each press with `telegram.answer_callback`, otherwise the button keeps showing that it is busy.
+
+```yaml
+telegram_bot:
+  # ...
+  on_message:
+    - command: "/keyboard"
+      then:
+        - telegram.publish:
+            to: !lambda return x.chat_id;
+            message: "Choose a command"
+            keyboard: "[[{'text':'/help'},{'text':'/armstay'}],[{'text':'/status'},{'text':'/notify on'}]]"
+            resize_keyboard: true
+
+    - command: "/removekeyboard"
+      then:
+        - telegram.publish:
+            to: !lambda return x.chat_id;
+            message: "Keyboard removed"
+            keyboard: "none"
+
+    - command: "/buttons"
+      then:
+        - telegram.publish:
+            to: !lambda return x.chat_id;
+            message: "Choose an action"
+            inline_keyboard: "[[{'text':'Arm stay','callback_data':'arm_stay'},{'text':'Bypass all','callback_data':'bypass'}]]"
+
+    - callback: "arm_stay"
+      then:
+        - telegram.answer_callback:
+            callback_query_id: !lambda return x.callback_id;
+            message: "Arming"
+            show_alert: true
+        # add your own action here
+```
+
+### Changing or deleting a message
+
+Give a message a `tag`, then use that tag to edit or delete it later. It refers to the last message sent with that tag. Tags are lost on a reboot.
+
+```yaml
+script:
+  - id: visitor_arrived
+    then:
+      - telegram.publish:
+          tag: door
+          message: "Someone is at the door"
+          inline_keyboard: "[[{'text':'Open','callback_data':'open'}]]"
+
+  - id: visitor_left
+    then:
+      - telegram.edit_message:
+          tag: door
+          chat_id: "123455222"
+          message: "The visitor has left"  # without inline_keyboard the buttons are removed
+```
+
+To delete the message that contained a command, use its id:
+
+```yaml
+    - command: "/deletemessage"
+      then:
+        - telegram.delete_message:
+            chat_id: !lambda return x.chat_id;
+            message_id: !lambda return x.message_id;
+```
+
+### Complete example for an alarm panel
+
+This example is for a Vista 20 panel and uses the names from [VistaAlarm.yaml](https://github.com/Dilbert66/esphome-components/blob/dev/VistaAlarm.yaml): `$panelId`, `${accesscode}`, `ss_1` and `restart_switch`. DSC panels use other key sequences, and `ps_1` instead of `ss_1`.
+
+```yaml
+telegram_bot:
+  id: webnotify
+  bot_id: !secret telegram_bot_token
+  chat_id: "123455222"
+  bot_enable: true
+  allowed_chat_ids:
+    - "-2255221"          # a group
+  allowed_user_ids:       # only these people can send commands
+    - "123455222"
+    - "12345522"
+  on_message:
+    - command: "/help,/h"
+      then:
+        - telegram.publish:
+            to: !lambda return x.chat_id;
+            message: "Commands:\n/status - system status\n/armstay - arm stay\n/disarm - disarm\n/bypass - bypass open zones\n/keys <keys> - send keys to the panel\n/notify <on|off> - turn messages on or off\n/reboot - restart the device"
+
+    - command: "/status,/s"
+      then:
+        - lambda: |-
+            std::string notify = id(webnotify).get_send_status() ? "on" : "off";
+            id(webnotify).publish(x.chat_id, "System state is " + id(ss_1).state + "\nNotify is " + notify, true);
+
+    - command: "/armstay,/a"
+      then:
+        - lambda: |-
+            id($panelId).alarm_keypress_partition("${accesscode}3", 1);
+
+    - command: "/disarm,/d"
+      then:
+        - lambda: |-
+            id($panelId).alarm_keypress_partition("${accesscode}1", 1);
+
+    - command: "/bypass,/b"
+      then:
+        - lambda: |-
+            id($panelId).alarm_keypress_partition("${accesscode}6#", 1);
+
+    - command: "/keys,/k"
+      then:
+        - lambda: |-
+            id($panelId).alarm_keypress_partition(x.args, 1);
+
+    - command: "/notify,/n"
+      then:
+        - lambda: |-
+            bool on = x.args == "on";
+            id(webnotify).set_send_enable(on);
+            id(webnotify).publish(x.chat_id, on ? "Notify is on" : "Notify is off", true);
+
+    - command: "/reboot,/r"
+      then:
+        - switch.turn_on: restart_switch
+```
+
+### Switches for the bot and for messages
+
+Use these to turn the bot or its messages on and off from Home Assistant or the web keypad:
+
+```yaml
+switch:
+  - platform: template
+    name: "Enable bot"
+    restore_mode: RESTORE_DEFAULT_ON
+    lambda: return id(webnotify).get_bot_status();
+    turn_on_action:
+      - lambda: id(webnotify).set_bot_enable(true);
+    turn_off_action:
+      - lambda: id(webnotify).set_bot_enable(false);
+
+  - platform: template
+    name: "Enable notify"
+    restore_mode: RESTORE_DEFAULT_ON
+    lambda: return id(webnotify).get_send_status();
+    turn_on_action:
+      - lambda: id(webnotify).set_send_enable(true);
+    turn_off_action:
+      - lambda: id(webnotify).set_send_enable(false);
+```
+
+### Setting the chat id from a web page or Home Assistant
+
+This text field stores the chat id in flash, so you can change it without compiling:
+
+```yaml
+text:
+  - platform: template
+    id: chatidtext
+    name: "Telegram chat id"
+    mode: text
+    initial_value: "123455222"
+    restore_value: true
+    optimistic: true
+    set_action:
+      - lambda: id(webnotify).set_chat_id(std::string(x));
+
+telegram_bot:
+  id: webnotify
+  bot_id: !secret telegram_bot_token
+  chat_id: !lambda return id(chatidtext).state;
+```
+
+A new chat id may send commands right away. The previous one can also still do so until the next reboot.
+
+## Web keypad
+
+This is a web server with a virtual keypad for each partition of your alarm system, next to all your sensors. You can use it without Home Assistant: remove `api:` and `mqtt:` if you don't need them.
+
+- The page is downloaded when you compile and stored on the device, so it works without internet access.
+- You can change all keys, buttons, labels and colors with a layout file.
+- It can encrypt the traffic between the browser and the device (AES-256 with HMAC-SHA256) without the memory that HTTPS would need.
+
+It uses the [mongoose](https://mongoose.ws) library instead of ESPAsyncWebServer, because that one often ran out of memory and crashed under heavy traffic.
+
+```yaml
+external_components:
+  - source: github://Dilbert66/esphome-components@dev
+    components: [vista_alarm_panel, web_keypad, mg_lib]  # or dsc_alarm_panel
+    refresh: 10min
 
 web_keypad:
-  port: 80  
-  partitions: 1
-  log: false
-  auth:
-    username: test
-    password: test
-    encryption: true
+  port: 80
+  partitions: 1       # number of keypads to show
   version: 3
-  config_url: https://dilbert66.github.io/config_files/config_dsc.yml
+  auth:
+    username: !secret web_username
+    password: !secret web_password
+    encryption: true
+  config_url: https://dilbert66.github.io/config_files/config_vista.yml
   js_url: https://dilbert66.github.io/js_files/www_v3.js
-  #js_local: ./www_v3.js    
-  #config_local: ./config_dsc.yml  
-  #sample sorting groups for version 3.  See ESphome sorting groups documentations for the web server component
+```
+
+Your alarm panel configuration goes next to this. The sample files show both together:
+
+| | Vista | DSC |
+|---|---|---|
+| Sample configuration | [VistaAlarm.yaml](https://github.com/Dilbert66/esphome-components/blob/dev/VistaAlarm.yaml) | [DscAlarm.yaml](https://github.com/Dilbert66/esphome-components/blob/dev/DscAlarm.yaml) |
+| `config_url` | https://dilbert66.github.io/config_files/config_vista.yml | https://dilbert66.github.io/config_files/config_dsc.yml |
+| `js_url` | https://dilbert66.github.io/js_files/www_v3.js | https://dilbert66.github.io/js_files/www_v3.js |
+
+For DSC there is also a page with its own keypad style. Use these two files together:
+- `config_url`: https://dilbert66.github.io/config_files/config_v3_dsc_new.yml
+- `js_url`: https://dilbert66.github.io/js_files/www_v3_dsc.js
+
+DSC:
+
+![image](https://github.com/user-attachments/assets/da23c0f6-5d6c-4ce1-aa0c-bcf3e46c1324)
+
+Vista:
+
+![image](https://github.com/user-attachments/assets/2d5066a2-c0e8-4475-8181-ebfc83d4823a)
+
+### Web keypad options
+
+| Option | Default | Description |
+|---|---|---|
+| `port` | `80` | Port of the web page |
+| `version` | `2` | Page style, `2` or `3`. Sorting groups need `3`. |
+| `partitions` | `1` | Number of keypads to show |
+| `show_keypad` | `true` | Show the keypad |
+| `auth` | none | `username`, `password` and `encryption`, see [below](#login-and-encryption) |
+| `config_url`, `config_local` | none | Keypad layout, from a URL or a file in your ESPHome directory |
+| `js_url`, `js_local` | page for `version` | The page itself, from a URL or a file |
+| `local` | `true` | Store the page on the device. With `false` the browser loads it from `js_url`, which needs internet access. |
+| `css_url`, `css_include` | none | Extra style sheet, from a URL or a file |
+| `sorting_groups` | none | Groups for your sensors, see [below](#sorting-groups) |
+| `log` | `false` | Show the ESPHome log on the page |
+| `ota` | `false` | Allow firmware uploads on the page. Needs an `ota:` section. With `auth`, the browser asks for the login. The file itself isn't encrypted. |
+| `include_internal` | `false` | Also show internal entities |
+| `allowed_origins` | none | Other web addresses that may send requests to the device, such as `https://alarm.example.com` for a proxy. No slash at the end. `"*"` turns this check off. |
+| `idle_timeout` | `0s` on the ESP32, `5s` on other chips | Close unused connections after this time, at most `60s`. `0s` means never. |
+| `enable_private_network_access` | `true` | Let a page from a public website access the device, if the browser asks for this |
+| `service_lambda` | none | Your own code for key presses, for use without the Vista or DSC component. It receives `keys` and `partition`. |
+
+`certificate`, `certificate_key` and `stack_size` are accepted but do nothing.
+
+The number of pages open at the same time is limited to 3 on the ESP8266 and 4 on the RP2040. One more page shows "Too many open pages", and opens by itself once another one is closed. The ESP32 has no fixed limit.
+
+### Login and encryption
+
+Without `auth`, anyone on your network can use the keypad. There are two kinds of login:
+
+| | `encryption: true` | `encryption: false` (default) |
+|---|---|---|
+| Login | On the page | Login window of the browser (digest authentication) |
+| Data | Sensor states, commands and keys are encrypted | Readable by others on the network |
+| Commands by URL | Not possible | Possible, see below |
+
+The password itself is never sent, with either kind. The encryption key is made from your username and password, so choose a long password.
+
+### Sending commands by URL
+
+Without encryption, scripts can send commands too. Use POST, for example to send keys to partition 1:
+
+```bash
+curl --digest -u username:password -d "" "http://192.168.1.50/alarm_panel/alarm_panel/set?keys=12343&partition=1"
+```
+
+### Sorting groups
+
+With `version: 3` you can group the sensors on the page:
+
+```yaml
+web_keypad:
+  # ...
+  version: 3
   sorting_groups:
     - id: zones
       name: "Zones"
@@ -311,33 +534,23 @@ web_keypad:
     - id: partition1
       name: "Partition 1"
       sorting_weight: -3
-    - id: partition2
-      name: "Partition 2"
-      sorting_weight: -2
-    - id: partition3
-      name: "Partition 3"
-      sorting_weight: -1
 
-#Include the  alarm panel configuration for your DSC or Vista panels
-
+binary_sensor:
+  - platform: vista_alarm_panel  # or dsc_alarm_panel
+    id: z1
+    name: "Front door"
+    web_keypad:
+      sorting_group_id: zones
+      sorting_weight: 1
 ```
 
-### DSC example
-- web keypad config file: https://dilbert66.github.io/config_files/config_v3_dsc_new.yml
-- web keypad js file: https://dilbert66.github.io/config_files/www_v3_dsc.js
-- DSC sample main config file:  https://github.com/Dilbert66/esphome-components/blob/dev/DscAlarm.yaml
-   
-![image](https://github.com/user-attachments/assets/da23c0f6-5d6c-4ce1-aa0c-bcf3e46c1324)
+Lower weights come first. This works for the sensors of the Vista and DSC components.
 
-### Vista example
-- config file: https://dilbert66.github.io/config_files/config_vista.yml
-- js file: https://dilbert66.github.io/config_files/www_v3.js
-- Vista sample main config file: https://github.com/Dilbert66/esphome-components/blob/dev/VistaAlarm.yaml
+## License
 
-![image](https://github.com/user-attachments/assets/2d5066a2-c0e8-4475-8181-ebfc83d4823a)
+This project is licensed under the `Lesser General Public License` version `2.1`, or (at your option) any later version, as per its use of other libraries and code. Please see [`COPYING.LESSER`](COPYING.LESSER) for more information.
 
-
-This project is licensed under the `Lesser General Public License` version `2.1`, or (at your option) any later version as per it's use of other libraries and code. Please see `COPYING.LESSER` for more information.
 If you like this project and wish to supplement my coffee intake, please click the button below to donate! Thank you!
 
 [!["Buy Me A Coffee"](https://www.buymeacoffee.com/assets/img/custom_images/orange_img.png)](https://www.buymeacoffee.com/Dilbert66)
+
