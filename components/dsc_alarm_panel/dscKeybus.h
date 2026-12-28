@@ -275,10 +275,11 @@ class dscKeybusInterface
 {
 
 public:
-#if defined(USE_ESP_IDF)
-  unsigned long millis() { return esp_timer_get_time() / 1000; }
+#if defined(USE_ESP_IDF) || defined(ESP32)
+  // The interrupts use these. Arduino's own versions are in flash, so they can't run while the flash is being written.
+  unsigned long IRAM_ATTR millis() { return esp_timer_get_time() / 1000; }
 
-  unsigned long micros() { return esp_timer_get_time(); }
+  unsigned long IRAM_ATTR micros() { return esp_timer_get_time(); }
 
 #endif
   // Initializes writes as disabled by default
