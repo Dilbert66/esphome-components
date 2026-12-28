@@ -10,7 +10,7 @@ Components to connect an alarm panel to [ESPHome](https://esphome.io), control i
 | [`web_keypad`](#web-keypad) | Web page with a virtual keypad and all your sensors | 2026.8.0 or newer | ESP32 recommended, ESP8266 and RP2040 with fewer open pages |
 | `mg_lib` | Network library that `telegram_bot` and `web_keypad` need | | |
 
-**Contents:** [Installation](#installation) · [Upgrading](#upgrading-from-an-earlier-version) · [Vista](#vista-alarm-panel) · [DSC](#dsc-alarm-panel) · [Telegram bot](#telegram-bot) · [Web keypad](#web-keypad) · [License](#license)
+**Contents:** [Installation](#installation) · [Upgrading](#upgrading-from-an-earlier-version) · [GPIO sensors](#gpio-sensors-on-the-esp32) · [Vista](#vista-alarm-panel) · [DSC](#dsc-alarm-panel) · [Telegram bot](#telegram-bot) · [Web keypad](#web-keypad) · [License](#license)
 
 ## Installation
 
@@ -56,6 +56,22 @@ These changes can affect a configuration that already works.
 **DSC**
 - Trouble menu texts now start with the item number, such as "2 AC Failure". Check automations that compare the whole text.
 - `debounce`, `autopopulate`, `clean_build` and `stack_size` do nothing and give a warning. Remove them.
+
+## GPIO sensors on the ESP32
+
+If you connect your own sensors to the same ESP32 as the panel, add `use_interrupt: false` to each `gpio` binary sensor:
+
+```yaml
+binary_sensor:
+  - platform: gpio
+    name: "Window"
+    pin: GPIO05
+    use_interrupt: false
+```
+
+Both panel components keep reading the panel while the ESP32 writes to its flash, for example when it saves a setting. A `gpio` sensor that uses an interrupt prevents this. Everything still works, but a panel message can then be missed or garbled during a write. With `use_interrupt: false`, ESPHome checks the pin regularly instead, which is fast enough for doors, windows and motion sensors.
+
+With the DSC component and the Arduino framework, also set `use_esp_idf_timer: true` under `dsc_alarm_panel`. ESP-IDF doesn't need this. The ESP8266 and RP2040 need neither.
 
 ## Vista alarm panel
 
