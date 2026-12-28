@@ -109,323 +109,275 @@ bool dscKeybusInterface::setTime(unsigned int year, byte month, byte day, byte h
 }
 
 // Processes status commands: 0x05 (Partitions 1-4) and 0x1B (Partitions 5-8)
+// Each partition has 2 bytes: its status lights, followed by its status message.
 void dscKeybusInterface::processPanelStatus()
 {
-  // Trouble status
-  if (panelData[3] <= DSC_MSG_ZONES_OPEN)
-  { //ignore statuses if backlight bit not on
-    if (bitRead(panelData[2], 4))
-      trouble = true;
-    else
-      trouble = false;
-    if (trouble != previousTrouble)
-    {
-      previousTrouble = trouble;
-      troubleChanged = true;
-      if (!pauseStatus)
-        statusChanged = true;
-    }
-  }
+  processTroubleStatus();
 
   // Sets partition counts based on the status command and generation of panel
   byte partitionStart = 0;
   byte partitionCount = 0;
   if (panelData[0] == DSC_CMD_STATUS)
-  {
-    partitionStart = 0;
-    if (keybusVersion1)
-      partitionCount = 2; // Handles earlier panels that support up to 2 partitions
-    else
-      partitionCount = 4;
-    if (dscPartitions < partitionCount)
-      partitionCount = dscPartitions;
-  }
+    partitionCount = keybusVersion1 ? 2 : 4; // Handles earlier panels that support up to 2 partitions
   else if (dscPartitions > 4 && panelData[0] == DSC_CMD_STATUS_P5_8)
   {
     partitionStart = 4;
     partitionCount = 8;
-    if (dscPartitions < partitionCount)
-      partitionCount = dscPartitions;
   }
+  if (dscPartitions < partitionCount)
+    partitionCount = dscPartitions;
 
-  // Sets status per partition
   for (byte partitionIndex = partitionStart; partitionIndex < partitionCount; partitionIndex++)
   {
-    byte statusByte, messageByte;
-    if (partitionIndex < 4)
+    const byte statusByte = (partitionIndex - partitionStart) * 2 + 2;
+    processPartitionStatus(partitionIndex, panelData[statusByte], panelData[statusByte + 1]);
+  }
+}
+
+// Trouble light, read from partition 1. Ignored if its backlight bit isn't on.
+void dscKeybusInterface::processTroubleStatus()
+{
+  if (panelData[3] > DSC_MSG_ZONES_OPEN)
+    return;
+
+  trouble = bitRead(panelData[2], 4);
+  if (trouble != previousTrouble)
+  {
+    previousTrouble = trouble;
+    troubleChanged = true;
+    if (!pauseStatus)
+      statusChanged = true;
+  }
+}
+
+// Stores the lights and the message of one partition, and updates its state
+void dscKeybusInterface::processPartitionStatus(byte partitionIndex, byte statusLights, byte message)
+{
+  processDisabledStatus(partitionIndex, message == DSC_MSG_PARTITION_DISABLED);
+
+  lights[partitionIndex] = statusLights;
+  if (lights[partitionIndex] != previousLights[partitionIndex])
+  {
+    previousLights[partitionIndex] = lights[partitionIndex];
+    if (!pauseStatus)
+      statusChanged = true;
+  }
+
+  status[partitionIndex] = message;
+  if (status[partitionIndex] != previousStatus[partitionIndex])
+  {
+    previousStatus[partitionIndex] = status[partitionIndex];
+    if (!pauseStatus)
+      statusChanged = true;
+  }
+
+  if (message < DSC_MSG_FIRST_INTERMITTENT) // Ignores fire light status in intermittent states
+    processFireStatus(partitionIndex, bitRead(statusLights, 6));
+
+  processPartitionMessage(partitionIndex, message);
+}
+
+void dscKeybusInterface::processDisabledStatus(byte partitionIndex, bool status)
+{
+  if (status)
+    processReadyStatus(partitionIndex, false);
+
+  disabled[partitionIndex] = status;
+  if (disabled[partitionIndex] != previousDisabled[partitionIndex])
+  {
+    previousDisabled[partitionIndex] = disabled[partitionIndex];
+    disabledChanged[partitionIndex] = true;
+    if (!pauseStatus)
+      statusChanged = true;
+  }
+}
+
+void dscKeybusInterface::processFireStatus(byte partitionIndex, bool status)
+{
+  fire[partitionIndex] = status;
+  if (fire[partitionIndex] != previousFire[partitionIndex])
+  {
+    previousFire[partitionIndex] = fire[partitionIndex];
+    fireChanged[partitionIndex] = true;
+    if (!pauseStatus)
+      statusChanged = true;
+  }
+}
+
+// Updates the state of a partition from its status message
+void dscKeybusInterface::processPartitionMessage(byte partitionIndex, byte message)
+{
+  switch (message)
+  {
+  case DSC_MSG_READY:
+  case DSC_MSG_STAY_AWAY_ZONES_OPEN: processMessageReady(partitionIndex); break;
+
+  case DSC_MSG_ZONES_OPEN: processMessageZonesOpen(partitionIndex); break;
+
+  case DSC_MSG_ARMED_STAY:
+  case DSC_MSG_ARMED_AWAY: processMessageArmed(partitionIndex, message == DSC_MSG_ARMED_STAY); break;
+
+  case DSC_MSG_ARMED_STAY_NO_ENTRY_DELAY:
+  case DSC_MSG_ARMED_AWAY_NO_ENTRY_DELAY:
+    processMessageArmedNoEntryDelay(partitionIndex, message == DSC_MSG_ARMED_STAY_NO_ENTRY_DELAY);
+    break;
+
+  case DSC_MSG_EXIT_DELAY: processMessageExitDelay(partitionIndex); break;
+
+  case DSC_MSG_ARMING_NO_ENTRY_DELAY:
+    processReadyStatus(partitionIndex, true);
+    exitState[partitionIndex] = DSC_EXIT_NO_ENTRY_DELAY;
+    break;
+
+  case DSC_MSG_ARMING_BYPASSED_ZONES: processReadyStatus(partitionIndex, true); break;
+
+  case DSC_MSG_ENTRY_DELAY:
+    processReadyStatus(partitionIndex, false);
+    processEntryDelayStatus(partitionIndex, true);
+    break;
+
+  case DSC_MSG_ALARM:
+    processReadyStatus(partitionIndex, false);
+    processEntryDelayStatus(partitionIndex, false);
+    processAlarmStatus(partitionIndex, true);
+    break;
+
+  case DSC_MSG_DISARMED_ALARM_MEMORY:
+  case DSC_MSG_DISARMED: processMessageDisarmed(partitionIndex, message == DSC_MSG_DISARMED); break;
+
+  case DSC_MSG_INVALID_ACCESS_CODE:
+    if (!armed[partitionIndex])
+      processReadyStatus(partitionIndex, true);
+    break;
+
+  case DSC_MSG_ENTER_ACCESS_CODE: processMessageEnterAccessCode(partitionIndex); break;
+
+  default: processReadyStatus(partitionIndex, false); break; // Menus, prompts and programming
+  }
+}
+
+void dscKeybusInterface::processMessageReady(byte partitionIndex)
+{
+  processReadyStatus(partitionIndex, true);
+  processEntryDelayStatus(partitionIndex, false);
+  processExitDelayStatus(partitionIndex, false);
+
+  armedStay[partitionIndex] = false;
+  armedAway[partitionIndex] = false;
+  armed[partitionIndex] = false;
+  if (armed[partitionIndex] != previousArmed[partitionIndex])
+  {
+    previousArmed[partitionIndex] = armed[partitionIndex];
+    armedChanged[partitionIndex] = true;
+    if (!pauseStatus)
+      statusChanged = true;
+  }
+
+  processAlarmStatus(partitionIndex, false);
+}
+
+// Unlike processMessageReady(), this doesn't set armedChanged
+void dscKeybusInterface::processMessageZonesOpen(byte partitionIndex)
+{
+  armedStay[partitionIndex] = false;
+  armedAway[partitionIndex] = false;
+  armed[partitionIndex] = false;
+  processAlarmStatus(partitionIndex, false);
+  processExitDelayStatus(partitionIndex, false);
+  processReadyStatus(partitionIndex, false);
+  processEntryDelayStatus(partitionIndex, false);
+}
+
+void dscKeybusInterface::processMessageArmed(byte partitionIndex, bool stay)
+{
+  writeAccessCode[partitionIndex] = false;
+
+  armedStay[partitionIndex] = stay;
+  armedAway[partitionIndex] = !stay;
+  armed[partitionIndex] = true;
+  if (armed[partitionIndex] != previousArmed[partitionIndex] ||
+      armedStay[partitionIndex] != previousArmedStay[partitionIndex])
+  {
+    previousArmed[partitionIndex] = armed[partitionIndex];
+    previousArmedStay[partitionIndex] = armedStay[partitionIndex];
+    armedChanged[partitionIndex] = true;
+    if (!pauseStatus)
+      statusChanged = true;
+  }
+
+  processReadyStatus(partitionIndex, false);
+  processExitDelayStatus(partitionIndex, false);
+  exitState[partitionIndex] = 0;
+  processEntryDelayStatus(partitionIndex, false);
+}
+
+void dscKeybusInterface::processMessageArmedNoEntryDelay(byte partitionIndex, bool stay)
+{
+  armed[partitionIndex] = true;
+
+  // Sets an armed mode if not already set, used if interface is initialized while the panel is armed
+  if (!armedStay[partitionIndex] && !armedAway[partitionIndex])
+  {
+    if (stay)
     {
-      statusByte = (partitionIndex * 2) + 2;
-      messageByte = (partitionIndex * 2) + 3;
+      armedStay[partitionIndex] = true;
+      previousArmedStay[partitionIndex] = armedStay[partitionIndex];
     }
     else
-    {
-      statusByte = ((partitionIndex - 4) * 2) + 2;
-      messageByte = ((partitionIndex - 4) * 2) + 3;
-    }
+      armedAway[partitionIndex] = true;
+  }
 
-    // Partition disabled status
-    if (panelData[messageByte] == DSC_MSG_PARTITION_DISABLED)
+  processNoEntryDelayStatus(partitionIndex, true);
+  processReadyStatus(partitionIndex, false);
+}
+
+void dscKeybusInterface::processMessageExitDelay(byte partitionIndex)
+{
+  writeAccessCode[partitionIndex] = false;
+
+  processExitDelayStatus(partitionIndex, true);
+
+  // The stay light tells the arming mode, unless the no entry delay message came first
+  if (exitState[partitionIndex] != DSC_EXIT_NO_ENTRY_DELAY)
+  {
+    exitState[partitionIndex] = bitRead(lights[partitionIndex], 3) ? DSC_EXIT_STAY : DSC_EXIT_AWAY;
+    if (exitState[partitionIndex] != previousExitState[partitionIndex])
     {
-      disabled[partitionIndex] = true;
-      processReadyStatus(partitionIndex, false);
-    }
-    else
-      disabled[partitionIndex] = false;
-    if (disabled[partitionIndex] != previousDisabled[partitionIndex])
-    {
-      previousDisabled[partitionIndex] = disabled[partitionIndex];
-      disabledChanged[partitionIndex] = true;
+      previousExitState[partitionIndex] = exitState[partitionIndex];
+      exitDelayChanged[partitionIndex] = true;
+      exitStateChanged[partitionIndex] = true;
       if (!pauseStatus)
         statusChanged = true;
-    }
-
-    // Status lights
-    lights[partitionIndex] = panelData[statusByte];
-    if (lights[partitionIndex] != previousLights[partitionIndex])
-    {
-      previousLights[partitionIndex] = lights[partitionIndex];
-      if (!pauseStatus)
-        statusChanged = true;
-    }
-
-    // Status messages
-    status[partitionIndex] = panelData[messageByte];
-    if (status[partitionIndex] != previousStatus[partitionIndex])
-    {
-      previousStatus[partitionIndex] = status[partitionIndex];
-      if (!pauseStatus)
-        statusChanged = true;
-    }
-
-    // Fire status
-    if (panelData[messageByte] < DSC_MSG_FIRST_INTERMITTENT)
-    { // Ignores fire light status in intermittent states
-      if (bitRead(panelData[statusByte], 6))
-        fire[partitionIndex] = true;
-      else
-        fire[partitionIndex] = false;
-      if (fire[partitionIndex] != previousFire[partitionIndex])
-      {
-        previousFire[partitionIndex] = fire[partitionIndex];
-        fireChanged[partitionIndex] = true;
-        if (!pauseStatus)
-          statusChanged = true;
-      }
-    }
-
-    // Messages
-    switch (panelData[messageByte])
-    {
-
-    // Ready
-    case DSC_MSG_READY: // Partition ready
-    case DSC_MSG_STAY_AWAY_ZONES_OPEN:
-    { // Stay/away zones open
-      processReadyStatus(partitionIndex, true);
-      processEntryDelayStatus(partitionIndex, false);
-      processExitDelayStatus(partitionIndex, false);
-
-      armedStay[partitionIndex] = false;
-      armedAway[partitionIndex] = false;
-      armed[partitionIndex] = false;
-      if (armed[partitionIndex] != previousArmed[partitionIndex])
-      {
-        previousArmed[partitionIndex] = armed[partitionIndex];
-        armedChanged[partitionIndex] = true;
-        if (!pauseStatus)
-          statusChanged = true;
-      }
-
-      processAlarmStatus(partitionIndex, false);
-      break;
-    }
-
-    // Zones open
-    case DSC_MSG_ZONES_OPEN:
-    {
-
-      armedStay[partitionIndex] = false;
-      armedAway[partitionIndex] = false;
-      armed[partitionIndex] = false;
-      processAlarmStatus(partitionIndex, false);
-      processExitDelayStatus(partitionIndex, false);
-      processReadyStatus(partitionIndex, false);
-      processEntryDelayStatus(partitionIndex, false);
-      break;
-    }
-
-    // Armed
-    case DSC_MSG_ARMED_STAY: // Armed stay
-    case DSC_MSG_ARMED_AWAY:
-    { // Armed away
-      if (panelData[messageByte] == DSC_MSG_ARMED_STAY)
-      {
-        armedStay[partitionIndex] = true;
-        armedAway[partitionIndex] = false;
-      }
-      else
-      {
-        armedStay[partitionIndex] = false;
-        armedAway[partitionIndex] = true;
-      }
-
-      writeAccessCode[partitionIndex] = false;
-
-      armed[partitionIndex] = true;
-      if (armed[partitionIndex] != previousArmed[partitionIndex] ||
-          armedStay[partitionIndex] != previousArmedStay[partitionIndex])
-      {
-        previousArmed[partitionIndex] = armed[partitionIndex];
-        previousArmedStay[partitionIndex] = armedStay[partitionIndex];
-        armedChanged[partitionIndex] = true;
-        if (!pauseStatus)
-          statusChanged = true;
-      }
-
-      processReadyStatus(partitionIndex, false);
-      processExitDelayStatus(partitionIndex, false);
-      exitState[partitionIndex] = 0;
-      processEntryDelayStatus(partitionIndex, false);
-      break;
-    }
-
-    // Exit delay in progress
-    case DSC_MSG_EXIT_DELAY:
-    {
-      writeAccessCode[partitionIndex] = false;
-
-      processExitDelayStatus(partitionIndex, true);
-
-      if (exitState[partitionIndex] != DSC_EXIT_NO_ENTRY_DELAY)
-      {
-        if (bitRead(lights[partitionIndex], 3))
-          exitState[partitionIndex] = DSC_EXIT_STAY;
-        else
-          exitState[partitionIndex] = DSC_EXIT_AWAY;
-        if (exitState[partitionIndex] != previousExitState[partitionIndex])
-        {
-          previousExitState[partitionIndex] = exitState[partitionIndex];
-          exitDelayChanged[partitionIndex] = true;
-          exitStateChanged[partitionIndex] = true;
-          if (!pauseStatus)
-            statusChanged = true;
-        }
-      }
-
-      processReadyStatus(partitionIndex, true);
-      break;
-    }
-
-    // Arming with no entry delay
-    case DSC_MSG_ARMING_NO_ENTRY_DELAY:
-    {
-      processReadyStatus(partitionIndex, true);
-      exitState[partitionIndex] = DSC_EXIT_NO_ENTRY_DELAY;
-      break;
-    }
-
-    // Entry delay in progress
-    case DSC_MSG_ENTRY_DELAY:
-    {
-      processReadyStatus(partitionIndex, false);
-      processEntryDelayStatus(partitionIndex, true);
-      break;
-    }
-
-    // Partition in alarm
-    case DSC_MSG_ALARM:
-    {
-      processReadyStatus(partitionIndex, false);
-      processEntryDelayStatus(partitionIndex, false);
-      processAlarmStatus(partitionIndex, true);
-      break;
-    }
-
-    // Arming with bypassed zones
-    case DSC_MSG_ARMING_BYPASSED_ZONES:
-    {
-      processReadyStatus(partitionIndex, true);
-      break;
-    }
-
-    // Partition armed with no entry delay
-    case DSC_MSG_ARMED_STAY_NO_ENTRY_DELAY:
-    case DSC_MSG_ARMED_AWAY_NO_ENTRY_DELAY:
-    {
-      armed[partitionIndex] = true;
-
-      // Sets an armed mode if not already set, used if interface is initialized while the panel is armed
-      if (!armedStay[partitionIndex] && !armedAway[partitionIndex])
-      {
-        if (panelData[messageByte] == DSC_MSG_ARMED_STAY_NO_ENTRY_DELAY)
-        {
-          armedStay[partitionIndex] = true;
-          previousArmedStay[partitionIndex] = armedStay[partitionIndex];
-        }
-        else
-          armedAway[partitionIndex] = true;
-      }
-
-      processNoEntryDelayStatus(partitionIndex, true);
-      processReadyStatus(partitionIndex, false);
-      break;
-    }
-
-    // Partition disarmed
-    case DSC_MSG_DISARMED_ALARM_MEMORY:
-    case DSC_MSG_DISARMED:
-    {
-      if (panelData[messageByte] == DSC_MSG_DISARMED)
-      { // Sets ready only during Partition disarmed
-        processReadyStatus(partitionIndex, true);
-      }
-
-      processExitDelayStatus(partitionIndex, false);
-      exitState[partitionIndex] = 0;
-      processEntryDelayStatus(partitionIndex, false);
-      processArmed(partitionIndex, false);
-      processAlarmStatus(partitionIndex, false);
-      break;
-    }
-
-    // Invalid access code
-    case DSC_MSG_INVALID_ACCESS_CODE:
-    {
-      if (!armed[partitionIndex])
-        processReadyStatus(partitionIndex, true);
-      break;
-    }
-
-    // Enter * function code
-    case DSC_MSG_FUNCTION_MENU:
-    case DSC_MSG_FUNCTION_MENU_ARMED:
-    {
-      processReadyStatus(partitionIndex, false);
-      break;
-    }
-
-    // Enter access code
-    case DSC_MSG_ENTER_ACCESS_CODE:
-    {
-      if (writeAccessCode[partitionIndex])
-      { // Ensures access codes are only sent when an arm or command output key is sent through this interface
-        writeAccessCode[partitionIndex] = false;
-        accessCodePrompt = true;
-        if (!pauseStatus)
-          statusChanged = true;
-      }
-
-      processReadyStatus(partitionIndex, false);
-      break;
-    }
-
-    default:
-    {
-      processReadyStatus(partitionIndex, false);
-      break;
-    }
     }
   }
+
+  processReadyStatus(partitionIndex, true);
+}
+
+void dscKeybusInterface::processMessageDisarmed(byte partitionIndex, bool isReady)
+{
+  if (isReady)
+    processReadyStatus(partitionIndex, true);
+
+  processExitDelayStatus(partitionIndex, false);
+  exitState[partitionIndex] = 0;
+  processEntryDelayStatus(partitionIndex, false);
+  processArmed(partitionIndex, false);
+  processAlarmStatus(partitionIndex, false);
+}
+
+void dscKeybusInterface::processMessageEnterAccessCode(byte partitionIndex)
+{
+  // Ensures access codes are only sent when an arm or command output key is sent through this interface
+  if (writeAccessCode[partitionIndex])
+  {
+    writeAccessCode[partitionIndex] = false;
+    accessCodePrompt = true;
+    if (!pauseStatus)
+      statusChanged = true;
+  }
+
+  processReadyStatus(partitionIndex, false);
 }
 
 void dscKeybusInterface::processPanel_0x16()

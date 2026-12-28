@@ -417,6 +417,18 @@ private:
 #endif
 
   void processPanelStatus();
+  void processTroubleStatus();
+  void processPartitionStatus(byte partitionIndex, byte statusLights, byte message);
+  void processDisabledStatus(byte partitionIndex, bool status);
+  void processFireStatus(byte partitionIndex, bool status);
+  void processPartitionMessage(byte partitionIndex, byte message);
+  void processMessageReady(byte partitionIndex);
+  void processMessageZonesOpen(byte partitionIndex);
+  void processMessageArmed(byte partitionIndex, bool stay);
+  void processMessageArmedNoEntryDelay(byte partitionIndex, bool stay);
+  void processMessageExitDelay(byte partitionIndex);
+  void processMessageDisarmed(byte partitionIndex, bool isReady);
+  void processMessageEnterAccessCode(byte partitionIndex);
   void processPanelStatus0(byte partition, byte panelByte);
   void processPanelStatus1(byte partition, byte panelByte);
   void processPanelStatus2(byte partition, byte panelByte);
