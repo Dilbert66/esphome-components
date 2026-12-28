@@ -66,6 +66,44 @@ typedef char byte;
 #define IRAM_ATTR
 #endif
 
+#if defined(ESP32)
+#include "soc/gpio_reg.h"
+#include "soc/soc_caps.h"
+
+// Interrupts can only run while the flash is being written if they don't use anything in flash. The GPIO driver
+// functions are in flash, so the pins are read and set through the registers instead.
+static inline __attribute__((always_inline)) bool isrReadPin(int pin)
+{
+#if SOC_GPIO_PIN_COUNT > 32
+  if (pin >= 32)
+    return (REG_READ(GPIO_IN1_REG) >> (pin - 32)) & 1;
+#endif
+  return (REG_READ(GPIO_IN_REG) >> pin) & 1;
+}
+
+static inline __attribute__((always_inline)) void isrWritePin(int pin, bool level)
+{
+#if SOC_GPIO_PIN_COUNT > 32
+  if (pin >= 32)
+  {
+    REG_WRITE(level ? GPIO_OUT1_W1TS_REG : GPIO_OUT1_W1TC_REG, 1UL << (pin - 32));
+    return;
+  }
+#endif
+  REG_WRITE(level ? GPIO_OUT_W1TS_REG : GPIO_OUT_W1TC_REG, 1UL << pin);
+}
+
+// Only allow the interrupts during flash writes if the timer functions they call are in RAM
+#if defined(CONFIG_ESP_TIMER_IN_IRAM)
+#define VISTA_INTR_FLAGS ESP_INTR_FLAG_IRAM
+#else
+#define VISTA_INTR_FLAGS 0
+#endif
+#else
+#define isrReadPin(pin) (digitalRead(pin) == HIGH)
+#define isrWritePin(pin, level) digitalWrite(pin, level)
+#endif
+
 #if defined(USE_RP2040) && !defined(ESP)
 #define ESP rp2040
 #endif
@@ -187,12 +225,5 @@ class SoftwareSerial
 #endif
   }
 
-  void IRAM_ATTR digitalWritePin(int pin, int val)
-  {
-#if defined(USE_ESP_IDF) || defined(ESP32)
-    gpio_set_level((gpio_num_t) pin, val);
-#else
-    digitalWrite(pin, val);
-#endif
-  }
+  void IRAM_ATTR digitalWritePin(int pin, int val) { isrWritePin(pin, val); }
 };

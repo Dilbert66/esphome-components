@@ -1098,11 +1098,7 @@ void IRAM_ATTR Vista::rxHandleISR()
   disableInterrupts();
   static uint8_t ackAddr;
   static uint8_t ackCount = 0;
-#if defined(USE_ESP_IDF) || defined(ESP32)
-  bool level = gpio_get_level((gpio_num_t) _rxPin);
-#else
-  bool level = digitalRead(_rxPin);
-#endif
+  bool level = isrReadPin(_rxPin);
   if (level == _invertRead)  // we got rising pulse
   {
     if (_lowTime)
@@ -1892,7 +1888,8 @@ void Vista::begin(int receivePin, int transmitPin, char keypadAddr, int monitorT
   {
     vistaSerial->begin(4800, SWSERIAL_8E2);
 #if defined(USE_ESP_IDF) || defined(ESP32)
-    gpio_install_isr_service(0);
+    // Fails if another component has already installed it. The interrupts then work, but not during flash writes.
+    gpio_install_isr_service(VISTA_INTR_FLAGS);
     gpio_set_intr_type((gpio_num_t) _rxPin, GPIO_INTR_ANYEDGE);
     gpio_isr_handler_add((gpio_num_t) _rxPin, rxISRHandler, this);
 #else

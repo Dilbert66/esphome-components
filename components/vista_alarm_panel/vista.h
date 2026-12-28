@@ -308,9 +308,12 @@ class Vista
   void hw_wdt_disable();
   void hw_wdt_enable();
 
-#if defined(USE_ESP_IDF)
-
+#if defined(ESP32)
+  // The interrupts use this. Arduino's own micros() is in flash, so it can't run while the flash is being written.
   unsigned long IRAM_ATTR micros() { return (unsigned long) (esp_timer_get_time()); }
+#endif
+
+#if defined(USE_ESP_IDF)
 
   unsigned long millis() { return (unsigned long) (esp_timer_get_time() / 1000ULL); }
 

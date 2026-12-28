@@ -581,12 +581,7 @@ void SoftwareSerial::rxBits()
 
 void IRAM_ATTR SoftwareSerial::rxRead()
 {
-#if defined(USE_ESP_IDF) || defined(ESP32)
-  bool level = gpio_get_level((gpio_num_t) m_rxPin);
-#else
-  bool level = digitalRead(m_rxPin);
-#endif
-  rxSave(level);
+  rxSave(isrReadPin(m_rxPin));
 }
 
 void IRAM_ATTR SoftwareSerial::rxSave(bool level)
