@@ -1,0 +1,36 @@
+# Changes the target of pull requests from forks from main to dev.
+#
+# pull_request_target gives this workflow write access, also for pull requests
+# from strangers. That is safe only because it never checks out or runs anything
+# from the pull request. Don't add a checkout step here.
+name: Redirect pull requests to dev
+
+on:
+  pull_request_target:
+    # Only when opened, so that you can still set the target back to main by hand
+    types: [opened]
+    branches: [main]
+
+permissions:
+  pull-requests: write
+
+jobs:
+  redirect:
+    # Skips branches of this repository, so that dev can be merged into main
+    if: github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Change the target branch and explain it
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          if gh api --silent -X PATCH "repos/$REPO/pulls/$PR" -f base=dev; then
+            text="Thanks for the pull request! Changes go to the \`dev\` branch first, so I changed the target from \`main\` to \`dev\`. You don't need to open a new one. If GitHub now shows conflicts, please update your branch from \`dev\`."
+          else
+            echo "::warning::Could not change the target of pull request $PR"
+            text="Thanks for the pull request! Changes go to the \`dev\` branch first, but the target could not be changed automatically. Please click **Edit** next to the title and change the base branch from \`main\` to \`dev\`."
+          fi
+          gh api --silent "repos/$REPO/issues/$PR/comments" -f body="$text"
