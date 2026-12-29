@@ -181,6 +181,12 @@ def _warn_unprotected(config: ConfigType) -> ConfigType:
             "web_keypad: without encryption, others on your network can read the codes you type. Set "
             "'encryption: true' under 'auth', unless you need to send commands by URL"
         )
+    if config[CONF_OTA]:
+        # Also with encryption: the upload is a plain HTTP request, and the image holds all of these as they are
+        _LOGGER.warning(
+            "web_keypad: with 'ota: true', firmware that you upload on the page is not encrypted. It contains your "
+            "Wi-Fi and login passwords, so others on your network can read them during an upload"
+        )
     return config
 
 

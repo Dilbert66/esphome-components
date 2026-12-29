@@ -508,7 +508,7 @@ Vista:
 | `css_url`, `css_include` | none | Extra style sheet, from a URL or a file |
 | `sorting_groups` | none | Groups for your sensors, see [below](#sorting-groups) |
 | `log` | `false` | Show the ESPHome log on the page |
-| `ota` | `false` | Allow firmware uploads on the page. Needs an `ota:` section. With `auth`, the browser asks for the login. The file itself isn't encrypted. |
+| `ota` | `false` | Allow firmware uploads on the page. Needs an `ota:` section. With `auth`, the browser asks for the login. The file isn't encrypted and contains your passwords, see [Login and encryption](#login-and-encryption). |
 | `include_internal` | `false` | Also show internal entities |
 | `allowed_origins` | none | Other web addresses that may send requests to the device, such as `https://alarm.example.com` for a proxy. No slash at the end. `"*"` turns this check off. |
 | `idle_timeout` | `0s` on the ESP32, `5s` on other chips | Close unused connections after this time, at most `60s`. `0s` means never. |
@@ -541,7 +541,9 @@ The version 3 page also numbers its commands, and the device refuses any command
 
 The login needs a random value that is different for each device. It is stored in `.esphome/web_keypad/` (`/data/web_keypad/` in the Home Assistant app). If that is deleted, or you compile on another computer, everyone has to log in once more.
 
-Firmware uploads from the page (`ota: true`) use the login window of the browser, also with `encryption: true`. This doesn't have the slow guessing, so a good password matters even more there.
+**Avoid firmware uploads from the page (`ota: true`).** The firmware file is sent unencrypted, also with `encryption: true`. It contains your Wi-Fi password, the login and the encryption keys, so anyone who records one upload has them all, however good the password is. The upload also uses the login window of the browser, which doesn't have the slow guessing.
+
+Leave `ota` off if you can. You get a warning while compiling if it's on. USB is the safest way to install firmware, above all after changing a password. If you think someone may have recorded an upload, change your passwords and install the new firmware by USB.
 
 None of this protects against someone who can change the traffic on your network. To reach the page from outside your home, use a VPN, or a proxy with HTTPS.
 

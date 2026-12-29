@@ -7,6 +7,7 @@ Newest first. For everything that can affect a configuration that already works,
 - With `encryption: true` and the version 3 page, the device now refuses commands that aren't numbered, so that a recorded command can't be sent again. All version 3 pages since February 2025 number their commands, so you don't have to change anything.
 - The version 2 page doesn't number its commands. It still works, but someone on your network can record a command and send it again. You get a warning while compiling. We recommend version 3 if you use encryption.
 - Commands that arrive in a different order than they were sent are no longer refused.
+- Compiling gives a warning with `ota: true`. Firmware uploaded on the page isn't encrypted and contains your passwords. See [Login and encryption](README.md#login-and-encryption).
 
 ## 2026-12-28: Web keypad
 
