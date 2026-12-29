@@ -1,0 +1,20 @@
+# Formatting of vistaalarm.*, vista.*, ECPSoftwareSerial.* and paneltext.*
+# Not applied to Regexp.* (third party): see .clang-format-ignore, which needs clang-format 18 or newer.
+Language: Cpp
+BasedOnStyle: LLVM
+ColumnLimit: 120
+IndentWidth: 2
+BreakBeforeBraces: Allman
+AllowShortFunctionsOnASingleLine: Inline
+AllowShortCaseLabelsOnASingleLine: false
+AllowShortIfStatementsOnASingleLine: Never
+AlwaysBreakTemplateDeclarations: No
+IndentCaseLabels: true
+PackConstructorInitializers: CurrentLine
+SpaceAfterCStyleCast: true
+SortIncludes: false
+NamespaceIndentation: None
+SpacesBeforeTrailingComments: 2
+AccessModifierOffset: -1
+ReflowComments: false
+IndentPPDirectives: None

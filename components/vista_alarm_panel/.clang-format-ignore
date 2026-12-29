@@ -1,0 +1,4 @@
+# Third party code, kept as its author wrote it
+# (works for "clang-format -i"; an editor that formats on save may still change these files)
+Regexp.cpp
+Regexp.h
