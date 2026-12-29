@@ -449,7 +449,7 @@ A new chat id may send commands right away. The previous one can also still do s
 
 This is a web server with a virtual keypad for each partition of your alarm system, next to all your sensors. You can use it without Home Assistant: remove `api:` and `mqtt:` if you don't need them.
 
-- The page is downloaded when you compile and stored on the device, so it works without internet access.
+- The page is downloaded when you compile and stored on the device, so it works without internet access. Only icons that you choose yourself, for example with `icon: mdi:wifi`, are loaded by the browser from `api.iconify.design`. Without internet access they stay blank.
 - You can change all keys, buttons, labels and colors with a layout file.
 - It can encrypt the traffic between the browser and the device (AES-256 with HMAC-SHA256) without the memory that HTTPS would need.
 

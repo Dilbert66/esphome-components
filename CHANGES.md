@@ -8,6 +8,7 @@ Newest first. For everything that can affect a configuration that already works,
 - The version 2 page doesn't number its commands. It still works, but someone on your network can record a command and send it again. You get a warning while compiling. We recommend version 3 if you use encryption.
 - Commands that arrive in a different order than they were sent are no longer refused.
 - The login form of the version 3 page has a **Stay logged in** checkbox. Uncheck it on a shared phone or computer, and the browser forgets the login when you close the tab. Compile and upload to get the new page, or download it first if you use `js_local`.
+- The version 3 page now contains its own icons and those of the standard keypad layouts, so they also show without internet access. Before, the browser loaded all icons from `api.iconify.design`. It still does that for other icons that you choose yourself.
 - Compiling gives a warning with `ota: true`. Firmware uploaded on the page isn't encrypted and contains your passwords. See [Login and encryption](README.md#login-and-encryption).
 
 ## 2026-12-28: Web keypad
