@@ -42,6 +42,7 @@ These changes can affect a configuration that already works.
 - `resize_keyboard`, `one_time_keyboard` and `show_alert` now work, so your keyboards and button replies may look different.
 
 **Web keypad**
+- The default page is now `version: 3`. Set `version: 2` to keep the older page, which also takes less space on the device.
 - Commands sent by URL must use POST. A GET request gets error 405. Reading a state with GET still works.
 - Requests that come from another website are refused with error 403. If you use a proxy, see [`allowed_origins`](#web-keypad-options).
 - With `encryption: true`, only the page itself can send commands. Scripts and Home Assistant REST calls to the URLs no longer work.
@@ -495,7 +496,7 @@ Vista:
 | Option | Default | Description |
 |---|---|---|
 | `port` | `80` | Port of the web page |
-| `version` | `2` | Page style, `2` or `3`. Sorting groups need `3`. |
+| `version` | `3` | Page style, `3` or the older `2`. Sorting groups need `3`. |
 | `partitions` | `1` | Number of keypads to show |
 | `show_keypad` | `true` | Show the keypad |
 | `auth` | none | `username`, `password` and `encryption`, see [below](#login-and-encryption) |
@@ -538,7 +539,7 @@ curl --digest -u username:password -d "" "http://192.168.1.50/alarm_panel/alarm_
 
 ### Sorting groups
 
-With `version: 3` you can group the sensors on the page:
+You can group the sensors on the page (not with `version: 2`):
 
 ```yaml
 web_keypad:

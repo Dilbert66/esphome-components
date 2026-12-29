@@ -129,7 +129,7 @@ external_components:
 ## web keypad component
 ## each included files will be downloaded automatically and compiled within the flash.  
 ## there will be no need for internet access when running. 
-#For www.js build details and source: https://github.com/Dilbert66/esphome-webserver-custom/tree/keypad
+#For build details and source of the web pages: https://github.com/Dilbert66/esphome-webserver-custom/tree/keypad
 #Component source: https://github.com/Dilbert66/esphome-components/tree/keypad/components/web_keypad
 ### Note: this is an ESP32 only component. The esp8266 does not support the resources needed.
 
@@ -161,7 +161,7 @@ web_server:
 
   ## If you prefer to use locally hosted compile time files comment two lines above and uncomment below  
   #config_local: ./config_vista.yml     
-  #js_local: ./www.js    
+  #js_local: ./www_v3.js    
    ## custom function call to send keypresses if other than dsc/vista components are used. Parmeters are a string keys and int partition
   #service_lambda: |- 
       #$panelId->alarm_keypress_partition(keys,partition);    

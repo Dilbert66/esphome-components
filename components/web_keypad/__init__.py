@@ -168,7 +168,7 @@ CONFIG_SCHEMA = cv.All(
         {
             cv.GenerateID(): cv.declare_id(WebKeypad),
             cv.Optional(CONF_PORT, default=80): cv.port,
-            cv.Optional(CONF_VERSION, default=2): cv.one_of(2, 3, int=True),
+            cv.Optional(CONF_VERSION, default=3): cv.one_of(2, 3, int=True),
             cv.Optional(CONF_AUTH): AUTH_SCHEMA,
             # Other websites that may send requests to the device. All others are refused.
             cv.Optional(CONF_ALLOWED_ORIGINS): cv.ensure_list(_validate_origin),
