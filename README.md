@@ -5,7 +5,7 @@ Components to connect an alarm panel to [ESPHome](https://esphome.io), control i
 | Component | What it does | ESPHome version | Chips |
 |---|---|---|---|
 | [`vista_alarm_panel`](#vista-alarm-panel) | Connects to Ademco/Honeywell Vista panels | | ESP32, ESP8266, RP2040 |
-| [`dsc_alarm_panel`](#dsc-alarm-panel) | Connects to DSC PowerSeries panels | | ESP32, ESP8266, RP2040 |
+| [`dsc_alarm_panel`](#dsc-alarm-panel) | Connects to DSC PowerSeries panels | | ESP32 recommended, ESP8266 and RP2040 also work |
 | [`telegram_bot`](#telegram-bot) | Sends messages and receives commands through Telegram | 2026.3.0 or newer | ESP32, or RP2040 with ESPHome 2026.11 or newer |
 | [`web_keypad`](#web-keypad) | Web page with a virtual keypad and all your sensors | 2026.8.0 or newer | ESP32 recommended, ESP8266 and RP2040 with fewer open pages |
 | `mg_lib` | Network library that `telegram_bot` and `web_keypad` need | | |
