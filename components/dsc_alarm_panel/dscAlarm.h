@@ -122,12 +122,12 @@ const char am0[] PROGMEM = " ";
 const char am1[] PROGMEM = " ";
 const char am2[] PROGMEM = "System Trouble:(*2) to view";
 const char am3[] PROGMEM = "Bypass Active:(*1) to view";
-const char am4[] PROGMEM = "Alarm Memory: (*3) to view";
+const char am4[] PROGMEM = "Alarm Memory:(*3) to view";
 const char am5[] PROGMEM = "Open Zones:Scroll to view <>";
 
 // Default status page: ready, not ready
 const char ml0[] PROGMEM = "System is Ready:Ready to Arm <>";
-const char ml1[] PROGMEM = "Secure System: Before Arming <>";
+const char ml1[] PROGMEM = "Secure System:Before Arming <>";
 
 // ---- Partition states, in the terms of the Home Assistant alarm panel ----
 const char STATUS_EXIT[] PROGMEM = "arming";
