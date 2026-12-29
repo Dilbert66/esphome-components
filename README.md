@@ -449,6 +449,8 @@ A new chat id may send commands right away. The previous one can also still do s
 
 This is a web server with a virtual keypad for each partition of your alarm system, next to all your sensors. You can use it without Home Assistant: remove `api:` and `mqtt:` if you don't need them.
 
+**This keypad is made for your local network.** Don't forward a port to it or open it to the internet in any other way. To use it away from home, connect your phone to your home network with a VPN, such as WireGuard or Tailscale.
+
 - The page is downloaded when you compile and stored on the device, so it works without internet access. Only icons that you choose yourself, for example with `icon: mdi:wifi`, are loaded by the browser from `api.iconify.design`. Without internet access they stay blank.
 - You can change all keys, buttons, labels and colors with a layout file.
 - It can encrypt the traffic between the browser and the device (AES-256 with HMAC-SHA256) without the memory that HTTPS would need.
@@ -547,7 +549,7 @@ The login needs a random value that is different for each device. It is stored i
 
 Leave `ota` off if you can. You get a warning while compiling if it's on. USB is the safest way to install firmware, above all after changing a password. If you think someone may have recorded an upload, change your passwords and install the new firmware by USB.
 
-None of this protects against someone who can change the traffic on your network. To reach the page from outside your home, use a VPN, or a proxy with HTTPS.
+None of this protects against someone who can change the traffic on your network. To reach the page from outside your home, use a VPN.
 
 ### Sending commands by URL
 
