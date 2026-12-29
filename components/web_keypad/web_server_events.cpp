@@ -116,6 +116,11 @@ static constexpr bool ENCRYPT_LAYOUT = true;
 
 void WebServer::send_config_events_(mg_connection *c) {
   const Session &session = this->create_session_(c->id);
+#ifdef USE_WEBKEYPAD_LOGIN_INCLUDE
+  // First, because the page needs it to make the keys from the login form. Not secret.
+  this->send_config_event_(c, "login", reinterpret_cast<const char *>(ESPHOME_WEBKEYPAD_LOGIN_INCLUDE),
+                           ESPHOME_WEBKEYPAD_LOGIN_INCLUDE_SIZE, false);
+#endif
   const JsonText config = this->config_json_(c->id, session.token);
   this->send_config_event_(c, "ping", config.data(), config.size(), true, millis(), EVENT_RETRY_MS);
 

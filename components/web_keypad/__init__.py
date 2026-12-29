@@ -2,10 +2,13 @@
 
 import gzip
 import hashlib
+import hmac
 import json
 import logging
 import os
 import re
+import secrets
+import string
 
 import requests
 import yaml
@@ -63,6 +66,25 @@ DEFAULT_SORTING_WEIGHT = 50
 DOWNLOAD_TIMEOUT_SECONDS = 30
 MAX_IDLE_TIMEOUT_SECONDS = 60
 
+# The keys for the encryption are made with PBKDF2. The many rounds make it slow to guess the password from recorded
+# traffic. Only the browser and this script do this calculation, not the device.
+LOGIN_METHOD = "pbkdf2-sha256"  # also in the script of each page that supports it
+LOGIN_ROUNDS = 600000
+OLD_LOGIN_SALT = "77992288"  # part of the method of older pages, must not change
+
+MIN_PASSWORD_LENGTH = 8
+GOOD_PASSWORD_LENGTH = 12
+# Compared without the digits and symbols around them
+COMMON_PASSWORDS = {
+    *("abc", "abcd", "abcdef", "access", "admin", "administrator", "alarm", "alarmpanel", "alarmsystem", "alexa"),
+    *("asdf", "asdfgh", "asdfghjkl", "baseball", "batman", "changeme", "computer", "default", "dragon", "dsc"),
+    *("dscalarm", "esphome", "family", "football", "guest", "hello", "home", "homeassistant", "honeywell", "house"),
+    *("iloveyou", "internet", "keypad", "letmein", "login", "master", "monkey", "mypassword", "pass", "passw"),
+    *("password", "passwort", "princess", "qwerty", "qwertyuiop", "root", "secret", "security", "shadow", "smarthome"),
+    *("starwars", "sunshine", "superman", "system", "test", "trustno", "user", "vista", "vistaalarm", "welcome"),
+    *("whatever", "wifi", "zxcvbn", "zxcvbnm"),
+}
+
 # Still accepted, so that existing configurations keep working, but the server does not use them.
 OPTIONS_WITHOUT_EFFECT = (CONF_CERTIFICATE, CONF_CERTIFICATE_KEY, CONF_STACK_SIZE)
 
@@ -115,6 +137,37 @@ def _validate_ota(config: ConfigType) -> ConfigType:
     return config
 
 
+def _is_easy_to_guess(password: str, username: str) -> bool:
+    if len(password) < GOOD_PASSWORD_LENGTH or len(set(password)) < 5 or password.isdigit():
+        return True
+    # "P4ssword!2024" is as easy as "password"
+    word = password.lower().strip(string.digits + string.punctuation + " ")
+    word = word.translate(str.maketrans("013457@$", "oieastas"))
+    return word in COMMON_PASSWORDS or word == username.lower()
+
+
+def _generate_password() -> str:
+    return "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(20))
+
+
+def _check_password(auth: ConfigType) -> ConfigType:
+    password = auth[CONF_PASSWORD]
+    if len(password) < MIN_PASSWORD_LENGTH:
+        raise cv.Invalid(
+            f"The password must have at least {MIN_PASSWORD_LENGTH} characters. A generated one is the safest, for "
+            f'example "{_generate_password()}"',
+            path=[CONF_PASSWORD],
+        )
+    if _is_easy_to_guess(password, auth[CONF_USERNAME]):
+        _LOGGER.warning(
+            "web_keypad: the password is easy to guess for someone on your network. Use at least %d characters and no "
+            'common words. A generated one is the safest, for example "%s"',
+            GOOD_PASSWORD_LENGTH,
+            _generate_password(),
+        )
+    return auth
+
+
 def _warn_options_without_effect(config: ConfigType) -> ConfigType:
     for option in OPTIONS_WITHOUT_EFFECT:
         if option in config:
@@ -155,12 +208,15 @@ WEBKEYPAD_SORTING_SCHEMA = cv.Schema(
     }
 )
 
-AUTH_SCHEMA = cv.Schema(
-    {
-        cv.Required(CONF_USERNAME): cv.All(cv.string_strict, cv.Length(min=1)),
-        cv.Required(CONF_PASSWORD): cv.All(cv.string_strict, cv.Length(min=1)),
-        cv.Optional(CONF_ENCRYPTION, default=False): cv.boolean,
-    }
+AUTH_SCHEMA = cv.All(
+    cv.Schema(
+        {
+            cv.Required(CONF_USERNAME): cv.All(cv.string_strict, cv.Length(min=1)),
+            cv.Required(CONF_PASSWORD): cv.string_strict,
+            cv.Optional(CONF_ENCRYPTION, default=False): cv.boolean,
+        }
+    ),
+    _check_password,
 )
 
 CONFIG_SCHEMA = cv.All(
@@ -251,9 +307,9 @@ def _download(url: str) -> str:
     return response.text
 
 
-def _add_resource(name: str, content: str, compress: bool = True) -> None:
+def _add_resource(name: str, content: str | bytes, compress: bool = True) -> None:
     """Add the constants ESPHOME_WEBKEYPAD_<name> and ESPHOME_WEBKEYPAD_<name>_SIZE to the firmware."""
-    data = content.encode("utf-8")
+    data = content.encode("utf-8") if isinstance(content, str) else content
     if compress:
         # A fixed time gives the same bytes on every run, which avoids needless rebuilds.
         data = gzip.compress(data, mtime=0)
@@ -307,6 +363,70 @@ def _build_index_html(
         html += f'<script src="{config[CONF_JS_URL]}"></script>'
     html += "</body></html>"
     return html
+
+
+# ----------------------------------------------------------------------------
+# Encryption keys
+# ----------------------------------------------------------------------------
+
+
+def _page_supports_login_method(config: ConfigType, embedded_js: str | None) -> bool:
+    """Whether the page can calculate the keys from LOGIN_METHOD. Older ones, like version 2, can't."""
+    js = embedded_js
+    if js is None:
+        try:
+            js = _download(config[CONF_JS_URL])
+        except requests.RequestException as err:
+            _LOGGER.warning("web_keypad: could not check the page: %s", err)
+            return False
+    return LOGIN_METHOD in js
+
+
+def _get_login_salt() -> str:
+    """Random text, different for each device. Kept between builds, because with a new one everyone has to log in again."""
+    path = os.path.join(str(CORE.data_dir), "web_keypad", f"{CORE.name}.salt")
+    if os.path.isfile(path):
+        with open(path, encoding="utf-8") as file:
+            salt = file.read().strip()
+        if re.fullmatch(r"[0-9a-f]{32}", salt):
+            return salt
+    salt = secrets.token_hex(16)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as file:
+        file.write(salt)
+    return salt
+
+
+def _make_keys(secret: bytes) -> bytes:
+    """The AES key, followed by the HMAC key."""
+    return b"".join(
+        hmac.digest(secret, purpose, "sha256") for purpose in (b"aeskey", b"hmackey")
+    )
+
+
+def _add_encryption(var, config: ConfigType, embedded_js: str | None) -> None:
+    username, password = (
+        config[CONF_AUTH][key].encode("utf-8") for key in (CONF_USERNAME, CONF_PASSWORD)
+    )
+    if _page_supports_login_method(config, embedded_js):
+        salt = _get_login_salt()
+        secret = hashlib.pbkdf2_hmac(
+            "sha256", password, salt.encode() + username, LOGIN_ROUNDS
+        )
+        # Tells the page how to calculate the same keys
+        login = {"method": LOGIN_METHOD, "salt": salt, "rounds": LOGIN_ROUNDS}
+        cg.add_define("USE_WEBKEYPAD_LOGIN_INCLUDE")
+        _add_resource("LOGIN_INCLUDE", json.dumps(login), compress=False)
+    else:
+        _LOGGER.warning(
+            "web_keypad: this page only supports the older login, which makes it easier to guess the password from "
+            "recorded traffic. Use the latest version 3 page if you can."
+        )
+        secret = username + OLD_LOGIN_SALT.encode() + password
+
+    cg.add_define("USE_WEBKEYPAD_ENCRYPTION")
+    _add_resource("KEYS", _make_keys(secret), compress=False)
+    cg.add(var.set_encryption_keys(cg.RawExpression("ESPHOME_WEBKEYPAD_KEYS")))
 
 
 # ----------------------------------------------------------------------------
@@ -373,15 +493,11 @@ async def to_code(config: ConfigType) -> None:
         cg.add(var.set_service_lambda(lambda_))
 
     if (auth := config.get(CONF_AUTH)) is not None:
-        if auth[CONF_ENCRYPTION]:
-            cg.add_define("USE_WEBKEYPAD_ENCRYPTION")
-        cg.add(
-            var.set_auth(
-                auth[CONF_USERNAME], auth[CONF_PASSWORD], auth[CONF_ENCRYPTION]
-            )
-        )
+        cg.add(var.set_auth(auth[CONF_USERNAME], auth[CONF_PASSWORD]))
 
     embedded_js = _get_embedded_js(config)
+    if auth is not None and auth[CONF_ENCRYPTION]:
+        _add_encryption(var, config, embedded_js)
     embedded_css = (
         _read_file(config[CONF_CSS_INCLUDE]) if CONF_CSS_INCLUDE in config else None
     )

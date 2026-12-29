@@ -47,6 +47,8 @@ These changes can affect a configuration that already works.
 - Requests that come from another website are refused with error 403. If you use a proxy, see [`allowed_origins`](#web-keypad-options).
 - With `encryption: true`, only the page itself can send commands. Scripts and Home Assistant REST calls to the URLs no longer work.
 - The username is now checked too, not only the password.
+- The password needs at least 8 characters. Shorter ones stop the build, and passwords that are easy to guess give a warning.
+- With `encryption: true`, everyone has to log in once more, and logging in takes a few seconds. If you use `js_local`, download the new page too. See [Login and encryption](#login-and-encryption).
 
 **Vista**
 - Disarming without a code is refused. Send the code, or set [`require_disarm_code: false`](#vista-alarm-panel).
@@ -527,7 +529,19 @@ Without `auth`, anyone on your network can use the keypad. There are two kinds o
 | Data | Sensor states, commands and keys are encrypted | Readable by others on the network |
 | Commands by URL | Not possible | Possible, see below |
 
-The password itself is never sent, with either kind. The encryption key is made from your username and password, so choose a long password.
+The password itself is never sent, with either kind. But someone on your network can collect enough to try passwords on their own computer until one fits, without the device noticing. Only a good password prevents that:
+
+- **Use a generated password** of about 20 letters and digits, for example from a password manager. The browser remembers the login, so you rarely have to type it.
+- If you prefer one you can remember, use at least 4 random words.
+- Don't use the password anywhere else.
+
+With `encryption: true`, the version 3 page also makes each guess slow (PBKDF2 with 600000 rounds). That is why logging in takes a few seconds, once per browser. Version 2 and older copies of the page can't do this. They still work, and you get a warning while compiling.
+
+The login needs a random value that is different for each device. It is stored in `.esphome/web_keypad/` (`/data/web_keypad/` in the Home Assistant app). If that is deleted, or you compile on another computer, everyone has to log in once more.
+
+Firmware uploads from the page (`ota: true`) use the login window of the browser, also with `encryption: true`. This doesn't have the slow guessing, so a good password matters even more there.
+
+None of this protects against someone who can change the traffic on your network. To reach the page from outside your home, use a VPN, or a proxy with HTTPS.
 
 ### Sending commands by URL
 

@@ -49,6 +49,10 @@ extern const size_t ESPHOME_WEBKEYPAD_JS_INCLUDE_SIZE;
 extern const uint8_t ESPHOME_WEBKEYPAD_CONFIG_INCLUDE[];
 extern const size_t ESPHOME_WEBKEYPAD_CONFIG_INCLUDE_SIZE;
 #endif
+#ifdef USE_WEBKEYPAD_LOGIN_INCLUDE
+extern const uint8_t ESPHOME_WEBKEYPAD_LOGIN_INCLUDE[];
+extern const size_t ESPHOME_WEBKEYPAD_LOGIN_INCLUDE_SIZE;
+#endif
 
 namespace esphome {
 namespace web_keypad {
@@ -113,7 +117,11 @@ class WebServer : public Component {
   /// Lambda that receives the key presses instead of the alarm panel component.
   void set_service_lambda(KeyService lambda) { this->key_service_ = std::move(lambda); }
   /// The strings are not copied and must stay valid.
-  void set_auth(const char *username, const char *password, bool use_encryption);
+  void set_auth(const char *username, const char *password);
+#ifdef USE_WEBKEYPAD_ENCRYPTION
+  /// Encrypt the payloads. `keys` is in flash: the AES key, followed by the HMAC key.
+  void set_encryption_keys(const uint8_t *keys);
+#endif
   void add_entity_config(EntityBase *entity, float weight, uint64_t group);
   /// `group_name` is not copied and must stay valid.
   void add_sorting_group(uint64_t group_id, const char *group_name, float weight);

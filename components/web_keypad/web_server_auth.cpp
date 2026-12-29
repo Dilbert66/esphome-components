@@ -35,23 +35,20 @@ static size_t base64_encode_to(const uint8_t *data, size_t len, char *out) {
   return p - out;
 }
 
-void WebServer::set_auth(const char *username, const char *password, bool use_encryption) {
+void WebServer::set_auth(const char *username, const char *password) {
   this->credentials_.username = username;
   this->credentials_.password = password;
-#ifdef USE_WEBKEYPAD_ENCRYPTION
-  this->credentials_.crypt = use_encryption;
-
-  // The page derives the same two keys from the login form, so this must not change.
-  static const char *const SALT = "77992288";
-  const std::string secret = std::string(username) + SALT + password;
-  SHA256HMAC aes_key(secret.data(), secret.size());
-  aes_key.doUpdate("aeskey");
-  aes_key.doFinal(this->credentials_.aes_key);
-  SHA256HMAC hmac_key(secret.data(), secret.size());
-  hmac_key.doUpdate("hmackey");
-  hmac_key.doFinal(this->credentials_.hmac_key);
-#endif
 }
+
+#ifdef USE_WEBKEYPAD_ENCRYPTION
+// The keys are calculated while compiling, see _add_encryption() in __init__.py.
+void WebServer::set_encryption_keys(const uint8_t *keys) {
+  this->credentials_.crypt = true;
+  progmem_memcpy(this->credentials_.aes_key, keys, sizeof(this->credentials_.aes_key));
+  progmem_memcpy(this->credentials_.hmac_key, keys + sizeof(this->credentials_.aes_key),
+                 sizeof(this->credentials_.hmac_key));
+}
+#endif
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Sessions
