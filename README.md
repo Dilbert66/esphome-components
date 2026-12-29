@@ -537,6 +537,8 @@ The password itself is never sent, with either kind. But someone on your network
 
 With `encryption: true`, the version 3 page also makes each guess slow (PBKDF2 with 600000 rounds). That is why logging in takes a few seconds, once per browser. Version 2 and older copies of the page can't do this. They still work, and you get a warning while compiling.
 
+The version 3 page also numbers its commands, and the device refuses any command without a number or with one it already received. So nobody can record a command and send it again. **Version 2 doesn't have this protection:** someone on your network can't read a recorded command, but can repeat it, for example to disarm the alarm. Use version 3 if you use encryption.
+
 The login needs a random value that is different for each device. It is stored in `.esphome/web_keypad/` (`/data/web_keypad/` in the Home Assistant app). If that is deleted, or you compile on another computer, everyone has to log in once more.
 
 Firmware uploads from the page (`ota: true`) use the login window of the browser, also with `encryption: true`. This doesn't have the slow guessing, so a good password matters even more there.

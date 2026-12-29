@@ -325,18 +325,24 @@ class WebServer : public Component {
   /// Returns false when the nonce is unknown, or was already used with this count.
   bool use_nonce_(mg_str nonce, mg_str count);
 
-  /// A random number given to a browser for its login. The browser counts the requests in which it uses it, so that a
-  /// recorded request can't be sent again.
-  struct Nonce {
-    uint8_t value[8];     // sent as 16 hex digits; all zero: this entry is free
-    uint32_t last_count;  // highest count received, 0: not used yet
-    uint32_t seen;        // bit n: (last_count - n) was received; parallel requests can arrive in another order
+  /// The browser counts its requests, so that a recorded request can't be sent again. This remembers which counts were
+  /// received. Parallel requests can arrive in another order.
+  struct RequestCounter {
+    uint32_t last_count;  // highest count received, 0: none yet
+    uint32_t seen;        // bit n: (last_count - n) was received
+    /// Whether this count was not received before. Also false when it is too old to know.
+    bool is_new(uint32_t count) const;
+    void add(uint32_t count);
+  };
+
+  /// A random number given to a browser for its login.
+  struct Nonce : RequestCounter {
+    uint8_t value[8];  // sent as 16 hex digits; all zero: this entry is free
   };
 
   /// An open event stream. Encrypted requests refer to it to protect against replayed messages.
-  struct Session {
+  struct Session : RequestCounter {
     unsigned long id;  // connection id
-    int last_seq;      // highest sequence number received
     char token[25];    // 16 random bytes in base64
   };
   Session &create_session_(unsigned long id);

@@ -56,8 +56,9 @@ void WebServer::set_encryption_keys(const uint8_t *keys) {
 
 WebServer::Session &WebServer::create_session_(unsigned long id) {
   this->remove_session_(id);
-  this->sessions_.push_back({id, 0, {}});
+  this->sessions_.push_back({});
   Session &session = this->sessions_.back();
+  session.id = id;
   uint8_t random[16];
   static_assert(base64_size(sizeof(random)) < sizeof(session.token), "token does not fit");
   random_bytes(random, sizeof(random));
@@ -75,6 +76,27 @@ WebServer::Session *WebServer::find_session_(unsigned long id) {
 
 void WebServer::remove_session_(unsigned long id) {
   std::erase_if(this->sessions_, [id](const Session &session) { return session.id == id; });
+}
+
+static constexpr uint32_t COUNTER_WINDOW = 32;  // bits in RequestCounter::seen
+
+bool WebServer::RequestCounter::is_new(uint32_t count) const {
+  if (count == 0)
+    return false;
+  if (count > this->last_count)
+    return true;
+  const uint32_t age = this->last_count - count;
+  return age < COUNTER_WINDOW && (this->seen & (1UL << age)) == 0;
+}
+
+void WebServer::RequestCounter::add(uint32_t count) {
+  if (count > this->last_count) {
+    const uint32_t step = count - this->last_count;
+    this->seen = (step < COUNTER_WINDOW ? this->seen << step : 0) | 1;
+    this->last_count = count;
+  } else {
+    this->seen |= 1UL << (this->last_count - count);
+  }
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -120,7 +142,6 @@ static bool digest_matches(mg_http_message *hm, const mg_str &header, mg_str rea
 }
 
 bool WebServer::use_nonce_(mg_str nonce, mg_str count_text) {
-  static constexpr uint32_t WINDOW = 32;  // bits in Nonce::seen
   Nonce received{};
   if (nonce.len != 2 * sizeof(received.value) ||
       parse_hex(nonce.buf, nonce.len, received.value, sizeof(received.value)) != nonce.len)
@@ -137,19 +158,9 @@ bool WebServer::use_nonce_(mg_str nonce, mg_str count_text) {
   memcpy(hex, count_text.buf, count_text.len);
   hex[count_text.len] = '\0';
   const uint32_t count = strtoul(hex, nullptr, 16);
-  if (count == 0)
+  if (!it->is_new(count))
     return false;
-
-  if (count > it->last_count) {
-    const uint32_t step = count - it->last_count;
-    it->seen = (step < WINDOW ? it->seen << step : 0) | 1;
-    it->last_count = count;
-  } else {
-    const uint32_t age = it->last_count - count;
-    if (age >= WINDOW || (it->seen & (1UL << age)) != 0)
-      return false;
-    it->seen |= 1UL << age;
-  }
+  it->add(count);
   std::rotate(this->nonces_.begin(), it, it + 1);
   return true;
 }
@@ -309,23 +320,30 @@ bool WebServer::decrypt_(JsonObject doc, std::string &out) {
   const char *data_text = doc[ESPHOME_F("data")] | "";
   const char *hash_text = doc[ESPHOME_F("hash")] | "";
   const char *seq_text = doc[ESPHOME_F("seq")] | "";
-  const int seq = doc[ESPHOME_F("seq")].as<int>();
+  const uint32_t seq = parse_number<uint32_t>(seq_text).value_or(0);
 
-  // The session token and an increasing sequence number prevent that a recorded message can be sent again.
-  // Both are optional for now.
+  // The token of the session and the sequence number prevent that a recorded message can be sent again.
   Session *session = nullptr;
   if (!doc[ESPHOME_F("cid")].isNull()) {
     session = this->find_session_(doc[ESPHOME_F("cid")].as<unsigned long>());
-    if (session == nullptr || (seq > 0 && seq <= session->last_seq))
+    if (session == nullptr || !session->is_new(seq)) {
+      ESP_LOGD(TAG, "Refused an encrypted message that is old or was sent before");
       return false;
+    }
+  } else {
+#ifndef USE_WEBKEYPAD_OPTIONAL_SEQUENCE
+    ESP_LOGW(TAG, "Refused an encrypted message without cid and seq");
+    return false;
+#endif
   }
 
   // Check the hash before using any of the data.
   SHA256HMAC hmac(reinterpret_cast<const char *>(this->credentials_.hmac_key), sizeof(this->credentials_.hmac_key));
   hmac.doUpdate(iv_text);
-  if (session != nullptr)
+  if (session != nullptr) {
     hmac.doUpdate(session->token);
-  hmac.doUpdate(seq_text);
+    hmac.doUpdate(seq_text);
+  }
   hmac.doUpdate(data_text);
   uint8_t hash[SHA256HMAC_SIZE];
   char expected[base64_size(sizeof(hash)) + 1];
@@ -335,8 +353,8 @@ bool WebServer::decrypt_(JsonObject doc, std::string &out) {
     ESP_LOGD(TAG, "Hash of the encrypted message does not match");
     return false;
   }
-  if (session != nullptr && seq > 0)
-    session->last_seq = seq;
+  if (session != nullptr)
+    session->add(seq);
 
   uint8_t iv[AES_IV_SIZE];
   if (base64_decode(reinterpret_cast<const uint8_t *>(iv_text), strlen(iv_text), iv, sizeof(iv)) != sizeof(iv))

@@ -71,6 +71,8 @@ MAX_IDLE_TIMEOUT_SECONDS = 60
 LOGIN_METHOD = "pbkdf2-sha256"  # also in the script of each page that supports it
 LOGIN_ROUNDS = 600000
 OLD_LOGIN_SALT = "77992288"  # part of the method of older pages, must not change
+# In the script of each page that numbers its encrypted messages
+SENDS_SEQUENCE = re.compile(r'"seq\\?":')
 
 MIN_PASSWORD_LENGTH = 8
 GOOD_PASSWORD_LENGTH = 12
@@ -385,16 +387,15 @@ def _build_index_html(
 # ----------------------------------------------------------------------------
 
 
-def _page_supports_login_method(config: ConfigType, embedded_js: str | None) -> bool:
-    """Whether the page can calculate the keys from LOGIN_METHOD. Older ones, like version 2, can't."""
-    js = embedded_js
-    if js is None:
-        try:
-            js = _download(config[CONF_JS_URL])
-        except requests.RequestException as err:
-            _LOGGER.warning("web_keypad: could not check the page: %s", err)
-            return False
-    return LOGIN_METHOD in js
+def _get_page_script(config: ConfigType, embedded_js: str | None) -> str:
+    """The script of the page, to check what it supports. Empty if it could not be downloaded."""
+    if embedded_js is not None:
+        return embedded_js
+    try:
+        return _download(config[CONF_JS_URL])
+    except requests.RequestException as err:
+        _LOGGER.warning("web_keypad: could not check the page: %s", err)
+        return ""
 
 
 def _get_login_salt() -> str:
@@ -423,7 +424,9 @@ def _add_encryption(var, config: ConfigType, embedded_js: str | None) -> None:
     username, password = (
         config[CONF_AUTH][key].encode("utf-8") for key in (CONF_USERNAME, CONF_PASSWORD)
     )
-    if _page_supports_login_method(config, embedded_js):
+    js = _get_page_script(config, embedded_js)
+    # Older pages, like version 2, can't calculate the keys with LOGIN_METHOD
+    if LOGIN_METHOD in js:
         salt = _get_login_salt()
         secret = hashlib.pbkdf2_hmac(
             "sha256", password, salt.encode() + username, LOGIN_ROUNDS
@@ -438,6 +441,15 @@ def _add_encryption(var, config: ConfigType, embedded_js: str | None) -> None:
             "recorded traffic. Use the latest version 3 page if you can."
         )
         secret = username + OLD_LOGIN_SALT.encode() + password
+
+    # The device refuses messages without a number, except with version 2, which doesn't send any. The script is what
+    # counts, because js_url and js_local can be a page of another version.
+    if not (SENDS_SEQUENCE.search(js) if js else config[CONF_VERSION] != 2):
+        _LOGGER.warning(
+            "web_keypad: with this page, someone on your network can record commands and send them again. Use the "
+            "latest version 3 page if you can."
+        )
+        cg.add_define("USE_WEBKEYPAD_OPTIONAL_SEQUENCE")
 
     cg.add_define("USE_WEBKEYPAD_ENCRYPTION")
     _add_resource("KEYS", _make_keys(secret), compress=False)
