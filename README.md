@@ -535,6 +535,8 @@ The password itself is never sent, with either kind. But someone on your network
 - If you prefer one you can remember, use at least 4 random words.
 - Don't use the password anywhere else.
 
+With `encryption: true`, the version 3 page has a **Stay logged in** checkbox. Uncheck it on a shared phone or computer: the browser then forgets the login when you close the tab. A browser that restores your tabs can bring the login back, so press **Logout** to be sure.
+
 With `encryption: true`, the version 3 page also makes each guess slow (PBKDF2 with 600000 rounds). That is why logging in takes a few seconds, once per browser. Version 2 and older copies of the page can't do this. They still work, and you get a warning while compiling.
 
 The version 3 page also numbers its commands, and the device refuses any command without a number or with one it already received. So nobody can record a command and send it again. **Version 2 doesn't have this protection:** someone on your network can't read a recorded command, but can repeat it, for example to disarm the alarm. Use version 3 if you use encryption.
