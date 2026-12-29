@@ -168,6 +168,20 @@ def _check_password(auth: ConfigType) -> ConfigType:
     return auth
 
 
+def _warn_unprotected(config: ConfigType) -> ConfigType:
+    if CONF_AUTH not in config:
+        _LOGGER.warning(
+            "web_keypad: there is no login, so anyone on your network can use the keypad. Add 'auth' with "
+            "'encryption: true'"
+        )
+    elif not config[CONF_AUTH][CONF_ENCRYPTION]:
+        _LOGGER.warning(
+            "web_keypad: without encryption, others on your network can read the codes you type. Set "
+            "'encryption: true' under 'auth', unless you need to send commands by URL"
+        )
+    return config
+
+
 def _warn_options_without_effect(config: ConfigType) -> ConfigType:
     for option in OPTIONS_WITHOUT_EFFECT:
         if option in config:
@@ -262,6 +276,7 @@ CONFIG_SCHEMA = cv.All(
     _set_default_urls,
     _validate_sorting_groups,
     _validate_ota,
+    _warn_unprotected,
     _warn_options_without_effect,
     _consume_sockets,
 )

@@ -521,7 +521,7 @@ The number of pages open at the same time is limited to 3 on the ESP8266 and 4 o
 
 ### Login and encryption
 
-Without `auth`, anyone on your network can use the keypad. There are two kinds of login:
+Without `auth`, anyone on your network can use the keypad. Use `encryption: true` unless you need to send commands by URL. Without `auth` or encryption, you get a warning while compiling. There are two kinds of login:
 
 | | `encryption: true` | `encryption: false` (default) |
 |---|---|---|
