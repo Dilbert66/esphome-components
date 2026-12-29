@@ -33,7 +33,7 @@ Complete sample configurations: [VistaAlarm.yaml](https://github.com/Dilbert66/e
 
 ## Upgrading from an earlier version
 
-These changes can affect a configuration that already works.
+These changes can affect a configuration that already works. See [CHANGES.md](CHANGES.md) for what is new.
 
 **Telegram bot**
 - Remove `skip_first: true`, and remove `!x.is_first_cmd` from your `/reboot` command. Both make the bot ignore the first command after a boot, and they are no longer needed to prevent a reboot loop.

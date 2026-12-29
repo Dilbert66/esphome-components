@@ -1,0 +1,31 @@
+# Changes
+
+Newest first. For everything that can affect a configuration that already works, see [Upgrading from an earlier version](README.md#upgrading-from-an-earlier-version) in the README.
+
+## 2026-12-28: Web keypad
+
+### Before you compile
+
+- The login password now needs at least 8 characters. A shorter one stops the build, and one that's easy to guess gives a warning. A generated password is best.
+- The default page is now version 3. Set `version: 2` to keep the older, smaller one.
+- If you use `js_local`, download the new page first: [`www_v3.js`](https://dilbert66.github.io/js_files/www_v3.js) for Vista or [`www_v3_dsc.js`](https://dilbert66.github.io/js_files/www_v3_dsc.js) for DSC. The old one still works, but with the weaker login.
+
+### After you upload
+
+- If you use `encryption: true`, log in once more. It takes a few seconds.
+- Press **Config > Reset** once in each browser, so that layout changes on your device show up. If you edited the layout in the browser, copy it first, because Reset removes it.
+
+### What's new
+
+- Guessing the login password is now much harder with `encryption: true` and the version 3 page. See [Login and encryption](README.md#login-and-encryption).
+- Compiling gives a warning if there's no login or no encryption. We recommend `encryption: true`.
+- The version 3 page is about half the size.
+- The DSC page can show a chime light if you set `sensor_chime` in the keypad layout.
+
+### Fixed in the version 3 page
+
+- The keypad stayed blank in new browsers when encryption was off.
+- Keys could arrive out of order when typed quickly.
+- Changes to the keypad layout on the device didn't show up in the browser.
+- The date, time, text and light colour controls didn't work properly.
+- With `button_left: true`, button H used the `button_disabled_E` setting.
