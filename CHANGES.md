@@ -2,6 +2,11 @@
 
 Newest first. For everything that can affect a configuration that already works, see [Upgrading from an earlier version](README.md#upgrading-from-an-earlier-version) in the README.
 
+## 2026-12-30: DSC Classic panels
+
+- The new component `dsc_classic_alarm_panel` connects to DSC Classic panels: PC1500, PC1550, PC2550 and PC3000. It is experimental, because it hasn't been tested with a real panel yet. See [DSC Classic alarm panel](README.md#dsc-classic-alarm-panel).
+- `dsc_alarm_panel`, for PowerSeries panels, has not changed.
+
 ## 2026-12-29: Web keypad
 
 - With `encryption: true` and the version 3 page, the device now refuses commands that aren't numbered, so that a recorded command can't be sent again. All version 3 pages since February 2025 number their commands, so you don't have to change anything.
