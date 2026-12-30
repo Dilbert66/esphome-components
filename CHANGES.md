@@ -2,6 +2,11 @@
 
 Newest first. For everything that can affect a configuration that already works, see [Upgrading from an earlier version](README.md#upgrading-from-an-earlier-version) in the README.
 
+## 2026-12-30: Web keypad
+
+- The page now also works with the [DSC Classic](https://github.com/Dilbert66/esphome-dscClassic) and [Vista 20SE](https://github.com/Dilbert66/esphome-vista20SE) projects. Each has its own keypad layout, see [Web keypad](README.md#web-keypad). This was tested with simulated panel data, not with a real panel.
+- Nothing changes for the other panels.
+
 ## 2026-12-30: DSC Classic panels
 
 - There is a new project for DSC Classic panels: [esphome-dscClassic](https://github.com/Dilbert66/esphome-dscClassic), for the PC1500, PC1550, PC2550 and PC3000. It is experimental, because it hasn't been tested with a real panel yet.

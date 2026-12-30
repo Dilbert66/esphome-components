@@ -487,7 +487,15 @@ Your alarm panel configuration goes next to this. The sample files show both tog
 | `config_url` | https://dilbert66.github.io/config_files/config_vista.yml | https://dilbert66.github.io/config_files/config_dsc.yml |
 | `js_url` | https://dilbert66.github.io/js_files/www_v3.js | https://dilbert66.github.io/js_files/www_v3.js |
 
-For DSC there is also a page with its own keypad style. Use these two files together:
+The page also works with my separate projects for older panels. Their sample configurations have it as an option:
+
+| | Vista 20SE | DSC Classic |
+|---|---|---|
+| Sample configuration | [Vista20SE.yaml](https://github.com/Dilbert66/esphome-vista20SE/blob/main/Vista20SE.yaml) | [DscClassicAlarm.yaml](https://github.com/Dilbert66/esphome-dscClassic/blob/main/DscClassicAlarm.yaml) |
+| `config_url` | https://dilbert66.github.io/config_files/config_vista20se.yml | https://dilbert66.github.io/config_files/config_dsc_classic.yml |
+| `js_url` | https://dilbert66.github.io/js_files/www_v3.js | https://dilbert66.github.io/js_files/www_v3.js |
+
+For DSC PowerSeries there is also a page with its own keypad style. Use these two files together:
 - `config_url`: https://dilbert66.github.io/config_files/config_v3_dsc_new.yml
 - `js_url`: https://dilbert66.github.io/js_files/www_v3_dsc.js
 
@@ -588,7 +596,7 @@ binary_sensor:
       sorting_weight: 1
 ```
 
-Lower weights come first. This works for the sensors of the Vista and DSC components.
+Lower weights come first. This works for the sensors of the Vista and DSC components, including the Vista 20SE and DSC Classic.
 
 ## License
 

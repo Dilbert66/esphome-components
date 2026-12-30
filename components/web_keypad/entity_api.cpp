@@ -11,12 +11,7 @@
 #include "esphome/core/log.h"
 #include "esphome/core/progmem.h"
 
-#ifdef USE_DSC_PANEL
-#include "esphome/components/dsc_alarm_panel/dscAlarm.h"
-#endif
-#ifdef USE_VISTA_PANEL
-#include "esphome/components/vista_alarm_panel/vistaalarm.h"
-#endif
+#include "alarm_panel.h"
 
 namespace esphome {
 namespace web_keypad {
@@ -36,7 +31,7 @@ static const char *get_object_id(EntityBase *entity, ObjectIdBuffer &buffer) {
   return buffer;
 }
 
-#if defined(USE_DSC_PANEL) || defined(USE_VISTA_PANEL)
+#ifdef USE_WEBKEYPAD_PANEL
 /// Id type assigned by the alarm panel, if any, otherwise the ESPHome object id. `buffer` is only used for the latter.
 [[maybe_unused]] static const char *get_panel_object_id(EntityBase *entity, ObjectIdBuffer &buffer) {
   const char *id_type = alarm_panel::get_id_type(entity);
