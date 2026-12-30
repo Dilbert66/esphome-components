@@ -1,0 +1,16 @@
+# Formatting of the DSC Classic component.
+Language: Cpp
+BasedOnStyle: LLVM
+ColumnLimit: 120
+IndentWidth: 2
+BreakBeforeBraces: Allman
+AllowShortFunctionsOnASingleLine: All
+AllowShortCaseLabelsOnASingleLine: true
+AllowShortIfStatementsOnASingleLine: Never
+AlwaysBreakTemplateDeclarations: No
+SortIncludes: false
+NamespaceIndentation: None
+SpacesBeforeTrailingComments: 1
+AccessModifierOffset: -2
+ReflowComments: false
+IndentPPDirectives: None
