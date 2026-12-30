@@ -13,8 +13,8 @@ example that it uses.
 
 ## Getting started
 
-You need an ESP32 board, the parts under [Wiring](#wiring), and ESPHome: either the ESPHome app in Home Assistant or the
-`esphome` command on a computer. The ESP8266 should work too, but nobody has compiled it yet.
+You need an ESP32 or ESP8266 board, the parts under [Wiring](#wiring), and ESPHome: either the ESPHome app in Home
+Assistant or the `esphome` command on a computer.
 
 ### 1. Set up the panel and the wiring
 
@@ -48,6 +48,8 @@ you replace its yaml.
 - **Pins:** set `dscclockpin`, `dscreadpin` and `dscpc16pin` to the GPIO numbers that you used.
 - **Reading only:** put a `#` in front of `dscwritepin` for the first test.
 - **Board:** change `board` under `esp32:` if you have another one.
+- **ESP8266:** put a `#` in front of each line of the `esp32:` section and of the ESP32 pins. Then remove the `#` in front
+  of the `esp8266:` section and the ESP8266 pins. Don't use GPIO16 for `dscclockpin`, because it has no interrupts.
 - **Zones:** there is one block for each zone under `binary_sensor:`. Copy a block to add a zone, and remove the ones that
   you don't use. The `id` has to be `z` and the zone number. You can choose the `name` and
   [`device_class`](https://www.home-assistant.io/integrations/binary_sensor/#device-class), such as `door`, `window` or
