@@ -6,12 +6,11 @@ Components to connect an alarm panel to [ESPHome](https://esphome.io), control i
 |---|---|---|---|
 | [`vista_alarm_panel`](#vista-alarm-panel) | Connects to Ademco/Honeywell Vista panels | | ESP32, ESP8266, RP2040 |
 | [`dsc_alarm_panel`](#dsc-alarm-panel) | Connects to DSC PowerSeries panels | | ESP32 recommended, ESP8266 and RP2040 also work |
-| [`dsc_classic_alarm_panel`](#dsc-classic-alarm-panel) | Connects to the older DSC Classic panels. Experimental. | | ESP32, ESP8266 |
 | [`telegram_bot`](#telegram-bot) | Sends messages and receives commands through Telegram | 2026.3.0 or newer | ESP32, or RP2040 with ESPHome 2026.11 or newer |
 | [`web_keypad`](#web-keypad) | Web page with a virtual keypad and all your sensors | 2026.8.0 or newer | ESP32 recommended, ESP8266 and RP2040 with fewer open pages |
 | `mg_lib` | Network library that `telegram_bot` and `web_keypad` need | | |
 
-**Contents:** [Installation](#installation) · [Upgrading](#upgrading-from-an-earlier-version) · [GPIO sensors](#gpio-sensors-on-the-esp32) · [Vista](#vista-alarm-panel) · [DSC](#dsc-alarm-panel) · [DSC Classic](#dsc-classic-alarm-panel) · [Telegram bot](#telegram-bot) · [Web keypad](#web-keypad) · [License](#license)
+**Contents:** [Installation](#installation) · [Upgrading](#upgrading-from-an-earlier-version) · [GPIO sensors](#gpio-sensors-on-the-esp32) · [Vista](#vista-alarm-panel) · [DSC](#dsc-alarm-panel) · [Telegram bot](#telegram-bot) · [Web keypad](#web-keypad) · [License](#license)
 
 ## Installation
 
@@ -30,7 +29,7 @@ To use your own copy instead, put the component folders in a directory such as `
 
 If a new version doesn't seem to be used, set `refresh: 0s` and run **Clean Build Files** once.
 
-Complete sample configurations: [VistaAlarm.yaml](https://github.com/Dilbert66/esphome-components/blob/main/VistaAlarm.yaml), [DscAlarm.yaml](https://github.com/Dilbert66/esphome-components/blob/main/DscAlarm.yaml) and [DscClassicAlarm.yaml](https://github.com/Dilbert66/esphome-components/blob/main/components/dsc_classic_alarm_panel/DscClassicAlarm.yaml).
+Complete sample configurations: [VistaAlarm.yaml](https://github.com/Dilbert66/esphome-components/blob/main/VistaAlarm.yaml) and [DscAlarm.yaml](https://github.com/Dilbert66/esphome-components/blob/main/DscAlarm.yaml).
 
 ## Upgrading from an earlier version
 
@@ -74,7 +73,7 @@ binary_sensor:
     use_interrupt: false
 ```
 
-The panel components keep reading the panel while the ESP32 writes to its flash, for example when it saves a setting. A `gpio` sensor that uses an interrupt prevents this. Everything still works, but a panel message can then be missed or garbled during a write. With `use_interrupt: false`, ESPHome checks the pin regularly instead, which is fast enough for doors, windows and motion sensors.
+Both panel components keep reading the panel while the ESP32 writes to its flash, for example when it saves a setting. A `gpio` sensor that uses an interrupt prevents this. Everything still works, but a panel message can then be missed or garbled during a write. With `use_interrupt: false`, ESPHome checks the pin regularly instead, which is fast enough for doors, windows and motion sensors.
 
 The ESP8266 and RP2040 don't need this.
 
@@ -100,6 +99,8 @@ Recently added or changed:
 
 ## DSC alarm panel
 
+For the older DSC Classic panels (PC1500, PC1550, PC2550 and PC3000), use [esphome-dscClassic](https://github.com/Dilbert66/esphome-dscClassic) instead.
+
 The full documentation, with wiring and all sensors, is in the main project: **https://github.com/Dilbert66/esphome-dsckeybus**
 
 There are two new text sensors, contributed by **canallaman**, who also contributed the trouble menu improvements:
@@ -124,19 +125,6 @@ text_sensor:
 | `dscdebuglevel` | `0` | 0 to 4 |
 
 > **Note:** keys sent while the panel is offline are refused and logged, not sent later. This includes panic and fire.
-
-## DSC Classic alarm panel
-
-For the older DSC Classic panels: PC1500, PC1550, PC2550 and PC3000. For PowerSeries panels, use [`dsc_alarm_panel`](#dsc-alarm-panel) instead. You can't use both on the same device.
-
-> **Experimental:** this component was tested with simulated panel data, but not yet with a real panel. If you try it, please [report how it goes](https://github.com/Dilbert66/esphome-components/issues) and tell which panel you have.
-
-The full documentation is in the [README of the component](components/dsc_classic_alarm_panel/README.md). If you are new to ESPHome, begin with [Getting started](components/dsc_classic_alarm_panel/README.md#getting-started).
-
-- It shows open zones, ready, armed, alarm, fire and trouble, and can arm, disarm and send keys. The sensor ids and actions are the same as those of `dsc_alarm_panel`, where the panel supports them.
-- The PGM terminal of the panel has to be set to PC16-OUT and connected to a third input pin. Without it, the component shows nothing.
-- Classic panels don't report AC and battery status, user names or an event log.
-- `web_keypad` doesn't support this component yet.
 
 ## Telegram bot
 

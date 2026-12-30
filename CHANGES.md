@@ -4,7 +4,8 @@ Newest first. For everything that can affect a configuration that already works,
 
 ## 2026-12-30: DSC Classic panels
 
-- The new component `dsc_classic_alarm_panel` connects to DSC Classic panels: PC1500, PC1550, PC2550 and PC3000. It is experimental, because it hasn't been tested with a real panel yet. See [DSC Classic alarm panel](README.md#dsc-classic-alarm-panel).
+- There is a new project for DSC Classic panels: [esphome-dscClassic](https://github.com/Dilbert66/esphome-dscClassic), for the PC1500, PC1550, PC2550 and PC3000. It is experimental, because it hasn't been tested with a real panel yet.
+- For a few hours, its component `dsc_classic_alarm_panel` was in this repository. If you load it from here, change the `source:` to `github://Dilbert66/esphome-dscClassic@main`.
 - `dsc_alarm_panel`, for PowerSeries panels, has not changed.
 
 ## 2026-12-29: Web keypad
