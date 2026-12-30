@@ -30,6 +30,7 @@ from esphome.const import (
     CONF_NAME,
     CONF_OTA,
     CONF_PASSWORD,
+    CONF_PLATFORM,
     CONF_PORT,
     CONF_USERNAME,
     CONF_VERSION,
@@ -45,11 +46,13 @@ DEPENDENCIES = ["network"]
 AUTO_LOAD = ["json", "mg_lib"]
 
 CONF_ALLOWED_ORIGINS = "allowed_origins"
+CONF_AUTO_SORT = "auto_sort"
 CONF_CERTIFICATE = "certificate"
 CONF_CERTIFICATE_KEY = "certificate_key"
 CONF_CONFIG_LOCAL = "config_local"
 CONF_CONFIG_URL = "config_url"
 CONF_ENCRYPTION = "encryption"
+CONF_ID_CODE = "id_code"
 CONF_IDLE_TIMEOUT = "idle_timeout"
 CONF_JS_LOCAL = "js_local"
 CONF_PARTITIONS = "partitions"
@@ -90,6 +93,17 @@ COMMON_PASSWORDS = {
 # Still accepted, so that existing configurations keep working, but the server does not use them.
 OPTIONS_WITHOUT_EFFECT = (CONF_CERTIFICATE, CONF_CERTIFICATE_KEY, CONF_STACK_SIZE)
 
+# For `auto_sort`: the components with alarm sensors, and the order of their id codes on the page. The codes of the
+# partitions are without the partition number.
+ALARM_PLATFORMS = ("dsc_alarm_panel", "vista_alarm_panel", "dsc_classic_alarm_panel", "vista20se")
+PARTITION_CODES = [
+    *("ss", "ps", "msg", "ln1", "ln2", "rdy", "arm", "arma", "arms", "armi", "armn", "al", "alm", "fa", "fire"),
+    *("tr", "trbl", "byp", "chm", "za", "user", "kp", "bp"),
+]
+PANEL_CODES = ["ss", "tr", "tr_msg", "ac", "bat", "zs", "evt", "lrr", "rf", "kb"]
+FIRST_AUTO_GROUP_WEIGHT = -4  # before the groups of the page itself, which start at -1
+AUTO_GROUP_WEIGHT_STEP = 0.01
+
 # The page for each version of the `version` option
 DEFAULT_JS_URLS = {
     2: "https://dilbert66.github.io/js_files/www.js",
@@ -115,10 +129,14 @@ def _set_default_urls(config: ConfigType) -> ConfigType:
 
 
 def _validate_sorting_groups(config: ConfigType) -> ConfigType:
-    if CONF_SORTING_GROUPS in config and config[CONF_VERSION] != 3:
+    if config[CONF_VERSION] == 3:
+        return config
+    if CONF_SORTING_GROUPS in config:
         raise cv.Invalid(
             f"'{CONF_SORTING_GROUPS}' is only supported in 'web_keypad' version 3"
         )
+    if config[CONF_AUTO_SORT]:
+        raise cv.Invalid(f"'{CONF_AUTO_SORT}' is only supported in 'web_keypad' version 3")
     return config
 
 
@@ -274,6 +292,8 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional(CONF_INCLUDE_INTERNAL, default=False): cv.boolean,
             cv.Optional(CONF_LOG, default=False): cv.boolean,
             cv.Optional(CONF_OTA, default=False): cv.boolean,
+            # Group and sort the alarm sensors by their id codes
+            cv.Optional(CONF_AUTO_SORT, default=False): cv.boolean,
             cv.Optional(CONF_SORTING_GROUPS): cv.ensure_list(SORTING_GROUP_SCHEMA),
             # See OPTIONS_WITHOUT_EFFECT
             cv.Optional(CONF_CERTIFICATE): cv.string,
@@ -300,15 +320,87 @@ def _sorting_group_hash(group_id) -> int:
     return fnv1a_32bit_hash(str(group_id)) if group_id is not None else 0
 
 
+def _auto_position(code: str) -> tuple[str, float] | None:
+    """The id of the group and the weight for the id code of an alarm sensor."""
+    if match := re.fullmatch(r"z(\d+)", code):
+        return "zones", int(match[1])
+    if match := re.fullmatch(r"r(\d+)", code):
+        return "relays", int(match[1])
+    if code in PANEL_CODES:
+        return "panel", PANEL_CODES.index(code)
+    if (match := re.fullmatch(r"(\w+)_(\d+)", code)) and match[1] in PARTITION_CODES:
+        return f"partition{int(match[2])}", PARTITION_CODES.index(match[1])
+    return None
+
+
+def _get_auto_positions() -> dict[str, tuple[str, float]]:
+    """The group and weight of each alarm sensor, by the id of the sensor. Empty without `auto_sort`."""
+    if not CORE.config[CONF_WEB_KEYPAD][CONF_AUTO_SORT]:
+        return {}
+    positions = {}
+    for domain in ("binary_sensor", "text_sensor"):
+        for sensor in CORE.config.get(domain, []):
+            if sensor.get(CONF_PLATFORM) not in ALARM_PLATFORMS:
+                continue
+            sensor_id = sensor[CONF_ID].id
+            if position := _auto_position(sensor.get(CONF_ID_CODE) or sensor_id):
+                positions[sensor_id] = position
+    return positions
+
+
+def _get_auto_groups(positions: dict, sorting_groups: list[ConfigType]) -> list[tuple[str, str, float]]:
+    """Id, name and weight of the groups that `auto_sort` needs and that are not in `sorting_groups`."""
+    used = {group for group, _ in positions.values()}
+    own_weights = {
+        group[CONF_ID].id: group.get(CONF_SORTING_WEIGHT, DEFAULT_SORTING_WEIGHT) for group in sorting_groups
+    }
+    partitions = sorted(
+        int(match[1]) for group in used | set(own_weights) if (match := re.fullmatch(r"partition(\d+)", group))
+    )
+    names = {
+        "zones": "Zones",
+        **{f"partition{number}": f"Partition {number}" for number in partitions},
+        "panel": "Panel",
+        "relays": "Relays",
+    }
+    groups = []
+    weight = FIRST_AUTO_GROUP_WEIGHT
+    for group_id, name in names.items():
+        if group_id in own_weights:
+            weight = own_weights[group_id]  # the next one comes right after it
+        elif group_id in used:
+            weight = round(weight + AUTO_GROUP_WEIGHT_STEP, 2)
+            groups.append((group_id, name, weight))
+    return groups
+
+
+async def _add_auto_sorting(web_keypad, config: ConfigType) -> None:
+    """Set the positions of the alarm sensors without sorting options of their own."""
+    positions = _get_auto_positions()
+    for group_id, name, weight in _get_auto_groups(positions, config.get(CONF_SORTING_GROUPS, [])):
+        cg.add(web_keypad.add_sorting_group(_sorting_group_hash(group_id), name, weight))
+    for domain in ("binary_sensor", "text_sensor"):
+        for sensor in CORE.config.get(domain, []):
+            # Those with options of their own call add_entity_config()
+            if (position := positions.get(sensor[CONF_ID].id)) and not sensor.get(CONF_WEB_KEYPAD):
+                entity = await cg.get_variable(sensor[CONF_ID])
+                group_id, weight = position
+                cg.add(web_keypad.add_entity_config(entity, weight, _sorting_group_hash(group_id)))
+
+
 async def add_entity_config(entity, config: ConfigType) -> None:
-    """Set the position of an entity on the page, from its WEBKEYPAD_SORTING_SCHEMA options."""
+    """Set the position of an entity on the page, from its WEBKEYPAD_SORTING_SCHEMA options.
+
+    With `auto_sort`, an option that is not set gets the automatic value.
+    """
+    auto_group, auto_weight = _get_auto_positions().get(str(entity), (None, DEFAULT_SORTING_WEIGHT))
     web_keypad = await cg.get_variable(config[CONF_WEB_KEYPAD_ID])
     cg.add_define("USE_WEBSERVER_SORTING")
     cg.add(
         web_keypad.add_entity_config(
             entity,
-            config.get(CONF_SORTING_WEIGHT, DEFAULT_SORTING_WEIGHT),
-            _sorting_group_hash(config.get(CONF_SORTING_GROUP_ID)),
+            config.get(CONF_SORTING_WEIGHT, auto_weight),
+            _sorting_group_hash(config.get(CONF_SORTING_GROUP_ID, auto_group)),
         )
     )
 
@@ -563,5 +655,10 @@ async def to_code(config: ConfigType) -> None:
                     group.get(CONF_SORTING_WEIGHT, DEFAULT_SORTING_WEIGHT),
                 )
             )
+
+    if config[CONF_AUTO_SORT]:
+        cg.add_define("USE_WEBSERVER_SORTING")
+        # A job of its own, because it waits for the sensors
+        CORE.add_job(_add_auto_sorting, var, config)
 
     _remove_old_mongoose_source()
