@@ -333,18 +333,25 @@ def _auto_position(code: str) -> tuple[str, float] | None:
     return None
 
 
+def _get_alarm_sensors() -> list[ConfigType]:
+    """Only these surely have an id: some other platforms are a group of sensors without one."""
+    return [
+        sensor
+        for domain in ("binary_sensor", "text_sensor")
+        for sensor in CORE.config.get(domain, [])
+        if sensor.get(CONF_PLATFORM) in ALARM_PLATFORMS
+    ]
+
+
 def _get_auto_positions() -> dict[str, tuple[str, float]]:
     """The group and weight of each alarm sensor, by the id of the sensor. Empty without `auto_sort`."""
     if not CORE.config[CONF_WEB_KEYPAD][CONF_AUTO_SORT]:
         return {}
     positions = {}
-    for domain in ("binary_sensor", "text_sensor"):
-        for sensor in CORE.config.get(domain, []):
-            if sensor.get(CONF_PLATFORM) not in ALARM_PLATFORMS:
-                continue
-            sensor_id = sensor[CONF_ID].id
-            if position := _auto_position(sensor.get(CONF_ID_CODE) or sensor_id):
-                positions[sensor_id] = position
+    for sensor in _get_alarm_sensors():
+        sensor_id = sensor[CONF_ID].id
+        if position := _auto_position(sensor.get(CONF_ID_CODE) or sensor_id):
+            positions[sensor_id] = position
     return positions
 
 
@@ -379,13 +386,12 @@ async def _add_auto_sorting(web_keypad, config: ConfigType) -> None:
     positions = _get_auto_positions()
     for group_id, name, weight in _get_auto_groups(positions, config.get(CONF_SORTING_GROUPS, [])):
         cg.add(web_keypad.add_sorting_group(_sorting_group_hash(group_id), name, weight))
-    for domain in ("binary_sensor", "text_sensor"):
-        for sensor in CORE.config.get(domain, []):
-            # Those with options of their own call add_entity_config()
-            if (position := positions.get(sensor[CONF_ID].id)) and not sensor.get(CONF_WEB_KEYPAD):
-                entity = await cg.get_variable(sensor[CONF_ID])
-                group_id, weight = position
-                cg.add(web_keypad.add_entity_config(entity, weight, _sorting_group_hash(group_id)))
+    for sensor in _get_alarm_sensors():
+        # Those with options of their own call add_entity_config()
+        if (position := positions.get(sensor[CONF_ID].id)) and not sensor.get(CONF_WEB_KEYPAD):
+            entity = await cg.get_variable(sensor[CONF_ID])
+            group_id, weight = position
+            cg.add(web_keypad.add_entity_config(entity, weight, _sorting_group_hash(group_id)))
 
 
 async def add_entity_config(entity, config: ConfigType) -> None:
