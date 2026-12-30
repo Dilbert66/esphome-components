@@ -8,7 +8,96 @@ use one of the two.
 format from [the fork by sfossen](https://github.com/sfossen/dscKeybusInterface/tree/DSC_PC3000). It was tested with
 simulated panel data, not with a real panel.
 
-`DscClassicAlarm.yaml` is a complete example.
+New to this? Follow [Getting started](#getting-started). [`DscClassicAlarm.yaml`](DscClassicAlarm.yaml) is the complete
+example that it uses.
+
+## Getting started
+
+You need an ESP32 board, the parts under [Wiring](#wiring), and ESPHome: either the ESPHome app in Home Assistant or the
+`esphome` command on a computer. The ESP8266 should work too, but nobody has compiled it yet.
+
+### 1. Set up the panel and the wiring
+
+Do [Panel settings](#panel-settings) and [Wiring](#wiring) first. Leave out the transistor for `dscwritepin` for now.
+Without it the device can only read, so it can't do anything to your alarm while you check that it works.
+
+### 2. Create the configuration
+
+Create a new device in ESPHome and replace its whole yaml with the contents of
+[`DscClassicAlarm.yaml`](DscClassicAlarm.yaml). With the `esphome` command, save the file in a new folder instead.
+ESPHome downloads the component from GitHub by itself.
+
+### 3. Add your passwords
+
+The `!secret` lines in the yaml take their values from a file named `secrets.yaml`. In Home Assistant, open it with
+**Secrets** in ESPHome. Otherwise create it next to the yaml. It needs these lines, with your own values:
+
+```yaml
+wifi_ssid: "your wifi name"
+wifi_password: "your wifi password"   # at least 8 characters
+access_code: "1234"                   # the alarm code that is used to arm. Keep the quotes.
+ota_password: "choose a password"     # for later updates over wifi
+encryption_key: "paste a key here"    # for the connection with Home Assistant
+```
+
+Make your own encryption key with `openssl rand -base64 32`, or copy the one that ESPHome made for the new device before
+you replace its yaml.
+
+### 4. Change the yaml to suit your system
+
+- **Pins:** set `dscclockpin`, `dscreadpin` and `dscpc16pin` to the GPIO numbers that you used.
+- **Reading only:** put a `#` in front of `dscwritepin` for the first test.
+- **Board:** change `board` under `esp32:` if you have another one.
+- **Zones:** there is one block for each zone under `binary_sensor:`. Copy a block to add a zone, and remove the ones that
+  you don't use. The `id` has to be `z` and the zone number. You can choose the `name` and
+  [`device_class`](https://www.home-assistant.io/integrations/binary_sensor/#device-class), such as `door`, `window` or
+  `motion`:
+
+```yaml
+  - platform: dsc_classic_alarm_panel
+    id: z4
+    name: "Kitchen window"
+    device_class: window
+```
+
+Leave the other sensors as they are. Their ids tell the component what to show, see [Sensors](#sensors). In yaml the
+spaces at the start of a line matter, so keep new blocks lined up with the others.
+
+### 5. Install
+
+Connect the board with USB and choose **Install** in ESPHome, or run `esphome run DscClassicAlarm.yaml`. Later updates
+can go over wifi. Don't power the board from USB and the panel at the same time.
+
+### 6. Check the log
+
+Open the log in ESPHome, or run `esphome logs DscClassicAlarm.yaml`. With `dscdebuglevel: 2` you should see
+`Panel connected`, and a line like this each time something changes:
+
+```
+Panel: 00 40 00  PC16: 00 00
+```
+
+The values are the lights of zones 9-16, the lights of zones 1-8 and the keypad lights, then the zones in alarm and the
+panel status. Here zone 2 is open. Open and close each zone, and compare the sensors with your keypad.
+
+| Message in the log | What to check |
+|---|---|
+| `No data from the panel` | Clock and data wiring, and the ground between the panel and the board |
+| `The PC16 pin is always high` | The PC16-OUT setting of the panel, and the wiring of the PGM terminal |
+| `The panel sends ... bits` | This isn't a Classic panel, or the clock signal is bad |
+| `Keys not sent: there is no write pin` | Normal while `dscwritepin` is turned off |
+
+### 7. Add it to Home Assistant
+
+Home Assistant finds the device by itself under **Settings > Devices & services**. It asks for the encryption key from
+step 3. The sensors appear on the device page.
+
+### 8. Turn on arming and disarming
+
+Once all the sensors are right, add the transistor, remove the `#` in front of `dscwritepin` and install again. Test it
+while you are at home. If a monitoring company watches your alarm, tell them first.
+
+Then you can use the [actions](#actions) in your automations and dashboards.
 
 ## Panel settings
 
@@ -68,6 +157,29 @@ and writing isn't supported.
 | `za_1` | zone that triggered the last alarm |
 | `bp_1` | `1` while the keypad beeps |
 | `kp_1` | `fire`, `aux` or `panic` when that key is pressed on a keypad |
+
+## Actions
+
+With the name `dscclassic` from the example, the actions in Home Assistant start with `esphome.dscclassic_`:
+
+| Action | Data | |
+|---|---|---|
+| `alarm_arm_away` | | arms with `accesscode` |
+| `alarm_arm_home` | | arms stay with `accesscode` |
+| `alarm_arm_night` | `code` | arms without entry delay. Uses `accesscode` if the code is empty. |
+| `alarm_disarm` | `code` | always needs the code |
+| `alarm_keypress` | `keys` | sends keys, like `*2` or `#` |
+| `alarm_keypress_partition` | `keys`, `partition` | the same, for the keypad card. The partition is always 1. |
+| `alarm_trigger_fire`, `alarm_trigger_panic` | | **sets off a real alarm** |
+| `set_alarm_state` | `state`, `code`, `partition` | `S` stay, `A` away, `N` night, `D` disarm, `F` fire, `P` panic |
+
+For example, to arm when you leave:
+
+```yaml
+action: esphome.dscclassic_alarm_arm_away
+```
+
+With MQTT, send `{"state": "A"}`, `{"state": "D", "code": "1234"}` or `{"keys": "*2"}` to `dscclassic/alarm/set`.
 
 ## Limits of the Classic series
 
