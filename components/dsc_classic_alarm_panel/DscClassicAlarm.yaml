@@ -1,0 +1,191 @@
+# Example for the DSC Classic series: PC1500, PC1550, PC2550 and PC3000.
+# EXPERIMENTAL: not yet tested with a real panel.
+# See README.md for the wiring and the panel settings that this needs.
+substitutions:
+  name: "dscclassic" #unique network name
+  friendlyName: "DSCClassic" #friendly name for this device
+  panelId: DSCClassic #used as the service variable name
+
+dsc_classic_alarm_panel:
+  id: $panelId
+
+  #used to arm. The Classic series has no arm keys that work without a code.
+  accesscode: !secret access_code
+
+  #0 = off, 1 = commands, 2 = also all panel data, 4 = also show the keys, including access codes!
+  dscdebuglevel: 2
+
+  ##ESP32 Pins
+  dscclockpin: 22
+  dscreadpin: 21
+  dscpc16pin: 17  #PGM terminal
+  dscwritepin: 18 #remove this line to only read the panel
+
+  ##ESP8266 Pins
+  #dscclockpin: 5
+  #dscreadpin: 4
+  #dscpc16pin: 13
+  #dscwritepin: 15
+
+  #if true the available states will be:
+  #triggered,armed_home,armed_away,armed_night,arming,ready,not_ready
+  #if false the states will be:
+  #triggered,armed_home,armed_away,armed_night,arming,disarmed
+  detailed_partition_state: false
+
+esp32:
+  board: nodemcu-32s
+  framework:
+    type: esp-idf
+    version: recommended
+
+#esp8266:
+  #board: nodemcuv2
+
+external_components:
+  - source: my_components #copy the dsc_classic_alarm_panel directory to my_components
+    components: [dsc_classic_alarm_panel]
+
+esphome:
+  name: $name
+  friendly_name: $friendlyName
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: "$name"
+    password: !secret wifi_password
+
+logger:
+  baud_rate: 115200
+  level: DEBUG
+
+#remove this section to use mqtt instead. Commands go to the topic <topic_prefix>/alarm/set
+api:
+  encryption:
+    key: !secret encryption_key
+  custom_services: true
+
+#mqtt:
+  #broker: 192.168.2.175
+  #username: mqttuser
+  #password: !secret mqtt_password
+  #topic_prefix: $name
+
+safe_mode:
+
+ota:
+  password: !secret ota_password
+  platform: esphome
+
+# The id tells what a sensor shows. To use another id, set the type with "id_code:" instead.
+binary_sensor:
+# zones: z1 to z8, or z1 to z16 on a PC3000
+  - platform: dsc_classic_alarm_panel
+    id: z1
+    name: "Front door z1"
+    device_class: door
+
+  - platform: dsc_classic_alarm_panel
+    id: z2
+    name: "Garage door z2"
+    device_class: door
+
+  - platform: dsc_classic_alarm_panel
+    id: z3
+    name: "Motion z3"
+    device_class: motion
+
+  - platform: dsc_classic_alarm_panel
+    id: rdy_1
+    name: "Ready partition 1"
+
+  - platform: dsc_classic_alarm_panel
+    id: arm_1
+    name: "Armed partition 1"
+
+  - platform: dsc_classic_alarm_panel
+    id: al_1
+    name: "Alarm Status partition 1"
+
+  - platform: dsc_classic_alarm_panel
+    id: fa_1
+    name: "Fire Status partition 1"
+    device_class: smoke
+
+  - platform: dsc_classic_alarm_panel
+    id: tr
+    name: "Trouble Status"
+    device_class: problem
+
+text_sensor:
+# connection to the panel: online/offline
+  - platform: dsc_classic_alarm_panel
+    id: ss
+    name: "System Status"
+    icon: "mdi:shield"
+
+# open zones and zones in alarm, like OP:1,AL:4
+  - platform: dsc_classic_alarm_panel
+    id: zs
+    name: "Zone Status"
+    icon: "mdi:shield"
+
+# partition state for the Home Assistant alarm panel
+  - platform: dsc_classic_alarm_panel
+    id: ps_1
+    name: "Status partition 1"
+    icon: "mdi:shield"
+
+  - platform: dsc_classic_alarm_panel
+    id: msg_1
+    name: "Msg partition 1"
+    icon: "mdi:alert-box"
+
+# virtual lcd keypad
+  - platform: dsc_classic_alarm_panel
+    id: ln1_1
+    name: "line1 partition 1"
+    icon: "mdi:alert-box"
+
+  - platform: dsc_classic_alarm_panel
+    id: ln2_1
+    name: "line2 partition 1"
+    icon: "mdi:alert-box"
+
+  - platform: dsc_classic_alarm_panel
+    id: bp_1
+    name: "beeps partition 1"
+    icon: "mdi:alert-box"
+
+# name of the zone that triggered the last alarm
+  - platform: dsc_classic_alarm_panel
+    id: za_1
+    name: "zone alarm partition 1"
+    icon: "mdi:alert-box"
+
+# fire, aux or panic key pressed on a keypad
+  - platform: dsc_classic_alarm_panel
+    id: kp_1
+    name: "keypad alarm partition 1"
+    icon: "mdi:alert-box"
+
+switch:
+    #shows status of connection to panel. You can disconnect before upload using the switch.
+  - platform: template
+    name: "Connection"
+    id: connection_status_switch
+    optimistic: true
+    restore_mode: DISABLED
+    lambda: |-
+      return dsc.keybusConnected;
+    icon: "mdi:shield-link-variant"
+    turn_on_action:
+      - switch.toggle: restart_switch
+    turn_off_action:
+      - lambda: |-
+          disconnectKeybus();
+
+  - platform: restart
+    id: restart_switch
