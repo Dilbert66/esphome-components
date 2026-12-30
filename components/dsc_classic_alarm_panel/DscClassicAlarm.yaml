@@ -43,7 +43,7 @@ esp32:
   #board: nodemcuv2
 
 external_components:
-  - source: github://Dilbert66/esphome-components@dev
+  - source: github://Dilbert66/esphome-components@main
   #- source: my_components #or copy the dsc_classic_alarm_panel directory to my_components and use this line instead
     components: [dsc_classic_alarm_panel]
     refresh: 10min
