@@ -1741,19 +1741,27 @@ bool Vista::handle()
       pushCmdQueueItem(gidx);
       return 1;
     }
-    // unknown
+    // Phone module (4285/4286) command. Sent when its access code is set in *28, e.g.:
+    //   F8 20 30 C0 00 F8
+    //   F8 20 20 80 48
+    // The upper half of the 3rd byte is the number of bytes that follow, including the checksum
     if (x == 0xF8)
     {
       vistaSerial->setBaud(4800);
       gidx = 0;
-      _cbuf[gidx++] = x;                                         // cmd byte
-      readChars(1, _cbuf, &gidx);                                // header byte
-      readChars(1, _cbuf, &gidx);                                // len byte
-      readChars(_cbuf[2], _cbuf, &gidx);                         // read len bytes
-      if (gidx != _cbuf[2] + 3 || !validChksum(_cbuf, 0, gidx))  // incomplete, too long or damaged
+      _cbuf[gidx++] = x;           // cmd byte
+      readChars(2, _cbuf, &gidx);  // header and len byte
+      const int len = (uint8_t) _cbuf[2] >> 4;
+      readChars(len, _cbuf, &gidx);
+      if (len == 0 || gidx != len + 3 || !validChksum(_cbuf, 0, gidx))  // incomplete or damaged
         _cbuf[12] = 0x77;
       else
         _newCmd = true;
+#ifdef MONITORTX
+      // store the previous panel sent data in _extcmd buffer for later use
+      memset(_extcmd, 0, OUTBUFSIZE);
+      memcpy(_extcmd, _cbuf, 6);
+#endif
       pushCmdQueueItem(gidx);
       return 1;
     }
