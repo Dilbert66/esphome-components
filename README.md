@@ -79,6 +79,8 @@ The ESP8266 and RP2040 don't need this.
 
 ## Vista alarm panel
 
+For the Vista 20SE and 25IT, use [esphome-vista20SE](https://github.com/Dilbert66/esphome-vista20SE) instead. The `vista20se` component in this repository is the old version.
+
 The full documentation, with wiring and panel programming, is in the main project: **https://github.com/Dilbert66/esphome-vistaECP**
 
 Recently added or changed:
