@@ -19,7 +19,7 @@ dsc_classic_alarm_panel:
   dscclockpin: 22
   dscreadpin: 21
   dscpc16pin: 17  #PGM terminal
-  dscwritepin: 18 #remove this line to only read the panel
+  dscwritepin: 18 #put a # in front of this line to only read the panel
 
   ##ESP8266 Pins
   #dscclockpin: 5
@@ -43,8 +43,10 @@ esp32:
   #board: nodemcuv2
 
 external_components:
-  - source: my_components #copy the dsc_classic_alarm_panel directory to my_components
+  - source: github://Dilbert66/esphome-components@dev
+  #- source: my_components #or copy the dsc_classic_alarm_panel directory to my_components and use this line instead
     components: [dsc_classic_alarm_panel]
+    refresh: 10min
 
 esphome:
   name: $name
