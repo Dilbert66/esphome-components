@@ -19,12 +19,7 @@
 #ifdef USE_WIFI
 #include "esphome/components/wifi/wifi_component.h"
 #endif
-#ifdef USE_DSC_PANEL
-#include "esphome/components/dsc_alarm_panel/dscAlarm.h"
-#endif
-#ifdef USE_VISTA_PANEL
-#include "esphome/components/vista_alarm_panel/vistaalarm.h"
-#endif
+#include "alarm_panel.h"
 #ifdef USE_ESP32
 #include <esp_heap_caps.h>
 #include <esp_system.h>
@@ -547,7 +542,7 @@ bool WebServer::send_keys_(const std::string &keys, int partition) {
     this->key_service_(keys, partition);
     return true;
   }
-#if defined(USE_DSC_PANEL) || defined(USE_VISTA_PANEL)
+#ifdef USE_WEBKEYPAD_PANEL
   if (alarm_panel::alarmPanelPtr != nullptr) {
     alarm_panel::alarmPanelPtr->alarm_keypress_partition(keys, partition);
     return true;
