@@ -573,7 +573,20 @@ curl --digest -u username:password -d "" "http://192.168.1.50/alarm_panel/alarm_
 
 ### Sorting groups
 
-You can group the sensors on the page (not with `version: 2`):
+You can group the sensors on the page (not with `version: 2`). The easiest way is to let `auto_sort` do it:
+
+```yaml
+web_keypad:
+  # ...
+  version: 3
+  auto_sort: true
+```
+
+It uses the id codes of the alarm sensors to make these groups, in this order: **Zones** by zone number, **Partition 1**, **Partition 2** and so on, **Panel** (such as system status, trouble, AC and battery) and **Relays**. Other entities, such as a template button, stay where they are.
+
+To rename or move one of these groups, add it to `sorting_groups` with the id `zones`, `partition1`, `panel` or `relays`. Automatic groups that you don't add come right after the one before them in the list above.
+
+You can also set the groups yourself, with or without `auto_sort`. Options that you set on a sensor are always kept:
 
 ```yaml
 web_keypad:

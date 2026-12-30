@@ -4,8 +4,9 @@ Newest first. For everything that can affect a configuration that already works,
 
 ## 2026-12-30: Web keypad
 
+- The new option `auto_sort: true` groups and sorts the alarm sensors on the version 3 page, without options on each sensor. It is off by default. See [Sorting groups](README.md#sorting-groups).
 - The page now also works with the [DSC Classic](https://github.com/Dilbert66/esphome-dscClassic) and [Vista 20SE](https://github.com/Dilbert66/esphome-vista20SE) projects. Each has its own keypad layout, see [Web keypad](README.md#web-keypad). This was tested with simulated panel data, not with a real panel.
-- Nothing changes for the other panels.
+- Nothing changes for the other panels, unless you turn on `auto_sort`.
 
 ## 2026-12-30: DSC Classic panels
 
