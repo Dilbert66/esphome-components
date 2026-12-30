@@ -533,7 +533,7 @@ void SoftwareSerial::rxBits()
       // 2nd stop bit and save byte
       if (m_rxCurBit == m_dataBits + 1)
       {
-        uint8_t bits = cycles / m_bitCycles;
+        int bits = cycles / m_bitCycles;  // not a uint8_t: that wraps after a pause of 256 bits
         ++m_rxCurBit;
         cycles -= m_bitCycles;
         // Store the received value in the buffer unless we have an overflow
