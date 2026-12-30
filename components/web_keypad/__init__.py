@@ -128,16 +128,16 @@ def _set_default_urls(config: ConfigType) -> ConfigType:
     }
 
 
-def _validate_sorting_groups(config: ConfigType) -> ConfigType:
+def _validate_sorting(config: ConfigType) -> ConfigType:
     if config[CONF_VERSION] == 3:
-        return config
+        return {CONF_AUTO_SORT: True, **config}
     if CONF_SORTING_GROUPS in config:
         raise cv.Invalid(
             f"'{CONF_SORTING_GROUPS}' is only supported in 'web_keypad' version 3"
         )
-    if config[CONF_AUTO_SORT]:
+    if config.get(CONF_AUTO_SORT):
         raise cv.Invalid(f"'{CONF_AUTO_SORT}' is only supported in 'web_keypad' version 3")
-    return config
+    return {**config, CONF_AUTO_SORT: False}
 
 
 def _validate_origin(value) -> str:
@@ -292,8 +292,8 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional(CONF_INCLUDE_INTERNAL, default=False): cv.boolean,
             cv.Optional(CONF_LOG, default=False): cv.boolean,
             cv.Optional(CONF_OTA, default=False): cv.boolean,
-            # Group and sort the alarm sensors by their id codes
-            cv.Optional(CONF_AUTO_SORT, default=False): cv.boolean,
+            # Group and sort the alarm sensors by their id codes. On by default with version 3.
+            cv.Optional(CONF_AUTO_SORT): cv.boolean,
             cv.Optional(CONF_SORTING_GROUPS): cv.ensure_list(SORTING_GROUP_SCHEMA),
             # See OPTIONS_WITHOUT_EFFECT
             cv.Optional(CONF_CERTIFICATE): cv.string,
@@ -302,7 +302,7 @@ CONFIG_SCHEMA = cv.All(
         }
     ).extend(cv.COMPONENT_SCHEMA),
     _set_default_urls,
-    _validate_sorting_groups,
+    _validate_sorting,
     _validate_ota,
     _warn_unprotected,
     _warn_options_without_effect,

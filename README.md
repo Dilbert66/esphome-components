@@ -43,6 +43,7 @@ These changes can affect a configuration that already works. See [CHANGES.md](CH
 
 **Web keypad**
 - The default page is now `version: 3`. Set `version: 2` to keep the older page, which also takes less space on the device.
+- The version 3 page now groups and sorts the alarm sensors by itself. Groups and weights that you set are kept. Set `auto_sort: false` for the page as it was. See [Sorting groups](#sorting-groups).
 - Commands sent by URL must use POST. A GET request gets error 405. Reading a state with GET still works.
 - Requests that come from another website are refused with error 403. If you use a proxy, see [`allowed_origins`](#web-keypad-options).
 - With `encryption: true`, only the page itself can send commands. Scripts and Home Assistant REST calls to the URLs no longer work.
@@ -520,6 +521,7 @@ Vista:
 | `js_url`, `js_local` | page for `version` | The page itself, from a URL or a file |
 | `local` | `true` | Store the page on the device. With `false` the browser loads it from `js_url`, which needs internet access. |
 | `css_url`, `css_include` | none | Extra style sheet, from a URL or a file |
+| `auto_sort` | `true` | Group and sort the alarm sensors, see [below](#sorting-groups). Always off with `version: 2`. |
 | `sorting_groups` | none | Groups for your sensors, see [below](#sorting-groups) |
 | `log` | `false` | Show the ESPHome log on the page |
 | `ota` | `false` | Allow firmware uploads on the page. Needs an `ota:` section. With `auth`, the browser asks for the login. The file isn't encrypted and contains your passwords, see [Login and encryption](#login-and-encryption). |
@@ -573,18 +575,11 @@ curl --digest -u username:password -d "" "http://192.168.1.50/alarm_panel/alarm_
 
 ### Sorting groups
 
-You can group the sensors on the page (not with `version: 2`). The easiest way is to let `auto_sort` do it:
-
-```yaml
-web_keypad:
-  # ...
-  version: 3
-  auto_sort: true
-```
-
-It uses the id codes of the alarm sensors to make these groups, in this order: **Zones** by zone number, **Partition 1**, **Partition 2** and so on, **Panel** (such as system status, trouble, AC and battery) and **Relays**. Other entities, such as a template button, stay where they are.
+The version 3 page groups and sorts your alarm sensors by itself. It uses their id codes to make these groups, in this order: **Zones** by zone number, **Partition 1**, **Partition 2** and so on, **Panel** (such as system status, trouble, AC and battery) and **Relays**. Other entities, such as a template button, stay where they are.
 
 To rename or move one of these groups, add it to `sorting_groups` with the id `zones`, `partition1`, `panel` or `relays`. Automatic groups that you don't add come right after the one before them in the list above.
+
+To turn this off, set `auto_sort: false`. The version 2 page has no groups.
 
 You can also set the groups yourself, with or without `auto_sort`. Options that you set on a sensor are always kept:
 
