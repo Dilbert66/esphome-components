@@ -2,9 +2,9 @@
 
 Newest first. For everything that can affect a configuration that already works, see [Upgrading from an earlier version](README.md#upgrading-from-an-earlier-version) in the README.
 
-## 2026-12-30: DSC on the ESP8266
+## 2026-12-30: DSC and Vista on the ESP8266
 
-- Fixed a possible crash while the flash is being written, for example when settings are saved or during an update. The code that reads the Keybus used two functions that are in flash. The ESP32 and RP2040 are not affected.
+- Fixed a possible crash while the flash is being written, for example when settings are saved or during an update. The code that reads the Keybus of a DSC panel, and the code that sends to a Vista panel, used two functions that are in flash. The ESP32 and RP2040 are not affected.
 
 ## 2026-12-30: Web keypad
 
