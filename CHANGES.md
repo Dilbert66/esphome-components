@@ -2,6 +2,11 @@
 
 Newest first. For everything that can affect a configuration that already works, see [Upgrading from an earlier version](README.md#upgrading-from-an-earlier-version) in the README.
 
+## 2026-12-30: DSC PowerSeries status
+
+- Fixed a partition that could keep showing an old status, for example armed after it was disarmed, until its status changed again. This could happen on every board if the device was too busy for a few seconds to process the panel's messages. The log then showed `Keybus buffer overflow`.
+- That line no longer appears when no message was lost.
+
 ## 2026-12-30: DSC and Vista on the ESP8266
 
 - Fixed a possible crash while the flash is being written, for example when settings are saved or during an update. The code that reads the Keybus of a DSC panel, and the code that sends to a Vista panel, used two functions that are in flash. The ESP32 and RP2040 are not affected.
