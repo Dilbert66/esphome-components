@@ -10,8 +10,10 @@ _LOGGER = logging.getLogger(__name__)
 component_ns = cg.esphome_ns.namespace("alarm_panel")
 AlarmComponent = component_ns.class_("DSCkeybushome", cg.PollingComponent)
 
+# The code uses both sensor types, also when the configuration has none of one type
+AUTO_LOAD = ["binary_sensor", "text_sensor"]
 if CORE.is_esp32:
-    AUTO_LOAD = ["ring_buffer"]
+    AUTO_LOAD.append("ring_buffer")
 
 CONF_ACCESSCODE = "accesscode"
 CONF_MAXZONES = "maxzones"

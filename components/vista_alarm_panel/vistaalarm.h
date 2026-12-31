@@ -19,6 +19,8 @@
 #include "esphome/core/component.h"
 #include "esphome/core/application.h"
 #include "esphome/core/helpers.h"
+#include "esphome/components/binary_sensor/binary_sensor.h"
+#include "esphome/components/text_sensor/text_sensor.h"
 #include "esphome/components/time/real_time_clock.h"
 
 #if defined(USE_ESP_IDF)
