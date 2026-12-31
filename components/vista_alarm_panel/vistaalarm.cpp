@@ -546,7 +546,7 @@ void vistaECPHome::getRFSerial(sensorObjType *zt)
     if (serialText == "" || loopText == "" || zoneText == "")
       continue;
 
-    uint8_t zone = toInt(zoneText, 10);
+    uint16_t zone = toInt(zoneText, 10);
     uint8_t loop = toInt(loopText, 10);
     uint32_t rfserial = toInt(serialText, 10);
     if (rfserial > 0 && zt->zone == zone)
@@ -1497,18 +1497,23 @@ void vistaECPHome::processRfMessage()
   const char *cbuf = vistaCmd->cbuf;
   const uint8_t status = cbuf[5];
   uint32_t device_serial = (cbuf[2] << 16) + (cbuf[3] << 8) + cbuf[4];
-  sensorObjType *zt = getZoneFromSerial(device_serial);
   if (_debug)
-    PANEL_LOGI("RFX: %lu,%02x, mask=%02x", device_serial, status, zt->loopmask);
+    PANEL_LOGI("RFX: %lu,%02x, mask=%02x", device_serial, status, getZoneFromSerial(device_serial)->loopmask);
 
   // Ignore supervision messages
-  if (zt->active && !(status & 4) && !(status & 1))
+  if (!(status & 4) && !(status & 1))
   {
-    zt->time = millis();
-    zt->open = status & zt->loopmask ? true : false;
-    zt->external = zt->open;  // if the zone is open we flag it as external so we don't reset it later
-    zt->rflowbat = status & 2 ? true : false;
-    zoneStatusUpdate(zt);
+    // A transmitter can have more than one zone, each on its own loop
+    for (auto &zt : extZones)
+    {
+      if (!zt.active || !zt.serial || zt.serial != device_serial)
+        continue;
+      zt.time = millis();
+      zt.open = status & zt.loopmask ? true : false;
+      zt.external = zt.open;  // if the zone is open we flag it as external so we don't reset it later
+      zt.rflowbat = status & 2 ? true : false;
+      zoneStatusUpdate(&zt);
+    }
   }
 
   char msg[20];
@@ -1825,7 +1830,14 @@ void vistaECPHome::expireAlarmStatuses()
   if (isExpired(fireStatus, now))
     getZone(fireStatus->zone)->fire = false;
   if (isExpired(alarmStatus, now))
-    getZone(alarmStatus->zone)->alarm = false;
+  {
+    sensorObjType *zt = getZone(alarmStatus->zone);
+    if (zt->alarm)
+    {
+      zt->alarm = false;
+      zoneStatusUpdate(zt);
+    }
+  }
   if (isExpired(panicStatus, now))
     getZone(panicStatus->zone)->panic = false;
   if ((now - _lowBatteryTime) > TTL)
@@ -1856,10 +1868,13 @@ static const char *systemStateText(sysState state)
 // Messages for more than one partition do not have a valid partition state, so these are skipped.
 void vistaECPHome::publishSystemStates(bool statusChanged)
 {
-  if (currentLightState.bat != previousLightState.bat || forceRefreshGlobal)
+  // These are for the whole system, so don't compare them with the lights of a partition
+  if (currentLightState.bat != _publishedBat || forceRefreshGlobal)
     publishStatus(SBAT, currentLightState.bat);
-  if (currentLightState.ac != previousLightState.ac || forceRefreshGlobal)
+  if (currentLightState.ac != _publishedAc || forceRefreshGlobal)
     publishStatus(SAC, currentLightState.ac);
+  _publishedBat = currentLightState.bat;
+  _publishedAc = currentLightState.ac;
 
   if (_partitionTargets != 1 || !(vistaCmd->statusFlags.systemFlag || statusChanged))
     return;

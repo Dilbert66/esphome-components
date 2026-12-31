@@ -612,6 +612,10 @@ void Vista::setRFFault(uint8_t fault, uint32_t serial)
   }
   if (idx == _moduleIdx)
     return;
+  // Add to both queues or to none, or each later RF change would be sent one request too late.
+  // Only the main loop adds faults, so the fault queue can't fill up after this check.
+  if ((_inFaultIdx + 1) % FAULTQUEUESIZE == _outFaultIdx)
+    return;
   if (setNextRfSerial(fault, serial))
     setNextFault(idx);  // push to the pending queue
 }
@@ -713,7 +717,7 @@ void Vista::onExp(char cbuf[])
     for (idx = 0; idx < _moduleIdx; idx++)
     {
       expansionAddr = _zoneExpanders[idx].expansionAddr;
-      if (isOnlyBit(cbuf[2], expansionAddr - 13))
+      if (isOnlyBit(cbuf[3], expansionAddr - 13))
         break;  // for relay addresses 14-15
     }
   }
@@ -1113,7 +1117,7 @@ void IRAM_ATTR Vista::rxHandleISR()
       ackAddr = _inFaultIdx == _outFaultIdx ? 0xFF : _faultQueue[_outFaultIdx].expansionAddr;
       _pollSlot = 0;
       _pollBytes = 0;
-      if (ackAddr > 0 && ackAddr < 24)
+      if (ackAddr < 24)  // 0 is valid here: the RF receiver of a Vista 20P has address 0
       {
         // Pending faults go before keys. If the panel does not ask for a fault, e.g. because the module is
         // not enabled in the panel, drop it after a number of polls or it would block all keys.
@@ -1132,7 +1136,7 @@ void IRAM_ATTR Vista::rxHandleISR()
           ackAddr = 0xFF;
         }
       }
-      if (ackAddr > 0 && ackAddr < 24)
+      if (ackAddr < 24)
       {
         startPollRequest(ackAddr);
       }
@@ -1441,7 +1445,7 @@ size_t Vista::decodePacket()
         _extcmd[5] = _extbuf[5];
         _extcmd[6] = _extbuf[6];
         _extcmd[12] = 0x77;  // flag to identify cheksum failed
-        _newExtCmd = false;
+        _newExtCmd = true;
         return 13;
       }
     }
@@ -1480,6 +1484,7 @@ size_t Vista::decodePacket()
     {
       _extcmd[1] = 0;
       _extcmd[12] = 0x77;  // cksum error
+      _newExtCmd = true;
       return 13;
     }
   }
@@ -1617,7 +1622,9 @@ bool Vista::handle()
       if ((_cbuf[2] & 1))
       {
         // byte 2 = 01 if extended addressing for relay boards 14,15 so packet longer by 1 byte
-        readChars(1, _cbuf, &gidx);  // extra byte
+        readChars(1, _cbuf, &gidx);  // type, as the extra byte moved it up by one
+        if (_cbuf[5] == 0x00 || _cbuf[5] == 0x0D)
+          readChars(1, _cbuf, &gidx);  // cmd
       }
       else if (_cbuf[4] == 0x00 || _cbuf[4] == 0x0D)
       {
@@ -1636,10 +1643,10 @@ bool Vista::handle()
       {
         onExp(_cbuf);
         _newCmd = true;
-        pushCmdQueueItem(gidx);
-        pushExtBuffer();
-        return 1;
       }
+      pushCmdQueueItem(gidx);
+      pushExtBuffer();
+      return 1;
     }
 
     if (x == 0xF7)

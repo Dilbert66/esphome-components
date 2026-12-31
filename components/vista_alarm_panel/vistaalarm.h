@@ -586,6 +586,7 @@ class vistaECPHome : public time::RealTimeClock
 
   sysState _currentSystemState = sunavailable;
   lightStates currentLightState = {}, previousLightState = {};
+  bool _publishedBat = false, _publishedAc = false;  // last published battery and ac status
   unsigned long _lowBatteryTime = 0;
   std::string _previousZoneStatusMsg;
 
