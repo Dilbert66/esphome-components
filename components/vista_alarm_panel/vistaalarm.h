@@ -592,7 +592,7 @@ class vistaECPHome : public time::RealTimeClock
   std::string _previousZoneStatusMsg;
 
   // Totals that were already logged, see logLostData()
-  uint32_t _loggedKeys = 0, _loggedMessages = 0, _loggedParityErrors = 0;
+  uint32_t _loggedKeys = 0, _loggedMessages = 0, _loggedFaults = 0, _loggedParityErrors = 0;
   unsigned long _lostDataLogTime = 0;
 
   alarmStatusType *fireStatus;

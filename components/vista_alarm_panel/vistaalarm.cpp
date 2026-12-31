@@ -2156,19 +2156,24 @@ void vistaECPHome::logLostData()
 {
   const uint32_t keys = vista.unansweredKeys() - _loggedKeys;
   const uint32_t messages = vista.droppedMessages() - _loggedMessages;
+  const uint32_t faults = vista.droppedFaults() - _loggedFaults;
   const uint32_t parityErrors = SoftwareSerial::parityErrors - _loggedParityErrors;
-  if ((!keys && !messages && !parityErrors) || millis() - _lostDataLogTime < LOST_DATA_LOG_INTERVAL)
+  if ((!keys && !messages && !faults && !parityErrors) || millis() - _lostDataLogTime < LOST_DATA_LOG_INTERVAL)
     return;
 
   if (keys)
     PANEL_LOGW("Dropped %u keys because the panel did not answer", (unsigned) keys);
   if (messages)
     PANEL_LOGW("Dropped %u panel messages because the message queue was full", (unsigned) messages);
+  if (faults)
+    PANEL_LOGW("Dropped %u emulated zone changes because the queue was full or the panel did not ask for them",
+               (unsigned) faults);
   if (parityErrors)
     PANEL_LOGW("Received %u bytes with a parity error", (unsigned) parityErrors);
 
   _loggedKeys += keys;
   _loggedMessages += messages;
+  _loggedFaults += faults;
   _loggedParityErrors += parityErrors;
   _lostDataLogTime = millis();
 }

@@ -17,7 +17,7 @@
 #else
 #define CMDQUEUESIZE 4
 #endif
-#define FAULTQUEUESIZE 5
+#define FAULTQUEUESIZE 17  // one entry is always free, so this holds 16
 #define MAXFAULTPOLLS 10  // times we ask the panel to read a pending fault before we drop it
 #define LRRADDR 3
 
@@ -148,6 +148,20 @@ struct cmdQueueItem
   size_t rawsize;
   struct statusFlagType statusFlags;
 };
+
+// A value that the rx interrupt shares with the tasks. Like std::atomic, but its functions are always inlined:
+// the compiler can put those of std::atomic in flash, which an interrupt can't use while the flash is being written.
+// Adding to it takes two steps, so only do that where nothing else can change it.
+template<typename T> class IsrShared
+{
+ public:
+  __attribute__((always_inline)) operator T() const { return __atomic_load_n(&_value, __ATOMIC_SEQ_CST); }
+  __attribute__((always_inline)) void operator=(T value) { __atomic_store_n(&_value, value, __ATOMIC_SEQ_CST); }
+
+ private:
+  T _value = 0;
+};
+
 struct rfSerialQueueItem
 {
   uint8_t fault;
@@ -200,6 +214,8 @@ class Vista
   // Totals since the start, so that the main loop can log what was lost
   uint32_t unansweredKeys() { return _unansweredKeys; }    // keys dropped because the panel did not answer
   uint32_t droppedMessages() { return _droppedMessages; }  // panel messages dropped because the queue was full
+  // emulated zone changes dropped because the queue was full or the panel did not ask for them
+  uint32_t droppedFaults() { return _droppedFaults; }
 
  private:
 #ifndef ESP32
@@ -225,7 +241,8 @@ class Vista
   volatile uint8_t _outbufIdx, _inbufIdx;
   // Written by the panel task and read by the main loop, which can run on different cores
   std::atomic<uint8_t> _outcmdIdx, _incmdIdx;
-  std::atomic<uint32_t> _unansweredKeys{0}, _droppedMessages{0};
+  std::atomic<uint32_t> _droppedMessages{0};
+  IsrShared<uint32_t> _unansweredKeys, _droppedFaults;
   int _rxPin, _txPin;
   volatile char _kpAddr;
   int _monitorPin;
@@ -243,7 +260,8 @@ class Vista
   volatile int _extIdx;
   uint8_t _writeSeq;
   bool _invertRead;
-  uint8_t _outFaultIdx, _inFaultIdx, _outRfSerialIdx, _inRfSerialIdx;
+  // The main loop adds to these queues. The panel task and the rx interrupt remove from them
+  IsrShared<uint8_t> _outFaultIdx, _inFaultIdx, _outRfSerialIdx, _inRfSerialIdx;
   volatile bool _is2400;
   // poll window request bytes, one per panel pulse: [0] addresses 0-7 go out at the end of the
   // sync, [1] 8-15 at the end of the panel's first short low pulse, [2] 16-23 at the end of the second
@@ -253,6 +271,7 @@ class Vista
 
   // These return false and change nothing when the queue is full
   bool setNextFault(uint8_t);
+  void countDroppedFault();
   bool setNextRfSerial(uint8_t fault, uint32_t serial);
   bool pushKeys(const keyType *keys, size_t count);
   size_t keySpace();

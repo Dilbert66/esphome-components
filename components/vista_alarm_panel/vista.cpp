@@ -149,6 +149,14 @@ rfSerialQueueItem Vista::getNextRfSerial()
   return q;
 }
 
+// The rx interrupt counts them too, so don't let it in between
+void Vista::countDroppedFault()
+{
+  disableInterrupts();
+  _droppedFaults = _droppedFaults + 1;
+  restoreInterrupts();
+}
+
 bool Vista::setNextFault(uint8_t idx)
 {
   uint8_t next = (_inFaultIdx + 1) % FAULTQUEUESIZE;
@@ -614,10 +622,12 @@ void Vista::setRFFault(uint8_t fault, uint32_t serial)
     return;
   // Add to both queues or to none, or each later RF change would be sent one request too late.
   // Only the main loop adds faults, so the fault queue can't fill up after this check.
-  if ((_inFaultIdx + 1) % FAULTQUEUESIZE == _outFaultIdx)
+  if ((_inFaultIdx + 1) % FAULTQUEUESIZE == _outFaultIdx || !setNextRfSerial(fault, serial))
+  {
+    countDroppedFault();
     return;
-  if (setNextRfSerial(fault, serial))
-    setNextFault(idx);  // push to the pending queue
+  }
+  setNextFault(idx);  // push to the pending queue
 }
 
 void Vista::setExpFault(int zone, bool fault)
@@ -679,7 +689,8 @@ void Vista::setExpFault(int zone, bool fault)
   {
     _zoneExpanders[idx].expFault = expFault;
     _zoneExpanders[idx].expFaultBits = expFaultBits;
-    setNextFault(idx);  // push to the pending queue
+    if (!setNextFault(idx))  // push to the pending queue
+      countDroppedFault();
   }
 }
 
@@ -1129,10 +1140,17 @@ void IRAM_ATTR Vista::rxHandleISR()
         }
         if (++faultPolls > MAXFAULTPOLLS)
         {
-          // An RF fault also has an entry in the RF queue. Remove both to keep the queues in step.
-          if (_emulate_rf_receiver && ackAddr == _rf_addr && _inRfSerialIdx != _outRfSerialIdx)
-            _outRfSerialIdx = (_outRfSerialIdx + 1) % FAULTQUEUESIZE;
-          _outFaultIdx = (_outFaultIdx + 1) % FAULTQUEUESIZE;
+          // Also drop the next ones for the same module, or each would block the keys as long as this one
+          uint32_t dropped = 0;
+          while (_outFaultIdx != _inFaultIdx && _faultQueue[_outFaultIdx].expansionAddr == ackAddr)
+          {
+            // An RF fault also has an entry in the RF queue. Remove both to keep the queues in step.
+            if (_emulate_rf_receiver && ackAddr == _rf_addr && _inRfSerialIdx != _outRfSerialIdx)
+              _outRfSerialIdx = (_outRfSerialIdx + 1) % FAULTQUEUESIZE;
+            _outFaultIdx = (_outFaultIdx + 1) % FAULTQUEUESIZE;
+            dropped++;
+          }
+          _droppedFaults = _droppedFaults + dropped;
           ackAddr = 0xFF;
         }
       }
