@@ -57,6 +57,23 @@ static inline __attribute__((always_inline)) void isrWritePin(byte pin, bool lev
 #else
 #define DSC_CLOCK_INTR_FLAGS 0
 #endif
+#elif defined(ESP8266)
+// The same for the ESP8266: digitalWrite() calls stopWaveform() and _stopPWM(), which ESPHome replaces with functions
+// in flash. Not inline, because there is little instruction RAM.
+static __attribute__((noinline)) bool IRAM_ATTR isrReadPin(byte pin)
+{
+  return pin < 16 ? (GPI >> pin) & 1 : GP16I & 1;
+}
+
+static __attribute__((noinline)) void IRAM_ATTR isrWritePin(byte pin, bool level)
+{
+  if (pin >= 16)
+    GP16O = level;
+  else if (level)
+    GPOS = 1UL << pin;
+  else
+    GPOC = 1UL << pin;
+}
 #else
 #define isrReadPin(pin) (digitalRead(pin) == HIGH)
 #define isrWritePin(pin, level) digitalWrite(pin, level)
