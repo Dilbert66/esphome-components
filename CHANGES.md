@@ -5,6 +5,7 @@ Newest first. For everything that can affect a configuration that already works,
 ## 2027.1.0 (not released yet)
 
 - Releases now have a version number. `dsc_alarm_panel` and `vista_alarm_panel` show it in the log when you connect to the device. You can also stay on one version, see [Versions](README.md#versions). You don't have to change anything.
+- `vista_alarm_panel` now also compiles if your configuration has no `time:` section. Before, that stopped with an error like `real_time_clock.h: No such file or directory`. You still need that section to set the time of the panel.
 
 ## 2026-12-30: Telegram bot on the ESP32
 

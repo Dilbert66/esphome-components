@@ -16,8 +16,8 @@ AlarmComponent = component_ns.class_("vistaECPHome", cg.PollingComponent)
 # A release has the same number as its git tag. Work after a release has the next number with "-dev".
 VERSION = "2027.1.0-dev"
 
-# The code uses both sensor types, also when the configuration has none of one type
-AUTO_LOAD = ["binary_sensor", "text_sensor"]
+# The code uses both sensor types and the time component, also when the configuration doesn't have them
+AUTO_LOAD = ["binary_sensor", "text_sensor", "time"]
 if CORE.is_esp32:
     AUTO_LOAD.append("ring_buffer")
 
