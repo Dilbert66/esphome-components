@@ -46,11 +46,11 @@ static void log_heap() {
 // Configuration and component functions
 // ---------------------------------------------------------------------------------------------------------------------
 
-void WebServer::add_entity_config(EntityBase *entity, float weight, uint64_t group) {
+void WebServer::add_entity_config(EntityBase *entity, float weight, uint32_t group) {
   this->sorting_entries_.push_back({entity, weight, group});
 }
 
-void WebServer::add_sorting_group(uint64_t group_id, const char *group_name, float weight) {
+void WebServer::add_sorting_group(uint32_t group_id, const char *group_name, float weight) {
   this->sorting_groups_.push_back({group_id, group_name, weight});
 }
 

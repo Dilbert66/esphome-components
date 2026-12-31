@@ -122,9 +122,9 @@ class WebServer : public Component {
   /// Encrypt the payloads. `keys` is in flash: the AES key, followed by the HMAC key.
   void set_encryption_keys(const uint8_t *keys);
 #endif
-  void add_entity_config(EntityBase *entity, float weight, uint64_t group);
+  void add_entity_config(EntityBase *entity, float weight, uint32_t group);
   /// `group_name` is not copied and must stay valid.
-  void add_sorting_group(uint64_t group_id, const char *group_name, float weight);
+  void add_sorting_group(uint32_t group_id, const char *group_name, float weight);
 
   // ---- Component ----
 
@@ -385,10 +385,10 @@ class WebServer : public Component {
   struct SortingEntry {
     EntityBase *entity;
     float weight;
-    uint64_t group_id;
+    uint32_t group_id;
   };
   struct SortingGroup {
-    uint64_t id;
+    uint32_t id;
     const char *name;
     float weight;
   };
@@ -397,9 +397,9 @@ class WebServer : public Component {
   ListEntitiesIterator entities_iterator_;
   Credentials credentials_;
   KeyService key_service_;
-  // These lists are short. Vectors need far less heap than a std::map, which allocates every element separately.
-  std::vector<SortingEntry> sorting_entries_;
-  std::vector<SortingGroup> sorting_groups_;
+  StaticVector<SortingEntry, WEBKEYPAD_SORTING_ENTRIES> sorting_entries_;
+  StaticVector<SortingGroup, WEBKEYPAD_SORTING_GROUPS> sorting_groups_;
+  // Short. A vector needs far less heap than a std::map, which allocates every element separately.
   std::vector<Session> sessions_;
   std::array<Nonce, 8> nonces_{};  // last used first
   HighFrequencyLoopRequester high_frequency_loop_;

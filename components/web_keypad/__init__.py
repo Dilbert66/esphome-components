@@ -36,7 +36,7 @@ from esphome.const import (
     CONF_VERSION,
     __version__ as ESPHOME_VERSION,
 )
-from esphome.core import CORE, Version, coroutine_with_priority
+from esphome.core import CORE, CoroPriority, Version, coroutine_with_priority
 from esphome.helpers import fnv1a_32bit_hash
 from esphome.types import ConfigType
 
@@ -44,6 +44,10 @@ _LOGGER = logging.getLogger(__name__)
 
 DEPENDENCIES = ["network"]
 AUTO_LOAD = ["json", "mg_lib"]
+
+# Counters in CORE.data
+KEY_SORTING_ENTRIES = "web_keypad_sorting_entries"
+KEY_SORTING_GROUPS = "web_keypad_sorting_groups"
 
 CONF_ALLOWED_ORIGINS = "allowed_origins"
 CONF_AUTO_SORT = "auto_sort"
@@ -320,6 +324,23 @@ def _sorting_group_hash(group_id) -> int:
     return fnv1a_32bit_hash(str(group_id)) if group_id is not None else 0
 
 
+def _add_sorting_group(web_keypad, group_id, name: str, weight: float) -> None:
+    CORE.data[KEY_SORTING_GROUPS] = CORE.data.get(KEY_SORTING_GROUPS, 0) + 1
+    cg.add(web_keypad.add_sorting_group(_sorting_group_hash(group_id), name, weight))
+
+
+def _add_sorting_entry(web_keypad, entity, weight: float, group_id) -> None:
+    CORE.data[KEY_SORTING_ENTRIES] = CORE.data.get(KEY_SORTING_ENTRIES, 0) + 1
+    cg.add(web_keypad.add_entity_config(entity, weight, _sorting_group_hash(group_id)))
+
+
+@coroutine_with_priority(CoroPriority.FINAL)
+async def _add_sorting_sizes() -> None:
+    """Set the sizes of the sorting lists, once everything has been added to them."""
+    cg.add_define("WEBKEYPAD_SORTING_GROUPS", CORE.data.get(KEY_SORTING_GROUPS, 0))
+    cg.add_define("WEBKEYPAD_SORTING_ENTRIES", CORE.data.get(KEY_SORTING_ENTRIES, 0))
+
+
 def _auto_position(code: str) -> tuple[str, float] | None:
     """The id of the group and the weight for the id code of an alarm sensor."""
     if match := re.fullmatch(r"z(\d+)", code):
@@ -385,13 +406,13 @@ async def _add_auto_sorting(web_keypad, config: ConfigType) -> None:
     """Set the positions of the alarm sensors without sorting options of their own."""
     positions = _get_auto_positions()
     for group_id, name, weight in _get_auto_groups(positions, config.get(CONF_SORTING_GROUPS, [])):
-        cg.add(web_keypad.add_sorting_group(_sorting_group_hash(group_id), name, weight))
+        _add_sorting_group(web_keypad, group_id, name, weight)
     for sensor in _get_alarm_sensors():
         # Those with options of their own call add_entity_config()
         if (position := positions.get(sensor[CONF_ID].id)) and not sensor.get(CONF_WEB_KEYPAD):
             entity = await cg.get_variable(sensor[CONF_ID])
             group_id, weight = position
-            cg.add(web_keypad.add_entity_config(entity, weight, _sorting_group_hash(group_id)))
+            _add_sorting_entry(web_keypad, entity, weight, group_id)
 
 
 async def add_entity_config(entity, config: ConfigType) -> None:
@@ -402,12 +423,11 @@ async def add_entity_config(entity, config: ConfigType) -> None:
     auto_group, auto_weight = _get_auto_positions().get(str(entity), (None, DEFAULT_SORTING_WEIGHT))
     web_keypad = await cg.get_variable(config[CONF_WEB_KEYPAD_ID])
     cg.add_define("USE_WEBSERVER_SORTING")
-    cg.add(
-        web_keypad.add_entity_config(
-            entity,
-            config.get(CONF_SORTING_WEIGHT, auto_weight),
-            _sorting_group_hash(config.get(CONF_SORTING_GROUP_ID, auto_group)),
-        )
+    _add_sorting_entry(
+        web_keypad,
+        entity,
+        config.get(CONF_SORTING_WEIGHT, auto_weight),
+        config.get(CONF_SORTING_GROUP_ID, auto_group),
     )
 
 
@@ -646,25 +666,21 @@ async def to_code(config: ConfigType) -> None:
         _add_resource("CSS_INCLUDE", embedded_css)
     if (keypad_config := _get_keypad_config(config)) is not None:
         cg.add_define("USE_WEBKEYPAD_CONFIG_INCLUDE")
-        # Sent as part of an event, so it can't be compressed.
-        _add_resource(
-            "CONFIG_INCLUDE", json.dumps(yaml.safe_load(keypad_config)), compress=False
-        )
+        # Sent as part of an event, so it can't be compressed. No spaces, because it is copied to RAM as a whole.
+        layout = json.dumps(yaml.safe_load(keypad_config), separators=(",", ":"))
+        _add_resource("CONFIG_INCLUDE", layout, compress=False)
 
     if (sorting_groups := config.get(CONF_SORTING_GROUPS)) is not None:
         cg.add_define("USE_WEBSERVER_SORTING")
         for group in sorting_groups:
-            cg.add(
-                var.add_sorting_group(
-                    _sorting_group_hash(group[CONF_ID]),
-                    group[CONF_NAME],
-                    group.get(CONF_SORTING_WEIGHT, DEFAULT_SORTING_WEIGHT),
-                )
+            _add_sorting_group(
+                var, group[CONF_ID], group[CONF_NAME], group.get(CONF_SORTING_WEIGHT, DEFAULT_SORTING_WEIGHT)
             )
 
     if config[CONF_AUTO_SORT]:
         cg.add_define("USE_WEBSERVER_SORTING")
         # A job of its own, because it waits for the sensors
         CORE.add_job(_add_auto_sorting, var, config)
+    CORE.add_job(_add_sorting_sizes)
 
     _remove_old_mongoose_source()
