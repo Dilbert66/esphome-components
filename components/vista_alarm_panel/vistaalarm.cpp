@@ -1081,14 +1081,13 @@ void vistaECPHome::processAuiMessage()
     }
     else
     {
-      // Skip it if we are already getting this partition's zones, or are going to
+      // Skip it if this partition is already waiting. If its request is in progress, get the zones again after
+      // it, because the list that we get now can be from before this change.
       const uint8_t p = cbuf[13];
-      const bool inProgress =
-          (auiCmd.state == rsopenzones || auiCmd.state == rsbypasszones) && auiCmd.partition == p;
       const bool queued = std::any_of(auiQueue.begin(), auiQueue.end(), [p](const auiCmdType &c) {
         return c.state == rsopenzones && c.partition == p;
       });
-      if (inProgress || queued || auiQueue.size() >= AUI_QUEUE_MAX)
+      if (queued || auiQueue.size() >= AUI_QUEUE_MAX)
         return;
       auiCmdType c;
       c.state = rsopenzones;
