@@ -16468,6 +16468,13 @@ static int mg_mbed_rng(void *ctx, unsigned char *buf, size_t len) {
 #define MG_HAVE_ESP_BUNDLE 0
 #endif
 
+//dilbert66
+// Longest time for handshake steps in one mg_mgr_poll()
+#ifndef MG_TLS_HS_MAX_MS
+#define MG_TLS_HS_MAX_MS 20
+#endif
+//end dilbert66
+
 static bool mg_load_esp_bundle(mbedtls_ssl_config *conf) {
 #if MG_HAVE_ESP_BUNDLE
   return esp_crt_bundle_attach(conf) == ESP_OK;
@@ -16547,7 +16554,23 @@ static int mg_net_recv(void *ctx, unsigned char *buf, size_t len) {
 
 void mg_tls_handshake(struct mg_connection *c) {
   struct mg_tls *tls = (struct mg_tls *) c->tls;
-  int rc = mbedtls_ssl_handshake(&tls->ssl);
+  //dilbert66
+  // mbedtls_ssl_handshake() does all the steps it has data for, which can take hundreds of
+  // milliseconds. Pause between two steps after MG_TLS_HS_MAX_MS, to let the main loop continue.
+  // mg_tls_pending() then makes the next mg_mgr_poll() call this again, also without new data.
+  // A single step can't be interrupted.
+  uint64_t start = mg_millis();
+  int rc = 0;
+  tls->hs_continue = false;
+  while (rc == 0 && !mbedtls_ssl_is_handshake_over(&tls->ssl)) {
+    rc = mbedtls_ssl_handshake_step(&tls->ssl);
+    if (rc == 0 && !mbedtls_ssl_is_handshake_over(&tls->ssl) &&
+        mg_millis() - start >= MG_TLS_HS_MAX_MS) {
+      tls->hs_continue = true;
+      return;
+    }
+  }
+  //end dilbert66
   if (rc == 0) {  // Success
     MG_DEBUG(("%lu success", c->id));
     c->is_tls_hs = 0;
@@ -16663,7 +16686,9 @@ fail:
 
 size_t mg_tls_pending(struct mg_connection *c) {
   struct mg_tls *tls = (struct mg_tls *) c->tls;
-  return tls == NULL ? 0 : mbedtls_ssl_get_bytes_avail(&tls->ssl);
+  if (tls == NULL) return 0;
+  if (c->is_tls_hs && tls->hs_continue) return 1;  //dilbert66: see mg_tls_handshake
+  return mbedtls_ssl_get_bytes_avail(&tls->ssl);
 }
 
 long mg_tls_recv(struct mg_connection *c, void *buf, size_t len) {

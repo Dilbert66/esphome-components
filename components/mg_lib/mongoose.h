@@ -2798,6 +2798,7 @@ struct mg_tls {
   // https://github.com/Mbed-TLS/mbedtls/blob/3b3c652d/include/mbedtls/ssl.h#L5071C18-L5076C29
   unsigned char *throttled_buf;  // see #3074
   size_t throttled_len;
+  bool hs_continue;  //dilbert66: handshake paused, continue without waiting for data
 };
 #endif
 
