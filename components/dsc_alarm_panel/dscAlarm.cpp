@@ -363,7 +363,6 @@ DSCkeybushome::sensorObjType *DSCkeybushome::createZone(uint16_t z, uint8_t p)
   n.partition = p;
 
   zoneStatus.push_back(n);
-  ESP_LOGD(TAG, "createzone: added zone %d", zoneStatus.back().zone);
   return &zoneStatus.back();
 }
 
@@ -2592,8 +2591,16 @@ byte DSCkeybushome::getPartitionE6(byte partitionByte)
 
 // Stores which zones are enabled on a partition (1-based), from the 4 bytes starting at inputByte. startZone is
 // the 1-based zone of the first bit. Zones without a record get one. Bytes that are 0 are ignored.
+// The zones are logged on one line, because a line per zone holds up the main loop too long on a serial port.
 void DSCkeybushome::setEnabledZones(byte inputByte, byte startZone, byte partition, const char *source)
 {
+  std::string enabled, disabled; // zone numbers for the log
+  auto add = [this](std::string &list, byte zone)
+  {
+    if (debug > 2)
+      list.append(list.empty() ? "" : ",").append(std::to_string(zone + 1));
+  };
+
   for (byte group = 0; group < 4; group++)
   {
     const byte zones = dsc.panelData[inputByte + group];
@@ -2611,17 +2618,20 @@ void DSCkeybushome::setEnabledZones(byte inputByte, byte startZone, byte partiti
         sensorObjType *zt = getZone(zone, true);
         zt->partition = partition;
         zt->enabled = true;
-        if (debug > 2)
-          ESP_LOGD(TAG, "%s: Enabled zone %d on partition %d", source, zone + 1, partition);
+        add(enabled, zone);
       }
       else if (getZone(zone)->partition == partition)
       {
         getZone(zone)->enabled = false;
-        if (debug > 2)
-          ESP_LOGD(TAG, "%s: Disabled zone %d on partition %d", source, zone + 1, partition);
+        add(disabled, zone);
       }
     }
   }
+
+  if (!enabled.empty())
+    ESP_LOGD(TAG, "%s: Partition %d enabled zones: %s", source, partition, enabled.c_str());
+  if (!disabled.empty())
+    ESP_LOGD(TAG, "%s: Partition %d disabled zones: %s", source, partition, disabled.c_str());
 }
 
 // Long beep on the partitions in a bit mask (bit 0 = partition 1). It is published as 6 beeps, and
