@@ -2,6 +2,11 @@
 
 Newest first. For everything that can affect a configuration that already works, see [Upgrading from an earlier version](README.md#upgrading-from-an-earlier-version) in the README.
 
+## 2026-12-30: Smaller fixes
+
+- `dsc_alarm_panel` and `vista_alarm_panel` now also compile if your configuration has no text sensors or no binary sensors. Before, that stopped with an error like `'text_sensor' does not name a type`.
+- `web_keypad` uses less memory for sorting the sensors: about 590 bytes less on an ESP8266 with 43 sensors. The page looks the same.
+
 ## 2026-12-30: DSC PowerSeries status
 
 - Fixed a partition that could keep showing an old status, for example armed after it was disarmed, until its status changed again. This could happen on every board if the device was too busy for a few seconds to process the panel's messages. The log then showed `Keybus buffer overflow`.
