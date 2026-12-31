@@ -2,6 +2,10 @@
 
 Newest first. For everything that can affect a configuration that already works, see [Upgrading from an earlier version](README.md#upgrading-from-an-earlier-version) in the README.
 
+## 2026-12-30: Telegram bot on the ESP32
+
+- Connecting to Telegram now holds up the rest of the device for shorter times. Setting up the encrypted connection takes several steps, and the device now does its other work between them. One long step can still give a `took a long time` warning in the log. You don't have to change anything.
+
 ## 2026-12-30: Smaller fixes
 
 - `dsc_alarm_panel` and `vista_alarm_panel` now also compile if your configuration has no text sensors or no binary sensors. Before, that stopped with an error like `'text_sensor' does not name a type`.
