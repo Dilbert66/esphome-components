@@ -495,6 +495,15 @@ void DSCkeybushome::clearZoneBypass(byte partition)
 // 5. Setup and Keybus start
 // ---------------------------------------------------------------------------------------------------
 
+// Shown in the log after a boot, and each time someone connects to the log
+void DSCkeybushome::dump_config()
+{
+  ESP_LOGCONFIG(TAG, "DSC alarm panel, version " DSC_PANEL_VERSION);
+#if defined(USE_TIME)
+  time::RealTimeClock::dump_config();
+#endif
+}
+
 void DSCkeybushome::setup()
 {
   eventStatusMsg.reserve(64);

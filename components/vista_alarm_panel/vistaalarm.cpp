@@ -176,6 +176,15 @@ void vistaECPHome::setDefaultKpAddr(uint8_t p)
     vista.setKpAddr(addr);
 }
 
+#if !defined(ARDUINO_MQTT)
+// Shown in the log after a boot, and each time someone connects to the log
+void vistaECPHome::dump_config()
+{
+  ESP_LOGCONFIG(TAG, "Vista alarm panel, version " VISTA_PANEL_VERSION);
+  time::RealTimeClock::dump_config();
+}
+#endif
+
 #if defined(ARDUINO_MQTT)
 void vistaECPHome::begin()
 #else

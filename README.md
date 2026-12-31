@@ -31,6 +31,18 @@ If a new version doesn't seem to be used, set `refresh: 0s` and run **Clean Buil
 
 Complete sample configurations: [VistaAlarm.yaml](https://github.com/Dilbert66/esphome-components/blob/main/VistaAlarm.yaml) and [DscAlarm.yaml](https://github.com/Dilbert66/esphome-components/blob/main/DscAlarm.yaml).
 
+### Versions
+
+The DSC and Vista components show their version in the log when you connect to the device:
+
+```
+[C][dscalarm]: DSC alarm panel, version 2027.1.0
+```
+
+Please include that line when you report a problem. The number is the year, the month and a counter. It isn't related to the ESPHome version. A number that ends in `-dev` is work that has not been released yet.
+
+With `@main` you always get the newest code. To stay on one version, use its number instead, for example `@2027.1.0`. The [list of tags](https://github.com/Dilbert66/esphome-components/tags) shows which versions there are.
+
 ## Upgrading from an earlier version
 
 These changes can affect a configuration that already works. See [CHANGES.md](CHANGES.md) for what is new.

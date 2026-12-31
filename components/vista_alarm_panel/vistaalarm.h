@@ -243,6 +243,7 @@ class vistaECPHome : public time::RealTimeClock
 #else
   void setup() override;
   void update() override;
+  void dump_config() override;
 #endif
   void stop();
   void disconnectVista() { vista.stop(); }

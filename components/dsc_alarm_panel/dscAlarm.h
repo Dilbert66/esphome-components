@@ -338,6 +338,7 @@ public:
 private:
   void setup() override;
   void update() override;
+  void dump_config() override;
 
   // ---- Types ----
 

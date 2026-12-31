@@ -10,6 +10,10 @@ _LOGGER = logging.getLogger(__name__)
 component_ns = cg.esphome_ns.namespace("alarm_panel")
 AlarmComponent = component_ns.class_("DSCkeybushome", cg.PollingComponent)
 
+# Version of the esphome-components repository. Keep it the same in dsc_alarm_panel and vista_alarm_panel.
+# A release has the same number as its git tag. Work after a release has the next number with "-dev".
+VERSION = "2027.1.0-dev"
+
 # The code uses both sensor types, also when the configuration has none of one type
 AUTO_LOAD = ["binary_sensor", "text_sensor"]
 if CORE.is_esp32:
@@ -190,6 +194,7 @@ async def to_code(config):
     if config[CONF_EVENTFORMAT] == "json":
         cg.add_define("USE_JSON_EVENT")
     cg.add_define("USE_DSC_PANEL")
+    cg.add_define("DSC_PANEL_VERSION", VERSION)
     if config[CONF_DETAILEDPARTITIONSTATE]:
         cg.add_define("DETAILED_PARTITION_STATE")
     if not config[CONF_EXPANDER1] and not config[CONF_EXPANDER2]:

@@ -12,6 +12,10 @@ _LOGGER = logging.getLogger(__name__)
 component_ns = cg.esphome_ns.namespace("alarm_panel")
 AlarmComponent = component_ns.class_("vistaECPHome", cg.PollingComponent)
 
+# Version of the esphome-components repository. Keep it the same in dsc_alarm_panel and vista_alarm_panel.
+# A release has the same number as its git tag. Work after a release has the next number with "-dev".
+VERSION = "2027.1.0-dev"
+
 # The code uses both sensor types, also when the configuration has none of one type
 AUTO_LOAD = ["binary_sensor", "text_sensor"]
 if CORE.is_esp32:
@@ -269,6 +273,7 @@ async def to_code(config):
         include_builtin_idf_component("esp_driver_gptimer")
 
     cg.add_define("USE_VISTA_PANEL")
+    cg.add_define("VISTA_PANEL_VERSION", VERSION)
 
     input_mon = config[CONF_INPUT_MON]
     if input_mon == "INPUT_PULLDOWN" and CORE.is_esp8266:
