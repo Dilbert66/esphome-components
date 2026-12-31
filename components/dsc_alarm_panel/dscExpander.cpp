@@ -1,4 +1,5 @@
 #include "dscKeybus.h"
+#include "esphome/core/log.h"
 #if !defined(IRAM_ATTR)
 #define IRAM_ATTR
 #endif
@@ -135,20 +136,14 @@ zoneMaskType dscKeybusInterface::getUpdateMask(byte address)
 //clears all emulated zones on the panel
 void dscKeybusInterface::clearZoneRanges()
 {
-  byte zoneupdate[maxFields05];
-  memset(zoneupdate, 0xFF, maxFields05);
+  const byte allClosed[5] = {0x55, 0, 0x55, 0, 0xaa}; //cksum for 01010101 00000000
   for (int x = 0; x < moduleIdx; x++)
   {
-    modules[x].faultBuffer[0] = 0x55;
-    modules[x].faultBuffer[1] = 0;
-    modules[x].faultBuffer[2] = 0x55;
-    modules[x].faultBuffer[3] = 0;
-    modules[x].faultBuffer[4] = 0xaa; //cksum for 01010101 00000000
-    if (!modules[x].zoneStatusByte)
-      continue;
-    zoneupdate[modules[x].zoneStatusByte] &= modules[x].zoneStatusMask; //set update slot
+    lockInterrupts();
+    modules[x].changeOut = modules[x].changeIn; //the changes that were not sent yet no longer matter
+    unlockInterrupts();
+    addModuleChange(modules[x], allClosed, 0xFF);
   }
-  writeCharsToQueue(zoneupdate, 1, maxFields05);
 }
 
 //once we know what panelversion we have, we can then update the modules with the correct info here
@@ -302,36 +297,96 @@ void dscKeybusInterface::setZoneFault(byte zone, bool fault)
            0x10;
   }
 
-  memset(modules[idx].faultBuffer, 0xFF, 5);
+  byte change[5];
+  memset(change, 0xFF, 5);
 
   if (channel < 4)
-  {                                                       //update fault buffer low channels
-    modules[idx].faultBuffer[0] = modules[idx].fields[0]; //populate faultbuffer with response data for low channel
-    modules[idx].faultBuffer[1] = modules[idx].fields[1];
-    modules[idx].faultBuffer[4] = (chk1 << 4) | 0x0F;
+  {                                    //low channels
+    change[0] = modules[idx].fields[0]; //populate the response data for low channel
+    change[1] = modules[idx].fields[1];
+    change[4] = (chk1 << 4) | 0x0F;
     if (modules[idx].fields[0] != modules[idx].fields[1])
       modules[idx].fields[1] = modules[idx].fields[0]; //copy current channel values to previous
     else
       modules[idx].fields[1] = 0;
   }
   else
-  { //update fault buffer with high channels
-    modules[idx].faultBuffer[2] = modules[idx].fields[2];
-    modules[idx].faultBuffer[3] = modules[idx].fields[3];
-    modules[idx].faultBuffer[4] = (modules[idx].faultBuffer[4] & 0xf0) | chk2;
+  { //high channels
+    change[2] = modules[idx].fields[2];
+    change[3] = modules[idx].fields[3];
+    change[4] = 0xf0 | chk2;
     if (modules[idx].fields[2] != modules[idx].fields[3])
       modules[idx].fields[3] = modules[idx].fields[2]; //copy current channel values to previous
     else
       modules[idx].fields[3] = 0;
   }
 
-  byte zoneupdate[maxFields05];
-  memset(zoneupdate, 0xFF, maxFields05); //set update slots to 1's. Only zero bits indicate a request
-  if (modules[idx].zoneStatusByte)
+  if (modules[idx].requests >= moduleRequestMax)
+    ESP_LOGW("dscKeybus", "The panel did not fetch the earlier zone changes of expander %d", address);
+  addModuleChange(modules[idx], change, channel < 4 ? 0 : 2);
+}
+
+//Adds a zone change for the panel to fetch. The interrupt asks the panel to do that, see requestModuleUpdate().
+void dscKeybusInterface::addModuleChange(moduleType &module, const byte *change, byte channels)
+{
+  lockInterrupts();
+
+  byte idx = module.changeIn;
+  const byte count = (module.changeIn + moduleQueueSize - module.changeOut) % moduleQueueSize;
+  bool merged = false;
+  if (count >= moduleQueueSize - 2)
   {
-    zoneupdate[modules[idx].zoneStatusByte] &= modules[idx].zoneStatusMask; //set update slot
-    writeCharsToQueue(zoneupdate, 1, maxFields05);
+    //Nearly full: update the newest change of the same 4 channels. The panel then misses a short change, but still
+    //gets the right state. The last free place is for the first change of the other 4 channels.
+    for (byte i = 0; i < count && !merged; i++)
+    {
+      idx = (idx + moduleQueueSize - 1) % moduleQueueSize;
+      merged = module.changeChannels[idx] == channels;
+    }
   }
+
+  if (merged)
+  {
+    byte *old = module.changes[idx];
+    old[channels] = change[channels]; //the previous values stay those of the change that is replaced
+    const byte sum = (old[channels] >> 4) + (old[channels] & 0x0f) + (old[channels + 1] >> 4) +
+                     (old[channels + 1] & 0x0f);
+    old[4] = channels ? (old[4] & 0xf0) | (sum % 0x10) : ((sum % 0x10) << 4) | (old[4] & 0x0f);
+  }
+  else
+  {
+    for (byte i = 0; i < 5; i++)
+      module.changes[module.changeIn][i] = change[i];
+    module.changeChannels[module.changeIn] = channels;
+    module.changeIn = (module.changeIn + 1) % moduleQueueSize;
+  }
+  if (module.requests >= moduleRequestMax)
+    module.requests = 0; //try again
+
+  unlockInterrupts();
+  if (merged)
+    ESP_LOGW("dscKeybus", "Too many zone changes for expander %d: some are combined", module.address);
+}
+
+//Asks the panel to fetch the zone changes of an expander, if there are any. Returns false if there is nothing to ask.
+bool IRAM_ATTR dscKeybusInterface::requestModuleUpdate()
+{
+  for (int idx = 0; idx < moduleIdx; idx++)
+  {
+    moduleType &module = modules[idx];
+    if (!module.address || !module.zoneStatusByte || module.changeIn == module.changeOut ||
+        module.requests >= moduleRequestMax ||
+        (module.requests && millis() - module.requestTime < moduleRequestTime))
+      continue;
+    module.requests = module.requests + 1;
+    module.requestTime = millis();
+    for (byte i = 0; i < maxFields05; i++)
+      moduleRequest[i] = 0xFF; //set update slots to 1's. Only zero bits indicate a request
+    moduleRequest[module.zoneStatusByte] = module.zoneStatusMask;
+    updateWriteBuffer(moduleRequest, 9, 1, maxFields05);
+    return true;
+  }
+  return false;
 }
 
 void IRAM_ATTR dscKeybusInterface::prepareModuleResponse(byte address, int bit)
@@ -341,7 +396,15 @@ void IRAM_ATTR dscKeybusInterface::prepareModuleResponse(byte address, int bit)
   { //get the buffer data from the module record that matches the address we need
     if (modules[idx].address == address)
     {
-      updateWriteBuffer((byte *)&modules[idx].faultBuffer, bit, 1, 5, false);
+      moduleType &module = modules[idx];
+      if (module.changeIn != module.changeOut)
+      { //the next change, or else the last one again
+        for (byte i = 0; i < 5; i++)
+          module.faultBuffer[i] = module.changes[module.changeOut][i];
+        module.changeOut = (module.changeOut + 1) % moduleQueueSize;
+        module.requests = 0;
+      }
+      updateWriteBuffer(module.faultBuffer, bit, 1, 5, false);
       break;
     }
   }

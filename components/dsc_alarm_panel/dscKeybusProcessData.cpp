@@ -504,7 +504,7 @@ void dscKeybusInterface::processPanel_0x6E()
   {
     pending6E = true;
     key = DSC_KEY_LCD_DATA; //more data available so set up also for next group send request
-    writeCharsToQueue(&key, pgmBuffer.partition);
+    queueWrite(&key, pgmBuffer.partition);
   }
   else
     pgmBuffer.dataPending = true;

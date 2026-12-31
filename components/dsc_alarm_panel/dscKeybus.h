@@ -94,6 +94,10 @@ const byte writeQueueSize = 64; //zone pending update queue
 #endif
 const DRAM_ATTR byte partitionToBits[] = {0, 9, 17, 57, 65, 9, 17, 57, 65}; // in RAM: used by the interrupts
 
+const byte moduleQueueSize = 16;               // zone changes per emulated expander, holds one less
+const byte moduleRequestMax = 10;              // stop asking the panel to fetch a zone change after this many times
+const unsigned long moduleRequestTime = 1000;  // ms before asking again
+
 struct zoneMaskType
 {
   byte idx;
@@ -107,6 +111,13 @@ struct moduleType
   byte faultBuffer[5];
   byte zoneStatusMask;
   byte zoneStatusByte;
+  // Zone changes that the panel did not fetch yet, in the format of faultBuffer. setZoneFault() adds at changeIn,
+  // the interrupt sends from changeOut.
+  byte changes[moduleQueueSize][5];
+  byte changeChannels[moduleQueueSize]; // the first byte of its channels: 0 or 2, or 0xFF for all channels
+  volatile byte changeIn, changeOut;
+  volatile byte requests;              // times that we asked the panel to fetch the next change
+  volatile unsigned long requestTime;
 };
 
 struct pgmBufferType
@@ -609,6 +620,10 @@ private:
   const byte zoneClosed = 2; // Normal
   byte moduleIdx;
   void prepareModuleResponse(byte cmd, int bit);
+  void addModuleChange(moduleType &module, const byte *change, byte channels);
+  bool requestModuleUpdate();
+  bool moduleRequestSent; // the last write on a status command was a request of requestModuleUpdate()
+  byte moduleRequest[6];
   void removeModule(byte address);
   void setSupervisorySlot(byte slot, bool set);
   zoneMaskType getUpdateMask(byte address);
@@ -635,7 +650,10 @@ private:
   volatile bool writeDataPending;
   volatile bool writeStart;                      // True while the bits of writeBuffer are being sent
   writeQueueBuffer writeQueues[writeQueueCount]; // [0]: partitions 1-4, [1]: partitions 5-8
-  void writeCharsToQueue(byte *keys, byte partition = 1, byte len = 1, bool alarm = false);
+  bool writeCharsToQueue(byte *keys, byte partition = 1, byte len = 1, bool alarm = false); // for the interrupts
+  bool queueWrite(byte *keys, byte partition = 1, byte len = 1, bool alarm = false);        // for all other code
+  void lockInterrupts();
+  void unlockInterrupts();
   bool queueHasRoom(size_t keys, int partition);
   bool canSendKeys();
   void clearPendingKeys();

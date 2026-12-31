@@ -479,6 +479,36 @@ bool dscKeybusInterface::canSendKeys()
   return false;
 }
 
+// Keeps the interrupts from using data while it is being changed
+void dscKeybusInterface::lockInterrupts()
+{
+#if defined(ESP32)
+  portENTER_CRITICAL(&timer1Mux);
+#else
+  noInterrupts();
+#endif
+}
+
+void dscKeybusInterface::unlockInterrupts()
+{
+#if defined(ESP32)
+  portEXIT_CRITICAL(&timer1Mux);
+#else
+  interrupts();
+#endif
+}
+
+// Adds to the write queue from outside the interrupts, which can also add to it
+bool dscKeybusInterface::queueWrite(byte *keys, byte partition, byte len, bool alarm)
+{
+  lockInterrupts();
+  const bool queued = writeCharsToQueue(keys, partition, len, alarm);
+  unlockInterrupts();
+  if (!queued)
+    ESP_LOGE("dscKeybus", "Not sending a %s: the queue is full", len == 1 ? "key" : "request");
+  return queued;
+}
+
 bool dscKeybusInterface::queueHasRoom(size_t keys, int partition)
 {
   const writeQueueBuffer &queue = writeQueues[writeQueueCount > 1 && partition > 4 ? 1 : 0];
@@ -505,7 +535,22 @@ void dscKeybusInterface::clearPendingKeys()
       if (writeBuffer == (byte *)queue.items[last].data && last != queue.inIdx)
         queue.outIdx = last;
     }
+#if !defined(DISABLE_EXPANDER)
+    // The same for a zone change
+    for (int x = 0; x < moduleIdx; x++)
+    {
+      moduleType &module = modules[x];
+      const byte last = (module.changeOut + moduleQueueSize - 1) % moduleQueueSize;
+      if (writeBuffer == module.faultBuffer && last != module.changeIn &&
+          !memcmp(module.changes[last], module.faultBuffer, 5))
+        module.changeOut = last;
+    }
+#endif
   }
+#if !defined(DISABLE_EXPANDER)
+  for (int x = 0; x < moduleIdx; x++)
+    modules[x].requests = 0; // ask again when the panel is back
+#endif
   writeDataPending = false;
   writeStart = false;
   writeAlarm = false;
@@ -684,9 +729,9 @@ void dscKeybusInterface::write(const char receivedKey, int partition)
   if (validKey)
   {
     if (isAlarm)
-      writeCharsToQueue((byte *)&writeKey, 0, 1, true);
+      queueWrite((byte *)&writeKey, 0, 1, true);
     else
-      writeCharsToQueue((byte *)&writeKey, partition, 1, false);
+      queueWrite((byte *)&writeKey, partition, 1, false);
   }
 }
 
@@ -1059,12 +1104,12 @@ void IRAM_ATTR dscKeybusInterface::dscDataInterrupt()
 #endif
 }
 
-void IRAM_ATTR dscKeybusInterface::writeCharsToQueue(byte *keys, byte partition, byte len, bool alarm)
+bool IRAM_ATTR dscKeybusInterface::writeCharsToQueue(byte *keys, byte partition, byte len, bool alarm)
 {
   writeQueueBuffer &queue = writeQueues[writeQueueCount > 1 && partition > 4 ? 1 : 0];
   const byte next = (queue.inIdx + 1) % writeQueueSize;
   if (len > sizeof(writeQueueType::data) || next == queue.outIdx)
-    return; // doesn't fit
+    return false; // doesn't fit
   writeQueueType req;
   req.len = len;
   for (byte i = 0; i < len; i++)
@@ -1074,6 +1119,7 @@ void IRAM_ATTR dscKeybusInterface::writeCharsToQueue(byte *keys, byte partition,
   req.partition = partition;
   queue.items[queue.inIdx] = req;
   queue.inIdx = next;
+  return true;
 }
 
 void IRAM_ATTR dscKeybusInterface::dscKeybusInterface::updateWriteBuffer(byte *src, int bit, byte partition, int len,
@@ -1137,6 +1183,15 @@ void IRAM_ATTR dscKeybusInterface::processPendingQueue(byte cmd)
   if (cmd == DSC_CMD_STATUS_P5_8 && writeQueueCount < 2)
     return;
   writeQueueBuffer &queue = writeQueues[cmd == DSC_CMD_STATUS_P5_8 ? 1 : 0];
+#if !defined(DISABLE_EXPANDER)
+  // Takes turns with the keys, so that they don't hold up each other
+  if (cmd != DSC_CMD_STATUS_P5_8)
+  {
+    moduleRequestSent = (queue.inIdx == queue.outIdx || !moduleRequestSent) && requestModuleUpdate();
+    if (moduleRequestSent)
+      return;
+  }
+#endif
   if (queue.inIdx == queue.outIdx)
     return;
 
@@ -1195,7 +1250,7 @@ void dscKeybusInterface::setDateTime(unsigned int year, byte month, byte day, by
   byte zoneupdate[6];
   memset(zoneupdate, 0xFF, 6); //set update slots to 1's. Only zero bits indicate a request
   zoneupdate[3] &= 0xfd;       //set update slot for cmd d0
-  writeCharsToQueue(zoneupdate, 1, 6);
+  queueWrite(zoneupdate, 1, 6);
 }
 
 void IRAM_ATTR dscKeybusInterface::processCmd70()
@@ -1232,7 +1287,7 @@ void dscKeybusInterface::setLCDReceive(byte digits, byte partition)
   pending6E = true;
   pgmBuffer.dataPending = false;
   byte key = DSC_KEY_LCD_DATA;
-  writeCharsToQueue(&key, partition);
+  queueWrite(&key, partition);
 }
 
 void dscKeybusInterface::setLCDSend(byte partition, bool sendhash)
@@ -1258,5 +1313,5 @@ void dscKeybusInterface::setLCDSend(byte partition, bool sendhash)
     pgmBuffer.data[y + 4] = dataSum % 256;
   }
 
-  writeCharsToQueue(&key, partition);
+  queueWrite(&key, partition);
 }
