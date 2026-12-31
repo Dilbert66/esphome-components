@@ -261,6 +261,7 @@ void dscKeybusInterface::processMessageReady(byte partitionIndex)
   processReadyStatus(partitionIndex, true);
   processEntryDelayStatus(partitionIndex, false);
   processExitDelayStatus(partitionIndex, false);
+  processNoEntryDelayStatus(partitionIndex, false);
 
   armedStay[partitionIndex] = false;
   armedAway[partitionIndex] = false;
@@ -280,6 +281,7 @@ void dscKeybusInterface::processMessageReady(byte partitionIndex)
 void dscKeybusInterface::processMessageZonesOpen(byte partitionIndex)
 {
   processArmed(partitionIndex, false);
+  processNoEntryDelayStatus(partitionIndex, false);
   processAlarmStatus(partitionIndex, false);
   processExitDelayStatus(partitionIndex, false);
   processReadyStatus(partitionIndex, false);
@@ -325,7 +327,17 @@ void dscKeybusInterface::processMessageArmedNoEntryDelay(byte partitionIndex, bo
       armedAway[partitionIndex] = true;
   }
 
+  if (armed[partitionIndex] != previousArmed[partitionIndex])
+  {
+    previousArmed[partitionIndex] = armed[partitionIndex];
+    armedChanged[partitionIndex] = true;
+    if (!pauseStatus)
+      statusChanged = true;
+  }
+
   processNoEntryDelayStatus(partitionIndex, true);
+  processExitDelayStatus(partitionIndex, false);
+  exitState[partitionIndex] = 0;
   processReadyStatus(partitionIndex, false);
 }
 
@@ -361,6 +373,8 @@ void dscKeybusInterface::processMessageDisarmed(byte partitionIndex, bool isRead
   exitState[partitionIndex] = 0;
   processEntryDelayStatus(partitionIndex, false);
   processArmed(partitionIndex, false);
+  // Not every disarm event clears this: the ones for access codes 35-39 and 43-95 don't, for example
+  processNoEntryDelayStatus(partitionIndex, false);
   processAlarmStatus(partitionIndex, false);
 }
 
@@ -425,7 +439,7 @@ void dscKeybusInterface::processPanel_0x27()
     else if (panelData[messageByte] == DSC_MSG_ARMED_STAY_NO_ENTRY_DELAY ||
              panelData[messageByte] == DSC_MSG_ARMED_AWAY_NO_ENTRY_DELAY)
     {
-      noEntryDelay[partitionIndex] = true;
+      processNoEntryDelayStatus(partitionIndex, true);
 
       // Sets an armed mode if not already set, used if interface is initialized while the panel is armed
       if (!armedStay[partitionIndex] && !armedAway[partitionIndex])
@@ -763,7 +777,7 @@ void dscKeybusInterface::processPanelStatus0(byte partition, byte panelByte)
       (panelData[panelByte] >= DSC_EVT0_DISARMED_CODE_FIRST && panelData[panelByte] <= DSC_EVT0_DISARMED_CODE_LAST))
   { // Disarmed by access code
 
-    noEntryDelay[partitionIndex] = false;
+    processNoEntryDelayStatus(partitionIndex, false);
     processArmed(partitionIndex, false);
     processAlarmStatus(partitionIndex, false);
     processEntryDelayStatus(partitionIndex, false);
