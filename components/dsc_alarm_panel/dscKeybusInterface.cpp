@@ -838,11 +838,11 @@ void IRAM_ATTR dscKeybusInterface::dscClockInterrupt()
       // Skips incomplete and redundant data from status commands - these are sent constantly on the keybus at a high
       // rate, so they are always skipped.  Checking is required in the ISR to prevent flooding the buffer.
 
+      byte *pcmd = NULL;
       if (isrPanelBitTotal < 8)
         skipData = true;
       else
       {
-        byte *pcmd = NULL;
         byte *bitcount = NULL;
         static byte previousCmd05[dscReadSize];
         static byte previousCmd1B[dscReadSize];
@@ -873,9 +873,17 @@ void IRAM_ATTR dscKeybusInterface::dscClockInterrupt()
         }
       }
       // Stores new panel data in the panel buffer
-      if (panelBufferLength == dscBufferSize)
+      if (skipData)
+      {
+        // nothing to store
+      }
+      else if (panelBufferLength >= dscBufferSize)
+      {
         bufferOverflow = true;
-      else if (!skipData && panelBufferLength < dscBufferSize)
+        if (pcmd != NULL)
+          pcmd[0] = 0; // This status is lost: forget it, so that the next repeat isn't skipped
+      }
+      else
       {
         memcpy((void *)panelBuffer[panelBufferLength], (const void *)isrPanelData, dscReadSize);
         panelBufferBitCount[panelBufferLength] = isrPanelBitTotal;
