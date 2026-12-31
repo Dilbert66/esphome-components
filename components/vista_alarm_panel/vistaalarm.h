@@ -339,7 +339,7 @@ class vistaECPHome : public time::RealTimeClock
     bool pending = false;  // sent, waiting for the response
   };
 
-  // Last fire, alarm or panic. The state is cleared after TTL ms without a new report.
+  // Last fire or panic. The state is cleared after TTL ms without a new report.
   struct alarmStatusType
   {
     unsigned long time;
@@ -378,6 +378,8 @@ class vistaECPHome : public time::RealTimeClock
     bool refreshLights;
     bool refreshLines;
     bool active;
+    bool alarm;               // cleared after TTL ms without a new report
+    unsigned long alarmTime;  // when the panel last reported the alarm
   };
 
   // Initial values. Members that are not listed start at 0.
@@ -488,6 +490,9 @@ class vistaECPHome : public time::RealTimeClock
   sensorObjType *getDisplayedZone();
   void processZoneFlags();
   void updateLightStates();
+  void setPartitionAlarm(uint8_t partition);
+  void setTargetsAlarm();
+  bool isTargetInAlarm();
   void expireAlarmStatuses();
   bool isExpired(alarmStatusType *status, unsigned long now);
   void publishSystemStates(bool statusChanged);
@@ -597,7 +602,6 @@ class vistaECPHome : public time::RealTimeClock
 
   alarmStatusType *fireStatus;
   alarmStatusType *panicStatus;
-  alarmStatusType *alarmStatus;
 
   auiCmdType auiCmd;
   std::deque<auiCmdType> auiQueue{};

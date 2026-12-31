@@ -69,7 +69,6 @@ static constexpr size_t AUI_QUEUE_MAX = 5;
 static constexpr unsigned long AUI_RESPONSE_TIMEOUT = 5000;  // ms
 static constexpr unsigned long LOST_DATA_LOG_INTERVAL = 10000;  // ms, at most one warning in this time
 static constexpr unsigned long REFRESH_INTERVAL = 60000;     // ms between republishing all statuses
-static constexpr uint16_t SYSTEM_ALARM_ZONE = 99;  // recorded when the panel is in alarm but gives no zone
 
 // ===================================================================================================
 // 1. Setup and shutdown
@@ -96,7 +95,6 @@ vistaECPHome::vistaECPHome(char kpaddr, int receivePin, int transmitPin, int mon
   partitionStates = new partitionStateType[_maxPartitions]();
   fireStatus = new alarmStatusType();
   panicStatus = new alarmStatusType();
-  alarmStatus = new alarmStatusType();
   alarmPanelPtr = this;
 #if defined(ESPHOME_MQTT)
   mqtt_callback = on_json_message_callback;
@@ -108,7 +106,6 @@ vistaECPHome::~vistaECPHome()
   delete[] _partitionKeypads;
   delete[] _partitions;
   delete[] partitionStates;
-  delete alarmStatus;
   delete fireStatus;
   delete panicStatus;
 }
@@ -1688,9 +1685,9 @@ void vistaECPHome::processZoneFlags()
       zoneStatusUpdate(zt);
     }
     markReported(zt);
-    alarmStatus->zone = flags.zone;
-    alarmStatus->time = zt->time;
-    alarmStatus->state = true;
+    setTargetsAlarm();
+    // The zone can be of another partition than the keypad that shows it
+    setPartitionAlarm(zt->partition);
   }
 
   // Zone in trouble (check)
@@ -1807,16 +1804,43 @@ void vistaECPHome::updateLightStates()
   if (flags.inAlarm)
   {
     _currentSystemState = striggered;
-    alarmStatus->zone = SYSTEM_ALARM_ZONE;
-    alarmStatus->time = millis();
-    alarmStatus->state = true;
+    setTargetsAlarm();
   }
 
   expireAlarmStatuses();
 
   if (!currentLightState.ac || currentLightState.bat || flags.check)
     currentLightState.trouble = true;
-  currentLightState.alarm = alarmStatus->state;
+  currentLightState.alarm = isTargetInAlarm();
+}
+
+// Partition 0, or one above maxpartitions, is ignored
+void vistaECPHome::setPartitionAlarm(uint8_t partition)
+{
+  if (!partition || partition > _maxPartitions)
+    return;
+  partitionStates[partition - 1].alarm = true;
+  partitionStates[partition - 1].alarmTime = millis();
+}
+
+// Sets the alarm of the partitions that the current display message is for
+void vistaECPHome::setTargetsAlarm()
+{
+  for (uint8_t p = 1; p <= _maxPartitions; p++)
+  {
+    if (_partitions[p - 1])
+      setPartitionAlarm(p);
+  }
+}
+
+bool vistaECPHome::isTargetInAlarm()
+{
+  for (uint8_t p = 1; p <= _maxPartitions; p++)
+  {
+    if (_partitions[p - 1] && partitionStates[p - 1].alarm)
+      return true;
+  }
+  return false;
 }
 
 // Clears a status that the panel has not reported for TTL ms.
@@ -1834,14 +1858,11 @@ void vistaECPHome::expireAlarmStatuses()
   unsigned long now = millis();
   if (isExpired(fireStatus, now))
     getZone(fireStatus->zone)->fire = false;
-  if (isExpired(alarmStatus, now))
+  // refreshZones() then also clears the alarm of the partition's zones
+  for (int p = 0; p < _maxPartitions; p++)
   {
-    sensorObjType *zt = getZone(alarmStatus->zone);
-    if (zt->alarm)
-    {
-      zt->alarm = false;
-      zoneStatusUpdate(zt);
-    }
+    if (now - partitionStates[p].alarmTime > TTL)
+      partitionStates[p].alarm = false;
   }
   if (isExpired(panicStatus, now))
     getZone(panicStatus->zone)->panic = false;
@@ -1994,13 +2015,13 @@ void vistaECPHome::refreshZones()
       changed = true;
     }
 
-    // No zone can be bypassed or in alarm if the partition's light is off
+    // No zone can be bypassed if the partition's light is off, or in alarm if the partition is not
     if (x.bypass && !lights.bypass)
     {
       x.bypass = false;
       changed = true;
     }
-    if (x.alarm && !lights.alarm)
+    if (x.alarm && !(x.partition <= _maxPartitions && partitionStates[x.partition - 1].alarm))
     {
       x.alarm = false;
       changed = true;
