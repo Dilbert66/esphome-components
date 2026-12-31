@@ -319,6 +319,7 @@ class vistaECPHome : public time::RealTimeClock
     uint8_t active : 1;
     bool rflowbat;
     bool external;       // opened by an RF or expander message, which will also send the close
+    bool auiOpen;        // in the last AUI list of open zones. A new list is sent when it closes
     uint32_t serial;     // RF or loop device serial number, 0 if none
     uint8_t loopmask;    // bit(s) of the RF status byte that signal an open zone
     uint8_t type;        // WIRED_TYPE, RF_TYPE or LOOP_TYPE

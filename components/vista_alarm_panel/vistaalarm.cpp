@@ -576,6 +576,10 @@ void vistaECPHome::zoneStatusUpdate(sensorObjType *zt)
   if (!zt->zone)
     return;
 
+  // Something else closed it, so if a display message opens it again, it must time out again
+  if (!zt->open)
+    zt->auiOpen = false;
+
   std::string msg;
   if (zt->bypass)
     msg = "B";
@@ -1188,6 +1192,7 @@ void vistaECPHome::updateZoneState(sensorObjType *zt, int p, bool state, unsigne
   if (auiCmd.state == rsopenzones)
   {
     zt->open = state;
+    zt->auiOpen = state;
     zoneStatusUpdate(zt);
     ESP_LOGD(TAG, "Setting open zone %d to %d,  partition %d", zt->zone, state, p);
   }
@@ -1537,7 +1542,8 @@ void vistaECPHome::processLoopMessage()
 // A display message is what a keypad shows: two lines of text, the beeps and the status lights. It also
 // has flags that tell what the text is about, e.g. a zone that is open, bypassed or in alarm. The panel
 // cycles through these zones, one per message. It does not tell when a zone closes, so we clear zones
-// that it stopped reporting (see refreshZones).
+// that it stopped reporting (see refreshZones). RF, expander and AUI messages do tell, so zones that they
+// opened are kept.
 // ===================================================================================================
 
 // Publishes the text and the beeps to the partitions that the message is for
@@ -2007,7 +2013,7 @@ void vistaECPHome::refreshZones()
       x.lowbat = false;
       changed = true;
     }
-    if (!x.bypass && x.open && timedOut() && !x.external)
+    if (!x.bypass && x.open && timedOut() && !x.external && !x.auiOpen)
     {
       x.open = false;
       changed = true;
