@@ -1741,17 +1741,19 @@ bool Vista::handle()
       pushCmdQueueItem(gidx);
       return 1;
     }
-    // Phone module (4285/4286) command. Sent when its access code is set in *28, e.g.:
-    //   F8 20 30 C0 00 F8
+    // Probably for communication devices. The format is like F9 (LRR), e.g.:
+    //   F8 19 0A 5A 01 00 20 00 00 00 00 00 6A  (Vista 128)
+    //   F8 20 30 C0 00 F8  (phone module, sent when its access code is set in *28)
     //   F8 20 20 80 48
-    // The upper half of the 3rd byte is the number of bytes that follow, including the checksum
+    // The 3rd byte has the number of bytes that follow, including the checksum. After header 20 it's in the upper half
     if (x == 0xF8)
     {
       vistaSerial->setBaud(4800);
       gidx = 0;
       _cbuf[gidx++] = x;           // cmd byte
       readChars(2, _cbuf, &gidx);  // header and len byte
-      const int len = (uint8_t) _cbuf[2] >> 4;
+      const uint8_t lenByte = _cbuf[2];
+      const int len = lenByte < 0x10 ? lenByte : lenByte >> 4;
       readChars(len, _cbuf, &gidx);
       if (len == 0 || gidx != len + 3 || !validChksum(_cbuf, 0, gidx))  // incomplete or damaged
         _cbuf[12] = 0x77;
