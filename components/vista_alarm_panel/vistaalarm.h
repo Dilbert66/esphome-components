@@ -9,12 +9,10 @@
 // For documentation see the project at https://github.com/Dilbert66/esphome-vistaecp
 //
 // Build switches used in this file:
-//   ARDUINO_MQTT             standalone Arduino/MQTT build, without ESPHome
 //   USE_ESP_IDF              ESPHome on the ESP-IDF framework
 //   USE_API / USE_MQTT       set by ESPHome when the api: or mqtt: component is configured
 //   ESP32/ESP8266/USE_RP2040 target chip
 
-#if !defined(ARDUINO_MQTT)
 #include "esphome/core/defines.h"
 #include "esphome/core/component.h"
 #include "esphome/core/application.h"
@@ -47,7 +45,6 @@ typedef char __FlashStringHelper;
 #if defined(USE_API) || defined(USE_API_SERVICES)
 #include "esphome/components/api/custom_api_device.h"
 #endif
-#endif  // !ARDUINO_MQTT
 
 #include "vista.h"
 #include <functional>
@@ -143,7 +140,6 @@ typedef char __FlashStringHelper;
 #define FC(s) ((const char*)(s))
 #endif
 
-#if !defined(ARDUINO_MQTT)
 namespace esphome
 {
 namespace alarm_panel
@@ -155,7 +151,6 @@ extern Vista vista;
 extern std::function<void(const std::string &, JsonObject)> mqtt_callback;
 extern const char *setalarmcommandtopic;
 #endif
-#endif  // !ARDUINO_MQTT
 
 // Overall state of a partition, published on the "ss" sensor
 enum sysState
@@ -182,9 +177,7 @@ enum reqStates
   rsdate,
 };
 
-#if defined(ARDUINO_MQTT)
-class vistaECPHome
-#elif defined(USE_API)
+#if defined(USE_API)
 class vistaECPHome : public api::CustomAPIDevice, public time::RealTimeClock
 #else
 class vistaECPHome : public time::RealTimeClock
@@ -237,14 +230,9 @@ class vistaECPHome : public time::RealTimeClock
 
   // --- Lifecycle ---
 
-#if defined(ARDUINO_MQTT)
-  void begin();
-  void loop();
-#else
   void setup() override;
   void update() override;
   void dump_config() override;
-#endif
   void stop();
   void disconnectVista() { vista.stop(); }
   bool connected()
@@ -281,13 +269,11 @@ class vistaECPHome : public time::RealTimeClock
   // With onlyChanges, nothing is published if the sensor has this text already
   void publishTextState(const std::string &cstr, uint8_t partition, std::string *text, bool onlyChanges = false);
 
-#if !defined(ARDUINO_MQTT)
   // Links an ESPHome sensor to the panel status or zone named by id_type
   void createSensorFromObj(EntityBase *entity, uint8_t p, uint32_t serial, uint8_t loop, uint8_t type, bool emulated,
                            const char *id_type, bool is_binary);
   // Returns the id code of the given sensor, or "" if it is not one of ours
   const char *getIdType(const EntityBase *entity);
-#endif
 
   // Set to republish all statuses, or all zones, on the next panel message
   bool forceRefreshGlobal = false, forceRefreshZones = false;
@@ -300,12 +286,10 @@ class vistaECPHome : public time::RealTimeClock
   // One configured sensor. Zones also keep their state here. Other sensors have zone set to 0.
   struct sensorObjType
   {
-#if !defined(ARDUINO_MQTT)
     // Use static_cast to get the sensor back from these, never reinterpret_cast: the EntityBase part of a
     // BinarySensor is not at its start.
     EntityBase *entity;       // BinarySensor or TextSensor, depending on is_binary
     EntityBase *otherEntity;  // for a zone with both a binary and a text sensor: the one that is not in entity
-#endif
     uint16_t zone;
     unsigned long time;  // when the panel last reported this zone
     uint8_t partition : 7;
@@ -392,20 +376,6 @@ class vistaECPHome : public time::RealTimeClock
   // Publishing
   // -------------------------------------------------------------------------------------------------
 
-#if defined(ARDUINO_MQTT)
-  std::function<void(const std::string &, uint8_t, std::string *)> textSensorCallback;
-  std::function<void(const std::string &, uint8_t, bool)> binarySensorCallback;
-  void setBinarySensorCallback(std::function<void(const std::string &cstr, uint8_t partition, bool open)> callback)
-  {
-    binarySensorCallback = callback;
-  }
-  void setTextSensorCallback(
-      std::function<void(const std::string &cstr, uint8_t partition, std::string *text)> callback)
-  {
-    textSensorCallback = callback;
-  }
-#endif
-
   // A zone sensor is either text or binary. Each overload only updates zones of its own kind.
   void publishZoneStatus(sensorObjType *zt, const char *open);
   void publishZoneStatus(sensorObjType *zt, bool open);
@@ -452,9 +422,6 @@ class vistaECPHome : public time::RealTimeClock
   // Returns nullptr when there is no match
   sensorObjType *getSensorObj(const char *id_type);
 
-#if defined(ARDUINO_MQTT)
-  void createZone(uint16_t z, uint8_t p = 0);
-#endif
   uint8_t getLoopMask(uint8_t loop, uint8_t type);
   void getRFSerial(sensorObjType *zt);
   std::string getZoneName(uint16_t zone);
@@ -617,10 +584,8 @@ class vistaECPHome : public time::RealTimeClock
 
 extern vistaECPHome *alarmPanelPtr;
 
-#if !defined(ARDUINO_MQTT)
 // For web_keypad: the id code of the given sensor, or "" if it is not one of ours or there is no panel yet
 const char *get_id_type(const EntityBase *entity);
 
 }  // namespace alarm_panel
 }  // namespace esphome
-#endif

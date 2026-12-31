@@ -1,12 +1,8 @@
 #include "vista.h"
 
-#if !defined(ARDUINO_MQTT)
 #include "esphome/core/defines.h"
 #include "esphome/core/log.h"
 #define VISTA_LOGW(format, ...) ESP_LOGW("vista", format, ##__VA_ARGS__)
-#else
-#define VISTA_LOGW(format, ...) printf(format "\n", ##__VA_ARGS__)
-#endif
 
 Vista *pointerToVistaClass;
 

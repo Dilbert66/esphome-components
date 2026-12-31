@@ -22,9 +22,7 @@ Modified for 4800 8E2
 */
 
 #include "ECPSoftwareSerial.h"
-#if !defined(ARDUINO_MQTT)
 #include "esphome/core/defines.h"
-#endif
 
 std::atomic<uint32_t> SoftwareSerial::parityErrors{0};
 

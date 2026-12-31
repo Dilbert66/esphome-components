@@ -61,9 +61,7 @@ typedef char __FlashStringHelper;
 #define F(string_literal) (FPSTR(PSTR(string_literal)))
 #endif
 
-#if !defined(ARDUINO_MQTT)
 #include "esphome/core/defines.h"
-#endif
 
 #if defined(ESP8266)
 #define INPUT_OUTPUT_OPEN_DRAIN 99

@@ -18,27 +18,13 @@
 
 #include <algorithm>
 
-#if !defined(ARDUINO_MQTT)
 #include "esphome/components/network/util.h"
-#endif
 
 #if defined(ESP32)
 #include <esp_chip_info.h>
 #include <esp_task_wdt.h>
 #endif
 
-// Panel activity goes to the serial port in the standalone build and to the ESPHome log otherwise
-#if defined(ARDUINO_MQTT)
-#define PANEL_LOGD(format, ...) Serial.printf(format "\n", ##__VA_ARGS__)
-#define PANEL_LOGI(format, ...) Serial.printf(format "\n", ##__VA_ARGS__)
-#define PANEL_LOGW(format, ...) Serial.printf(format "\n", ##__VA_ARGS__)
-#else
-#define PANEL_LOGD(format, ...) ESP_LOGD(TAG, format, ##__VA_ARGS__)
-#define PANEL_LOGI(format, ...) ESP_LOGI(TAG, format, ##__VA_ARGS__)
-#define PANEL_LOGW(format, ...) ESP_LOGW(TAG, format, ##__VA_ARGS__)
-#endif
-
-#if !defined(ARDUINO_MQTT)
 namespace esphome
 {
 namespace alarm_panel
@@ -54,7 +40,6 @@ vistaECPHome *alarmPanelPtr;
 std::function<void(const std::string &, JsonObject)> mqtt_callback;
 const char *setalarmcommandtopic = "/alarm/set";
 #endif
-#endif  // !ARDUINO_MQTT
 
 // First byte of the messages we handle
 static constexpr uint8_t MSG_LOOP_DEVICE = 0xF0;  // polling loop device
@@ -176,30 +161,22 @@ void vistaECPHome::setDefaultKpAddr(uint8_t p)
     vista.setKpAddr(addr);
 }
 
-#if !defined(ARDUINO_MQTT)
 // Shown in the log after a boot, and each time someone connects to the log
 void vistaECPHome::dump_config()
 {
   ESP_LOGCONFIG(TAG, "Vista alarm panel, version " VISTA_PANEL_VERSION);
   time::RealTimeClock::dump_config();
 }
-#endif
 
-#if defined(ARDUINO_MQTT)
-void vistaECPHome::begin()
-#else
 void vistaECPHome::setup()
-#endif
 {
 #ifdef ESP32
   ESP_LOGD(TAG, "Start setup: Free heap: %lu", esp_get_free_heap_size());
 #endif
 
-#if !defined(ARDUINO_MQTT)
   // Change the polling interval from the default 16ms to 8ms, so that we do not miss a response window
   // on commands.
   set_update_interval(8);
-#endif
 
 #if defined(ESPHOME_MQTT)
   _topicPrefix = mqtt::global_mqtt_client->get_topic_prefix();
@@ -267,55 +244,6 @@ void vistaECPHome::setup()
 // ===================================================================================================
 // 2. Sensors and zones
 // ===================================================================================================
-
-#if defined(ARDUINO_MQTT)
-
-void vistaECPHome::publishBinaryState(const std::string &idstr, uint8_t num, bool open)
-{
-  if (binarySensorCallback != NULL)
-    binarySensorCallback(idstr, num, open);
-}
-
-void vistaECPHome::publishTextState(const std::string &idstr, uint8_t num, std::string *text, bool onlyChanges)
-{
-  if (textSensorCallback != NULL)
-    textSensorCallback(idstr, num, text);
-}
-
-void vistaECPHome::publishZoneStatus(sensorObjType *zt, const char *open)
-{
-  if (zt == NULL || !zt->zone)
-    return;
-  std::string text = open;
-  publishTextState(SZONE, zt->zone, &text);
-}
-
-void vistaECPHome::publishZoneStatus(sensorObjType *zt, bool open)
-{
-  if (zt == NULL || !zt->zone)
-    return;
-  publishBinaryState(SZONE, zt->zone, open);
-}
-
-void vistaECPHome::createZone(uint16_t z, uint8_t p)
-{
-  sensorObjType *zt = getZone(z);
-  if (zt->zone == z)
-    return;
-
-  sensorObjType n = sensorObjType_INIT;
-  n.zone = z;
-  n.active = true;
-  n.partition = p;
-  getRFSerial(&n);
-
-  extZones.push_back(n);
-  PANEL_LOGD("added zone %d", extZones.back().zone);
-  publishZoneStatus(&n, "C");
-  publishZoneStatus(&n, false);
-}
-
-#else
 
 // Builds the id code of a sensor, e.g. "rdy" and 1 give "rdy_1". No number is added for 0.
 static std::string sensorId(const std::string &idstr, uint8_t num)
@@ -462,8 +390,6 @@ void vistaECPHome::createSensorFromObj(EntityBase *entity, uint8_t p, uint32_t s
     ESP_LOGD(TAG, "added  zone %d, serial=%lu", extZones.back().zone, s.serial);
 }
 
-#endif  // !ARDUINO_MQTT
-
 vistaECPHome::sensorObjType *vistaECPHome::getSensorObj(const char *id_type)
 {
   auto it = std::find_if(extZones.begin(), extZones.end(),
@@ -476,11 +402,7 @@ vistaECPHome::sensorObjType *vistaECPHome::getZone(uint16_t z)
   auto it = std::find_if(extZones.begin(), extZones.end(), [z](sensorObjType &f) { return f.zone == z; });
   if (it != extZones.end())
     return &(*it);
-#if defined(ARDUINO_MQTT)
-  return createZone(z);
-#else
   return &sensorObjType_INIT;
-#endif
 }
 
 vistaECPHome::sensorObjType *vistaECPHome::getZoneFromSerial(uint32_t serialCode)
@@ -495,14 +417,12 @@ std::string vistaECPHome::getZoneName(uint16_t zone)
 {
   if (!zone)
     return "0";  // 0 means no zone. Sensors that are not zones also have number 0.
-#if !defined(ARDUINO_MQTT)
   auto it = std::find_if(extZones.begin(), extZones.end(),
                          [zone](sensorObjType &f) { return f.zone == zone; });
   if (it != extZones.end() && it->entity != nullptr)
   {
     return entityName(it->entity);
   }
-#endif
   return std::to_string(zone);
 }
 
@@ -645,13 +565,13 @@ uint8_t vistaECPHome::getKeypadAddress(int partition)
 {
   if (partition < 1 || partition > _maxPartitions)
   {
-    PANEL_LOGW("Command ignored: partition %d is not between 1 and maxpartitions (%d)", partition, _maxPartitions);
+    ESP_LOGW(TAG, "Command ignored: partition %d is not between 1 and maxpartitions (%d)", partition, _maxPartitions);
     return 0;
   }
   uint8_t addr = _partitionKeypads[partition];
   if (addr < 1 || addr > 23)
   {
-    PANEL_LOGW("Command ignored: partition %d has no keypad address", partition);
+    ESP_LOGW(TAG, "Command ignored: partition %d has no keypad address", partition);
     return 0;
   }
   return addr;
@@ -662,7 +582,7 @@ bool vistaECPHome::sendKeys(const std::string &keys, uint8_t addr)
 {
   if (vista.write(keys.c_str(), addr))
     return true;
-  PANEL_LOGW("Keys for keypad address %d not sent: they do not fit in the key queue", addr);
+  ESP_LOGW(TAG, "Keys for keypad address %d not sent: they do not fit in the key queue", addr);
   return false;
 }
 
@@ -670,8 +590,8 @@ bool vistaECPHome::sendBytes(const char *bytes, size_t len, uint8_t addr, bool i
 {
   if (vista.writeDirect(bytes, addr, len, isAui))
     return true;
-  PANEL_LOGW("%d bytes for address %d not sent: they do not fit in the key queue, or the address is not 1 to 23",
-             (int) len, addr);
+  ESP_LOGW(TAG, "%d bytes for address %d not sent: they do not fit in the key queue, or the address is not 1 to 23",
+           (int) len, addr);
   return false;
 }
 
@@ -682,7 +602,7 @@ void vistaECPHome::set_alarm_state(std::string const &state, std::string code, i
 {
   if (_requireDisarmCode && state == "D" && code.empty())
   {
-    PANEL_LOGW("Disarm refused: no code was given and require_disarm_code is on");
+    ESP_LOGW(TAG, "Disarm refused: no code was given and require_disarm_code is on");
     return;
   }
 
@@ -710,7 +630,7 @@ void vistaECPHome::set_alarm_state(std::string const &state, std::string code, i
   {
     if (partitionStates[partition - 1].previousLightState.armed)
     {
-      PANEL_LOGD("Arm command ignored: partition %d is already armed", partition);
+      ESP_LOGD(TAG, "Arm command ignored: partition %d is already armed", partition);
       return;
     }
     if (_quickArm)
@@ -731,7 +651,7 @@ void vistaECPHome::set_alarm_state(std::string const &state, std::string code, i
   // get one without the other.
   if (!hasCode)
   {
-    PANEL_LOGW("Command %s ignored: it needs a 4 digit access code", state.c_str());
+    ESP_LOGW(TAG, "Command %s ignored: it needs a 4 digit access code", state.c_str());
     return;
   }
   if (armKeys != nullptr)
@@ -759,11 +679,11 @@ void vistaECPHome::alarm_keypress_partition(std::string keystring, int32_t parti
   // The keys can contain the access code, so only show them at the highest debug level
   if (_debug > 3)
   {
-    PANEL_LOGD("Writing keys: %s to partition %ld", keystring.c_str(), partition);
+    ESP_LOGD(TAG, "Writing keys: %s to partition %ld", keystring.c_str(), partition);
   }
   else if (_debug > 0)
   {
-    PANEL_LOGD("Writing cmd to partition %ld", partition);
+    ESP_LOGD(TAG, "Writing cmd to partition %ld", partition);
   }
 
   // Refresh all statuses
@@ -852,11 +772,9 @@ void vistaECPHome::set_panel_time()
                      rtc.year % 100, rtc.month, rtc.day_of_month);
   if (len >= (int) sizeof(cmd))
     return;  // the access code is too long
-#if !defined(ARDUINO_MQTT)
   // This contains the access code, so only show it at the highest debug level
   if (_debug > 3)
     ESP_LOGD(TAG, "Send time string: %s", cmd);
-#endif
   sendKeys(cmd, addr);
 #endif
 }
@@ -1243,10 +1161,8 @@ void vistaECPHome::cmdQueueTask(void *args)
     if (millis() - checkTime > 60000)
     {
       checkTime = millis();
-#if !defined(ARDUINO_MQTT)
       UBaseType_t uxHighWaterMark = uxTaskGetStackHighWaterMark(NULL);
       ESP_LOGD(TAG, "High water stack level: %5d", (uint16_t) uxHighWaterMark);
-#endif
     }
 
     if (millis() - dataTime > 60000)
@@ -1295,11 +1211,7 @@ void vistaECPHome::servicePanel()
 
 #endif  // ESP32
 
-#if defined(ARDUINO_MQTT)
-void vistaECPHome::loop()
-#else
 void vistaECPHome::update()
-#endif
 {
   arch_feed_wdt();
 
@@ -1456,13 +1368,14 @@ void vistaECPHome::processExpanderMessage()
     // Relay on or off, channel 1 to 4
     publishRelayStatus(device, channel, cbuf[4] ? true : false);
     if (_debug > 0)
-      PANEL_LOGD("Got relay address %d channel %d = %d", device, channel, cbuf[4]);
+      ESP_LOGD(TAG, "Got relay address %d channel %d = %d", device, channel, cbuf[4]);
   }
   else if (subcommand == 0x0d && channel > 0)
   {
     // Relay pulsing, channel 1 to 4. This is only logged.
     if (_debug > 0)
-      PANEL_LOGD("Got relay address %d channel %d = %d. Cmd 0D. Pulsing 1sec on/ 1sec off", device, channel, cbuf[4]);
+      ESP_LOGD(TAG, "Got relay address %d channel %d = %d. Cmd 0D. Pulsing 1sec on/ 1sec off", device, channel,
+               cbuf[4]);
   }
   else if (subcommand == 0xf7)
   {
@@ -1508,7 +1421,7 @@ void vistaECPHome::processRfMessage()
   const uint8_t status = cbuf[5];
   uint32_t device_serial = (cbuf[2] << 16) + (cbuf[3] << 8) + cbuf[4];
   if (_debug)
-    PANEL_LOGI("RFX: %lu,%02x, mask=%02x", device_serial, status, getZoneFromSerial(device_serial)->loopmask);
+    ESP_LOGI(TAG, "RFX: %lu,%02x, mask=%02x", device_serial, status, getZoneFromSerial(device_serial)->loopmask);
 
   // Ignore supervision messages
   if (!(status & 4) && !(status & 1))
@@ -1538,7 +1451,7 @@ void vistaECPHome::processLoopMessage()
   const char *cbuf = vistaCmd->cbuf;
   uint32_t device_serial = (cbuf[5] << 16) + (cbuf[6] << 8) + cbuf[7];
   sensorObjType *zt = getZoneFromSerial(device_serial);
-  PANEL_LOGI("LOOP: %lu,%02x, mask=%02x", device_serial, cbuf[3], zt->loopmask);
+  ESP_LOGI(TAG, "LOOP: %lu,%02x, mask=%02x", device_serial, cbuf[3], zt->loopmask);
 }
 
 // ===================================================================================================
@@ -1561,7 +1474,7 @@ void vistaECPHome::processDisplayMessage()
   {
     if (!_partitions[partition - 1])
       continue;
-    PANEL_LOGI("Partition: %02X", partition);
+    ESP_LOGI(TAG, "Partition: %02X", partition);
     updateDisplayLines(partition);
     publishBeeps(flags.beeps, partition);
     // Answer "Hit * for faults" so that the panel starts to show the zones
@@ -1569,9 +1482,9 @@ void vistaECPHome::processDisplayMessage()
       alarm_keypress_partition("*", partition);
   }
 
-  PANEL_LOGI("Prompt: %s", flags.prompt1);
-  PANEL_LOGI("Prompt: %s", flags.prompt2);
-  PANEL_LOGI("Beeps: %d", flags.beeps);
+  ESP_LOGI(TAG, "Prompt: %s", flags.prompt1);
+  ESP_LOGI(TAG, "Prompt: %s", flags.prompt2);
+  ESP_LOGI(TAG, "Beeps: %d", flags.beeps);
 }
 
 // Finds the partitions that the message is for, by checking the message's keypad address bits for the
@@ -2167,9 +2080,6 @@ void vistaECPHome::printF6Packet(const char *label, char cbuf[])
 
 void vistaECPHome::logPacket(const char *label, const std::string &hex, bool isError)
 {
-#if defined(ARDUINO_MQTT)
-  Serial.printf("%s: %s\n", label, hex.c_str());
-#else
   char timestamp[25];
   ESPTime rtc = now();
   sprintf(timestamp, "[%02d-%02d-%02d %02d:%02d]", rtc.year, rtc.month, rtc.day_of_month, rtc.hour, rtc.minute);
@@ -2177,7 +2087,6 @@ void vistaECPHome::logPacket(const char *label, const std::string &hex, bool isE
     ESP_LOGE(label, "%s %s", timestamp, hex.c_str());
   else
     ESP_LOGI(label, "%s %s", timestamp, hex.c_str());
-#endif
 }
 
 // Logs what the driver had to drop since the last time. The driver only counts it, because it runs in
@@ -2192,14 +2101,14 @@ void vistaECPHome::logLostData()
     return;
 
   if (keys)
-    PANEL_LOGW("Dropped %u keys because the panel did not answer", (unsigned) keys);
+    ESP_LOGW(TAG, "Dropped %u keys because the panel did not answer", (unsigned) keys);
   if (messages)
-    PANEL_LOGW("Dropped %u panel messages because the message queue was full", (unsigned) messages);
+    ESP_LOGW(TAG, "Dropped %u panel messages because the message queue was full", (unsigned) messages);
   if (faults)
-    PANEL_LOGW("Dropped %u emulated zone changes because the queue was full or the panel did not ask for them",
-               (unsigned) faults);
+    ESP_LOGW(TAG, "Dropped %u emulated zone changes because the queue was full or the panel did not ask for them",
+             (unsigned) faults);
   if (parityErrors)
-    PANEL_LOGW("Received %u bytes with a parity error", (unsigned) parityErrors);
+    ESP_LOGW(TAG, "Received %u bytes with a parity error", (unsigned) parityErrors);
 
   _loggedKeys += keys;
   _loggedMessages += messages;
@@ -2837,7 +2746,5 @@ const __FlashStringHelper *vistaECPHome::statusText(int statusCode)
   }
 }
 
-#if !defined(ARDUINO_MQTT)
 }  // namespace alarm_panel
 }  // namespace esphome
-#endif
