@@ -570,10 +570,10 @@ text_sensor:
   #  device_class: window
    # on_press:       #zone,on/off
    #   - lambda: |-
-   #       $panelId->setZoneFault(17,1);
+   #       $panelId->set_zone_fault(17,1);
   #  on_release:
   #    - lambda: |-
-   #       $panelId->setZoneFault(17,0);    
+   #       $panelId->set_zone_fault(17,0);    
 
  # end of panel sensor setup - no need to edit anything below.
 ##############################################################################
