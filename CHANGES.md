@@ -71,5 +71,5 @@ Newest first. For everything that can affect a configuration that already works,
 - The keypad stayed blank in new browsers when encryption was off.
 - Keys could arrive out of order when typed quickly.
 - Changes to the keypad layout on the device didn't show up in the browser.
-- The date, time, text and light colour controls didn't work properly.
+- The date, time, text and light color controls didn't work properly.
 - With `button_left: true`, button H used the `button_disabled_E` setting.
